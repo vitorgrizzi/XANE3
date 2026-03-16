@@ -27,6 +27,70 @@ class AtomicEmbedding(nn.Module):
         return self.embedding(z)
 
 
+class GatedResidual(nn.Module):
+    """
+    Equivariant Gated Residual Connection.
+    
+    Computes: gate * Linear(x) + (1 - gate) * message
+    where `gate` is a per-channel scalar learned from the scalar (l=0) features
+    of both the input and the message. It avoids breaking equivariance by explicitly
+    broadcasting the scalar gates across the 2l+1 dimensions of higher-l irreps.
+    """
+    def __init__(self, irreps_in, irreps_out):
+        super().__init__()
+        self.irreps_in = o3.Irreps(irreps_in)
+        self.irreps_out = o3.Irreps(irreps_out)
+        self.sc = o3.Linear(self.irreps_in, self.irreps_out)
+        
+        # Precompute slices to carefully extract scalar features without assuming ordering
+        self.scalar_slices_in = []
+        current_idx = 0
+        for mul, ir in self.irreps_in:
+            if ir.l == 0:
+                self.scalar_slices_in.append((current_idx, current_idx + mul))
+            current_idx += mul * ir.dim
+            
+        self.scalar_slices_out = []
+        current_idx = 0
+        for mul, ir in self.irreps_out:
+            if ir.l == 0:
+                self.scalar_slices_out.append((current_idx, current_idx + mul))
+            current_idx += mul * ir.dim
+            
+        n_scalars_in = sum(end - start for start, end in self.scalar_slices_in)
+        n_scalars_out = sum(end - start for start, end in self.scalar_slices_out)
+        n_gate_values = sum(mul for mul, ir in self.irreps_out)
+        
+        self.gate_mlp = nn.Sequential(
+            nn.Linear(n_scalars_in + n_scalars_out, n_gate_values),
+            nn.Sigmoid()
+        )
+        
+        # Precompute the fast interleave pattern to expand scalar gates to full (2l+1) tensor shape
+        gate_repeats = []
+        for mul, ir in self.irreps_out:
+            gate_repeats.extend([ir.dim] * mul)
+        self.register_buffer('gate_repeats', torch.tensor(gate_repeats, dtype=torch.long))
+
+    def _extract_scalars(self, x, slices):
+        if not slices:
+            return torch.empty(x.shape[0], 0, device=x.device, dtype=x.dtype)
+        return torch.cat([x[:, start:end] for start, end in slices], dim=-1)
+
+    def forward(self, x, m):
+        residual = self.sc(x)
+        x_scalars = self._extract_scalars(x, self.scalar_slices_in)
+        m_scalars = self._extract_scalars(m, self.scalar_slices_out)
+        
+        gate_input = torch.cat([x_scalars, m_scalars], dim=-1)
+        gate_values = self.gate_mlp(gate_input)  # [N, n_gate_values]
+        
+        # Expand gates from shape [N, num_channels] to [N, num_channels * (2l+1)]
+        gate_expanded = torch.repeat_interleave(gate_values, self.gate_repeats, dim=-1)
+        
+        return gate_expanded * residual + (1 - gate_expanded) * m
+
+
 class CustomInteractionBlock(nn.Module):
     """
     E(3)-equivariant interaction block with gated non-linearity.
@@ -112,11 +176,11 @@ class CustomInteractionBlock(nn.Module):
             torch.nn.functional.silu,
         )
         
-        # --- Residual connection ---
+        # --- Gated Residual connection ---
         self.has_residual = (self.irreps_in == self.irreps_out) # `True` only from the second layer onwards
-        self.sc = None
+        self.residual = None
         if self.has_residual:
-            self.sc = o3.Linear(self.irreps_in, self.irreps_out)
+            self.residual = GatedResidual(self.irreps_in, self.irreps_out)
                 
     
 
@@ -171,8 +235,8 @@ class CustomInteractionBlock(nn.Module):
         # 4. Gated non-linearity
         m_i = self.gate(m_i)
 
-        # 5. Residual connection
-        if self.sc is not None:
-            m_i = m_i + self.sc(x)
+        # 5. Gated residual connection
+        if self.residual is not None:
+            m_i = self.residual(x, m_i)
             
         return m_i
