@@ -81,10 +81,13 @@ class XANES_E3GNN(nn.Module):
         n_out = num_basis + 1 if global_bg else num_basis
         
         self.readout_mlp = nn.Sequential(
-            nn.Linear(readout_dim, 128),
+            nn.Linear(readout_dim, 256),
             nn.SiLU(),
             nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity(),
-            nn.Linear(128, n_out)
+            nn.Linear(256, 256),
+            nn.SiLU(),
+            nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity(),
+            nn.Linear(256, n_out)
         )
         
         # Basis

@@ -28,10 +28,8 @@ def load_model(checkpoint_path):
         data_config = checkpoint.get('data_config')
     else:
         raise ValueError("Provided checkpoint is not a valid training dictionary or is missing configuration blocks.")
-
     print("Using model and data configuration from checkpoint.")
-    cfg = {"model": model_config, "data": data_config}
-    
+
     # Initialize model with config parameters
     model = XANES_E3GNN(
         max_z=model_config['max_z'],
@@ -52,7 +50,7 @@ def load_model(checkpoint_path):
     )
     
     model.load_state_dict(state_dict)
-    model.eval() # Set model to evaluation mode
+    model.eval() # Set model to evaluation mode, turns dropout into identity
     
     return model, model_config, data_config
 
@@ -123,7 +121,7 @@ def main():
             num_energy_points=model_config['num_energy_points']
         )
         
-        # 4. Save/Plot
+        # Plotting
         plt.figure(figsize=(8, 5))
         plt.plot(energies, intensities, lw=2, color='navy')
         plt.xlabel("Energy (eV)")

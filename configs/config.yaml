@@ -9,13 +9,13 @@ model:
   mul_1: 16     # number of basis functions for l=1
   mul_2: 8      # number of basis functions for l=2
   radial_basis_type: "bessel" # type of radial basis functions to use, can be "bessel" or "gaussian"
-  num_radial: 12 # number of radial basis functions (spherical bessel) used to encode interatomic distances 
-  basis_scales: [0.5, 0.75, 1.25, 2.0] # intial variances of readout Gaussian basis functions
-  num_basis: 120 # number of readout Gaussian basis functions 
+  num_radial: 16 # number of radial basis functions (spherical bessel) used to encode interatomic distances 
+  basis_scales: [0.1, 0.5, 1.0, 2.0] # intial variances of readout Gaussian basis functions
+  num_basis: 200 # number of readout Gaussian basis functions 
   emin: -30.0 # minimum energy
   emax: 100.0 # maximum energy
   num_energy_points: 150 # number of energy points
-  dropout: 0.1 # dropout rate
+  dropout: 0.05 # dropout rate
   global_bg: true # whether to use a global background for the edge step
   # emin, emax, num_energy_points must match the values used in the dataset creation
 
@@ -23,13 +23,13 @@ training:
   lr: 1e-3 # learning rate
   batch_size: 8 # batch size
   epochs: 150 # number of epochs
-  weight_decay: 0.02 # weight decay
-  lambda_grad: 150 # regularization factor for the gradient matching loss
-  lambda_lap: 200 # regularization factor for the laplacian (2nd deriv) loss
+  weight_decay: 0.01 # weight decay
+  lambda_grad: 200 # regularization factor for the gradient matching loss
+  lambda_lap: 100 # regularization factor for the laplacian (2nd deriv) loss
   use_loss_annealing: true # gradually turn on laplacian/derivative losses
   warmup_epochs: 20 # number of epochs to train with pure MSE loss
-  fade_epochs: 10 # number of epochs to linearly ramp up derivative penalties
-  patience: 20 # number of epochs to wait for improvement before stopping
+  fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties
+  patience: 15 # number of epochs to wait for improvement before stopping
   grad_clip: 5.0 # gradient clipping value
   save_path: "best_model.pt" # path to save the best model
   load_path: null # path to load the model from
@@ -42,7 +42,7 @@ data:
   db_path: null # path to xanes_dataset.db (set via CLI or override)
   processed_path: null # direct path to .pt file (set via CLI or override)
   num_workers: 0 # number of workers for data loading
-  r_max: 6.0 # maximum radius
+  r_max: 5.0 # maximum radius
   preprocess: false # whether to preprocess the data
   filter_multiple_absorbers: false # whether to filter out graphs with more than one absorber
 

@@ -252,7 +252,7 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
 def main(cfg: DictConfig):
     print(OmegaConf.to_yaml(cfg))
     
-    # 1. Setup WandB
+    # Setup WandB
     if cfg.wandb.mode != 'disabled':
         # Safely attempt to login. Will look for WANDB_API_KEY env var
         # or you can pass it here: wandb.login(key="YOUR_KEY")
@@ -265,7 +265,7 @@ def main(cfg: DictConfig):
             mode=cfg.wandb.mode
         )
 
-    # 2. Device
+    # Device
     if cfg.training.device == "auto":
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     else:
@@ -289,7 +289,7 @@ def main(cfg: DictConfig):
         filter_multiple_absorbers=cfg.data.get('filter_multiple_absorbers', False),
     )
     
-    # Split
+    # Split dataset into train and validation
     g = torch.Generator().manual_seed(42)
     train_dataset, val_dataset = torch.utils.data.random_split(dataset, [0.8, 0.2], generator=g)
     
@@ -302,7 +302,7 @@ def main(cfg: DictConfig):
         shuffle=False, num_workers=cfg.data.num_workers,
     )
     
-    # 4. Model
+    # Instantiate Model
     model = XANES_E3GNN(
         max_z=cfg.model.max_z,
         num_layers=cfg.model.num_layers,
@@ -321,8 +321,7 @@ def main(cfg: DictConfig):
         global_bg=cfg.model.get('global_bg', True)
     ).to(device)
     
-    # 5. Optimization & Criterion
-    # Setup Loss Function
+    # Optimization & Criterion parameters
     lambda_grad = cfg.training.get('lambda_grad', 0.5)
     lambda_lap = cfg.training.get('lambda_lap', 0.0)
     criterion = SpectrumLoss(lambda_grad=lambda_grad, lambda_lap=lambda_lap)
@@ -348,14 +347,14 @@ def main(cfg: DictConfig):
         'fade_epochs': cfg.training.get('fade_epochs', 1)
     }
     
-    # 6. Run Training
+    # Run Training
     run_training(
         model, train_loader, val_loader, config, 
         model_config=OmegaConf.to_container(cfg.model, resolve=True),
         data_config=OmegaConf.to_container(cfg.data, resolve=True)
     )
 
-    # 7. Post-training evaluation plots
+    # Post-training evaluation plots
     num_samples = cfg.training.get('num_val_samples', 0)
     if num_samples > 0 and config['save_path'] and os.path.exists(config['save_path']):
         print(f"\nTraining finished. Generating {num_samples} validation plots...")
@@ -393,12 +392,12 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     
-    # 1. Resolve paths
+    # Resolve paths
     config_path = os.path.abspath(args.config)
     config_dir = os.path.dirname(config_path)
     config_name = os.path.basename(config_path).replace(".yaml", "").replace(".yml", "")
     
-    # 2. Initialize Hydra from the directory of the provided config file
+    # Initialize Hydra from the directory of the provided config file
     with initialize_config_dir(version_base=None, config_dir=config_dir):
         cfg = compose(config_name=config_name)
         main(cfg)
