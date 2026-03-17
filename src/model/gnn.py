@@ -86,6 +86,9 @@ class XANES_E3GNN(nn.Module):
             nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity(),
             nn.Linear(256, n_out)
         )
+        # Add dropout after SiLU because dropout scales surviving neurons by 1/(1-p), 
+        # so adding it before could cause problems for z<0 values and since SiLU is not bounded
+        # the scale of the output is preserved.
         
         # Basis
         self.basis = MultiScaleGaussianBasis(

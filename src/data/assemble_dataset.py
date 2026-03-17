@@ -91,7 +91,8 @@ def parse_fdmnes_input(filepath):
         absorber_idx = [i for i, Z in enumerate(Z_numbers) if Z == z_absorber]
     else:
         # `absorber` overrides `Z_absorber` in case both clash 
-        z_absorber = Z_numbers[absorber_idx][0]
+        # Use np.atleast_1d to handle both scalar and array-like indices
+        z_absorber = np.atleast_1d(Z_numbers[absorber_idx])[0]
         # assuming that if `absorber` has multiple values, they all correspond to the same element
 
     return z_absorber, absorber_idx, cell_params, atom_data
