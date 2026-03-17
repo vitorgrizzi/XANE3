@@ -82,8 +82,8 @@ class XANES_E3GNN(nn.Module):
         
         self.readout_mlp = nn.Sequential(
             nn.Linear(readout_dim, 256),
-            nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity(),
             nn.SiLU(),
+            nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity(),
             nn.Linear(256, n_out)
         )
         
