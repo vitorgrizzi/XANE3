@@ -35,6 +35,9 @@ class GatedResidual(nn.Module):
     where `gate` is a per-channel scalar learned from the scalar (l=0) features
     of both the input and the message. It avoids breaking equivariance by explicitly
     broadcasting the scalar gates across the 2l+1 dimensions of higher-l irreps.
+
+    Computes gates inside node $i$ to decide how much to listen to the aggregated 
+    neighborhood versus its own history.
     """
     def __init__(self, irreps_in, irreps_out):
         super().__init__()
@@ -83,11 +86,13 @@ class GatedResidual(nn.Module):
         m_scalars = self._extract_scalars(m, self.scalar_slices_out)
         
         gate_input = torch.cat([x_scalars, m_scalars], dim=-1)
-        gate_values = self.gate_mlp(gate_input)  # [N, n_gate_values]
+        gate_values = self.gate_mlp(gate_input)  # [N, mul_0 + mul_1 + mul_2]
         
-        # Expand gates from shape [N, num_channels] to [N, num_channels * (2l+1)]
+        # Expand gates from shape [N, mul_0 + mul_1 + mul_2] to [N, 1*mul_0 + 3*mul_1 + 5*mul_2]
         gate_expanded = torch.repeat_interleave(gate_values, self.gate_repeats, dim=-1)
         
+        # This formulation helps to avoid over-smoothing because the network can choose to
+        # completely preserve the information from the previous layer by setting the gate to 1.
         return gate_expanded * residual + (1 - gate_expanded) * m
 
 
@@ -219,8 +224,9 @@ class CustomInteractionBlock(nn.Module):
         weights = self.fc(radial)
         
         # 2. Message computation via tensor product
-        x_j = x[edge_src]
-        m_ij = self.tp(x_j, edge_attr, weights)
+        x_j = x[edge_src] # (E, mul_in)
+        m_ij = self.tp(x_j, edge_attr, weights) # (E, mul_tp_out)
+        # Note that message only uses features from the source node
         
         # 3. Aggregate messages at destination nodes (Mean is more stable than Add)
         if HAS_TORCH_SCATTER:

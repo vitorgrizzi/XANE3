@@ -106,29 +106,28 @@ class XANES_E3GNN(nn.Module):
         else:
              raise ValueError("data.z is None")
              
-        pos = data.pos
-        edge_index = data.edge_index
-        batch = data.batch
+        pos = data.pos # (N, 3)
+        edge_index = data.edge_index # (2, E)
+        batch = data.batch # (N,)
         
         # Embed
-        h = self.embedding(z)
+        h = self.embedding(z) # (N, mul_0)
         
         # Edge attributes  (PBC-aware)
-        edge_src, edge_dst = edge_index
-        edge_shift = getattr(data, 'edge_shift', torch.zeros_like(pos[edge_src]))
-        vec = pos[edge_dst] - pos[edge_src] + edge_shift
-        edge_len = vec.norm(dim=1)
+        edge_src, edge_dst = edge_index # edge_src and edge_dst are of shape (E,)
+        edge_shift = getattr(data, 'edge_shift', torch.zeros_like(pos[edge_src])) # (E, 3)
+        vec = pos[edge_dst] - pos[edge_src] + edge_shift # (E, 3)
+        edge_len = vec.norm(dim=1) # (E,)
         edge_sh = o3.spherical_harmonics(
             self.irreps_sh, vec, normalize=True, normalization='component'
-        )
-        # Think of spherical harmonics as fixed "directional filters" for the edges
+        ) # (E, irreps_sh.dim)
         
         # Interaction Blocks
         for layer in self.layers:
             h = layer(
                 x=h, edge_attr=edge_sh, edge_length=edge_len,
                 edge_src=edge_src, edge_dst=edge_dst,
-            )
+            ) # (N, irreps_hidden.dim)
             
         # Slice features by irrep type using stored multiplicities
         current_idx = 0
