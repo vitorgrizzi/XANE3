@@ -73,67 +73,116 @@ def predict(model, atoms, r_max, num_energy_points=100):
     
     return energy_grid.numpy(), spectrum.squeeze().numpy()
 
+def tag_absorber_atoms(atoms, args):
+    """Applying given absorber tags or Z filters to an Atoms object."""
+    tags = np.zeros(len(atoms), dtype=int)
+    if args.absorber_z is not None:
+        z_array = atoms.get_atomic_numbers()
+        indices = np.where(z_array == args.absorber_z)[0]
+        if len(indices) > 0:
+            tags[indices] = 1
+    if args.tag_absorbers is not None:
+        tags[args.tag_absorbers] = 1
+    
+    if args.absorber_z is not None or args.tag_absorbers is not None:
+        atoms.set_tags(tags)
+
+def plot_spectrum(energies, intensities, title, output_path, target_xanes=None):
+    """Plots the predicted (and optionally target) spectrum."""
+    plt.figure(figsize=(8, 5))
+    plt.plot(energies, intensities, lw=2, color='navy', label='Predicted')
+    plt.xlabel("Energy (eV)")
+    plt.ylabel("Intensity (a.u.)")
+    
+    if target_xanes is not None:
+        try:
+            plt.plot(target_xanes[:, 0], target_xanes[:, 1], lw=1.5, color='darkorange', alpha=0.8, linestyle='--', label='Target')
+            plt.legend()
+        except Exception:
+            pass # ignore plotting target if it's malformed
+            
+    plt.title(title)
+    plt.grid(alpha=0.3)
+    plt.savefig(output_path)
+    plt.close()
+
 def main():
-    parser = argparse.ArgumentParser(description="Predict XANES spectrum for a structure.")
+    parser = argparse.ArgumentParser(description="Predict XANES spectrum for a structure or a database.")
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to best_model.pt")
-    parser.add_argument("--structure", type=str, required=True, help="Path to structure file (CIF, POSCAR, XYZ)")
-    parser.add_argument("--output", type=str, default="prediction.png", help="Path to save the plot")
+    parser.add_argument("--structure", type=str, help="Path to structure file (CIF, POSCAR, XYZ)")
+    parser.add_argument("--db", type=str, help="Path to ASE SQLite database for batch inference")
+    parser.add_argument("--plot_db", action="store_true", help="Generate and save a PNG plot for each database item")
+    parser.add_argument("--output", type=str, default="prediction.png", help="Path to save the plot or NPZ results")
     parser.add_argument("--tag_absorbers", type=int, nargs='+', help="Specific indices of absorber atoms (set tag=1)")
     parser.add_argument("--absorber_z", type=int, help="Atomic number (Z) of absorbers to auto-tag")
     
     args = parser.parse_args()
     
-    # Load Model
+    if not args.structure and not args.db:
+        parser.error("At least one of --structure or --db must be provided.")
+
     print(f"Loading model from {args.checkpoint}...")
     model, model_config, data_config = load_model(args.checkpoint)
     
-    # Prepare Structure
-    print(f"Reading structure from {args.structure}...")
-    atoms = read(args.structure)
-    
-    tags = np.zeros(len(atoms), dtype=int)
-    
-    # Option A: Automatic tagging by atomic number (Z)
-    if args.absorber_z is not None:
-        z_array = atoms.get_atomic_numbers()
-        indices = np.where(z_array == args.absorber_z)[0]
-        if len(indices) == 0:
-            print(f"Warning: No atoms with Z={args.absorber_z} found in structure.")
-        else:
-            print(f"Auto-tagged {len(indices)} atoms with Z={args.absorber_z} as absorbers.")
-            tags[indices] = 1
-            
-    # Option B: Manual tagging by index (overwrites/adds to Z-tagging)
-    if args.tag_absorbers is not None:
-        tags[args.tag_absorbers] = 1
+    # Configuration aliases
+    r_max = data_config['r_max']
+    num_e_points = model_config['num_energy_points']
 
-    # Apply tags if any were specified
-    if args.absorber_z is not None or args.tag_absorbers is not None:
-        atoms.set_tags(tags)
-    
-    # Predict
-    print("Running inference...")
-    try:
-        energies, intensities = predict(
-            model, 
-            atoms, 
-            r_max=data_config['r_max'], 
-            num_energy_points=model_config['num_energy_points']
-        )
+    # CASE 1: Single structure file
+    if args.structure:
+        print(f"Reading structure from {args.structure}...")
+        atoms = read(args.structure)
+        tag_absorber_atoms(atoms, args)
         
-        # Plotting
-        plt.figure(figsize=(8, 5))
-        plt.plot(energies, intensities, lw=2, color='navy')
-        plt.xlabel("Energy (eV)")
-        plt.ylabel("Intensity (a.u.)")
-        plt.title(f"Predicted XANES Spectrum: {os.path.basename(args.structure)}")
-        plt.grid(alpha=0.3)
-        plt.savefig(args.output)
-        print(f"Prediction saved to {args.output}")
-        
-    except ValueError as e:
-        print(f"Error: {e}")
-        print("Tip: Make sure the structure has absorber atoms tagged (tag=1) or use --absorber_z or --tag_absorbers.")
+        print("Running inference...")
+        try:
+            energies, intensities = predict(model, atoms, r_max, num_e_points)
+            title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
+            plot_spectrum(energies, intensities, title, args.output)
+            print(f"Prediction saved to {args.output}")
+        except ValueError as e:
+            print(f"Error: {e}\nTip: Ensure absorber atoms are tagged (tag=1).")
+
+    # CASE 2: ASE Database batch inference
+    elif args.db:
+        from ase.db import connect
+        print(f"Processing database: {args.db}")
+        results = []
+        plot_dir = "db_predictions"
+        if args.plot_db:
+            os.makedirs(plot_dir, exist_ok=True)
+
+        with connect(args.db) as db:
+            for row in db.select():
+                atoms = row.toatoms()
+                tag_absorber_atoms(atoms, args)
+                
+                try:
+                    energies, intensities = predict(model, atoms, r_max, num_e_points)
+                    results.append({
+                        'id': row.id,
+                        'source': row.get('source', 'unknown'),
+                        'energies': energies,
+                        'intensities': intensities
+                    })
+                    
+                    if args.plot_db:
+                        target = row.data.get('xanes', None)
+                        title = f"Predicted XANES Spectrum: DB ID {row.id}"
+                        out_path = os.path.join(plot_dir, f"prediction_id_{row.id}.png")
+                        plot_spectrum(energies, intensities, title, out_path, target)
+
+                except Exception as e:
+                    print(f"Skipping row {row.id}: {e}")
+
+        if results:
+            out_path = args.output if args.output.endswith('.npz') else "predictions.npz"
+            np.savez(out_path, results=results)
+            print(f"Saved {len(results)} predictions to {out_path}")
+            if args.plot_db:
+                print(f"Generated {len(results)} plots in '{plot_dir}/'")
+        else:
+            print("No predictions generated.")
 
 if __name__ == "__main__":
     main()
