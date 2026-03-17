@@ -14,12 +14,12 @@ from src.model import XANES_E3GNN
 from src.data import atoms_to_graph
 
 
-def load_model(checkpoint_path):
+def load_model(checkpoint_path, device):
     """
     Loads the trained model and its configuration directly from a self-contained checkpoint.
     """
     # Load checkpoint
-    checkpoint = torch.load(checkpoint_path, map_location=torch.device('cpu'))
+    checkpoint = torch.load(checkpoint_path, map_location=device)
     
     # Check if this is a training checkpoint (dict) or a raw state_dict
     if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
@@ -50,28 +50,31 @@ def load_model(checkpoint_path):
     )
     
     model.load_state_dict(state_dict)
+    model.to(device)
     model.eval() # Set model to evaluation mode, turns dropout into identity
     
     return model, model_config, data_config
 
-def predict(model, atoms, r_max, num_energy_points=100):
+def predict(model, atoms, r_max, device, num_energy_points=100):
     """Predicts the spectrum for an ASE Atoms object."""
     # Convert Atoms to PyG Data
     data = atoms_to_graph(atoms, r_max=r_max)
     
     # Add dummy batch attribute
     data.batch = torch.zeros(data.num_nodes, dtype=torch.long)
+    data = data.to(device)
     
     with torch.no_grad():
         # We use the energy grid parameters from the model's basis settings
         energy_grid = torch.linspace(
             model.basis.emin, 
             model.basis.emax, 
-            num_energy_points
+            num_energy_points,
+            device=device
         ) 
         spectrum = model.predict_spectra(data, energy_grid)
     
-    return energy_grid.numpy(), spectrum.squeeze().numpy()
+    return energy_grid.cpu().numpy(), spectrum.squeeze().cpu().numpy()
 
 def tag_absorber_atoms(atoms, args):
     """Applying given absorber tags or Z filters to an Atoms object."""
@@ -121,8 +124,11 @@ def main():
     if not args.structure and not args.db:
         parser.error("At least one of --structure or --db must be provided.")
 
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Using device: {device}")
+
     print(f"Loading model from {args.checkpoint}...")
-    model, model_config, data_config = load_model(args.checkpoint)
+    model, model_config, data_config = load_model(args.checkpoint, device)
     
     # Configuration aliases
     r_max = data_config['r_max']
@@ -136,7 +142,7 @@ def main():
         
         print("Running inference...")
         try:
-            energies, intensities = predict(model, atoms, r_max, num_e_points)
+            energies, intensities = predict(model, atoms, r_max, device, num_e_points)
             title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
             plot_spectrum(energies, intensities, title, args.output)
             print(f"Prediction saved to {args.output}")
@@ -158,7 +164,7 @@ def main():
                 tag_absorber_atoms(atoms, args)
                 
                 try:
-                    energies, intensities = predict(model, atoms, r_max, num_e_points)
+                    energies, intensities = predict(model, atoms, r_max, device, num_e_points)
                     results.append({
                         'id': row.id,
                         'source': row.get('source', 'unknown'),
