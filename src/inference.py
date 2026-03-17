@@ -8,6 +8,8 @@ import argparse
 import os
 import torch
 import numpy as np
+import matplotlib
+matplotlib.use('Agg') # Set non-interactive backend to prevent hanging on headless environments
 import matplotlib.pyplot as plt
 from ase.io import read
 from src.model import XANES_E3GNN
