@@ -26,19 +26,19 @@ class SpectrumLoss(nn.Module):
         loss_0 = self.mse(pred_y, true_y)
         
         # Calculate energy spacing (delta E)
-        de = energy_grid[1:] - energy_grid[:-1] # [N_E - 1]
+        dE = energy_grid[1:] - energy_grid[:-1] # [N_E - 1]
         
-        # 2. Gradient MSE (1st derivative: d_intensity / d_energy)
-        diff_pred = (pred_y[:, 1:] - pred_y[:, :-1]) / de
-        diff_true = (true_y[:, 1:] - true_y[:, :-1]) / de
+        # 2. Gradient MSE (1st derivative)
+        diff_pred = (pred_y[:, 1:] - pred_y[:, :-1]) / dE
+        diff_true = (true_y[:, 1:] - true_y[:, :-1]) / dE
         loss_1 = self.mse(diff_pred, diff_true) 
 
-        # 3. Laplacian MSE (2nd derivative: d^2_intensity / d_energy^2)
+        # 3. Laplacian MSE (2nd derivative)
         loss_2 = torch.tensor(0.0, device=pred_y.device)
         if self.lambda_lap > 0:
-            de_lap = 0.5 * (de[1:] + de[:-1])
-            lap_pred = (diff_pred[:, 1:] - diff_pred[:, :-1]) / de_lap
-            lap_true = (diff_true[:, 1:] - diff_true[:, :-1]) / de_lap
+            dE_lap = 0.5 * (dE[1:] + dE[:-1])
+            lap_pred = (diff_pred[:, 1:] - diff_pred[:, :-1]) / dE_lap
+            lap_true = (diff_true[:, 1:] - diff_true[:, :-1]) / dE_lap
             loss_2 = self.mse(lap_pred, lap_true)
             
         # 4. E0 Loss (L1)
