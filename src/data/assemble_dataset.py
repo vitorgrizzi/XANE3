@@ -106,7 +106,8 @@ def save_to_database(dataset, db_path):
             # parameter that is designed for array-like objects. 
             spectrum = atoms.info.pop('FDMNES-xanes', None)
             source = atoms.info.pop('source_dir', 'unknown')
-            Z_abs = atoms.get_atomic_numbers()[atoms.get_tags() == 1][0]       
+            e0_val = atoms.info.pop('E0', 0)
+            Z_abs = int(atoms.get_atomic_numbers()[atoms.get_tags() == 1][0])       
 
             # key_value_pairs: Searchable metadata (values must be scalars or strings)
             # data: Heavy arrays (Spectra, Forces), stored as binary
@@ -114,7 +115,8 @@ def save_to_database(dataset, db_path):
                      data={'xanes': spectrum}, 
                      key_value_pairs={'source': source, 
                                       'absorber_z': Z_abs,
-                                      'n_atoms': len(atoms)})
+                                      'n_atoms': len(atoms),
+                                      'E0': e0_val})
             
     print(f"Saved {len(dataset)} structures to SQLite database: {os.path.join(db_path, 'xanes_data_test.db')}")
 
@@ -127,15 +129,21 @@ def process_directory_tree(root_dir, db_save_dir='.'):
     # Recursively traversing root_dir tree
     for root, dirs, files in os.walk(root_dir):
         
-        # 1. Check for convolution file
+        # 1. Check for basic files
         conv_file = None
+        stdout_file = None
         for file in files:
             if file.endswith('conv.txt'):
                 conv_file = file
-                break
+            elif file.endswith('stdout.txt'):
+                stdout_file = file
         
         # If no spectrum found, skip this folder
         if conv_file is None:
+            continue
+            
+        if stdout_file is None:
+            print(f"Skipping {root}: No stdout.txt file found.")
             continue
             
         # 2. Check for input file
@@ -145,9 +153,30 @@ def process_directory_tree(root_dir, db_save_dir='.'):
             
         # Paths
         conv_path = os.path.join(root, conv_file)
+        stdout_path = os.path.join(root, stdout_file)
         input_path = os.path.join(root, input_file_name)
         
         try:
+            # --- Extract E_edge from stdout.txt ---
+            e_edges = set()
+            with open(stdout_path, 'r') as f:
+                for line in f:
+                    if 'E_edge' in line and '=' in line and 'eV' in line:
+                        try:
+                            val_str = line.split('=')[1].split('eV')[0].strip()
+                            e_edges.add(float(val_str))
+                        except Exception:
+                            pass
+            
+            if len(e_edges) == 0:
+                print(f"Skipping {root}: No E_edge found in {stdout_file}.")
+                continue
+            elif len(e_edges) > 1:
+                print(f"Skipping {root}: Conflicting E_edge values found in {stdout_file}: {e_edges}")
+                continue
+                
+            e0_val = e_edges.pop()
+
             # --- Extract Spectrum ---
             # Load raw (N, 2) data. Comments usually start with ! or #, adjust if needed.
             spectrum = np.loadtxt(conv_path, skiprows=1)
@@ -184,8 +213,9 @@ def process_directory_tree(root_dir, db_save_dir='.'):
                 print(f"Skipping {root}: No matching Z_absorber.")
                 continue
 
-            # Storing spectrum data
+            # Storing data
             atoms.info['FDMNES-xanes'] = spectrum
+            atoms.info['E0'] = e0_val
             
             # Use directory name as an ID/Name
             atoms.info['source_dir'] = root

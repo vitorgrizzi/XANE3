@@ -21,7 +21,8 @@ class XANES_E3GNN(nn.Module):
                  basis_scales=[0.1, 0.5, 1.0],
                  emin=-10, emax=50,
                  dropout=0.1,
-                 global_bg=True):
+                 global_bg=True,
+                 pred_E0=False):
         super().__init__()
         
         # Store multiplicities for use in forward()
@@ -86,6 +87,14 @@ class XANES_E3GNN(nn.Module):
             nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity(),
             nn.Linear(256, n_out)
         )
+        
+        self.pred_E0 = pred_E0
+        if self.pred_E0:
+            self.e0_readout = nn.Sequential(
+                nn.Linear(readout_dim, readout_dim // 2),
+                nn.SiLU(),
+                nn.Linear(readout_dim // 2, 1)
+            )
         # Add dropout after SiLU because dropout scales surviving neurons by 1/(1-p), 
         # so adding it before could cause problems for z<0 values and since SiLU is not bounded
         # the scale of the output is preserved.
@@ -174,12 +183,18 @@ class XANES_E3GNN(nn.Module):
         z_readout = torch.cat([s_a, c, norm_v, norm_t], dim=1) 
         coeffs = self.readout_mlp(z_readout)
         
-        return coeffs
+        e0 = None
+        if self.pred_E0:
+            e0 = self.e0_readout(z_readout)
+            
+        return coeffs, e0
     
     def predict_spectra(self, data, energy_grid):
-        coeffs = self.forward(data) # [n_graphs_in_batch, n_basis]
+        coeffs, e0 = self.forward(data) # coeffs: [n_graphs_in_batch, n_basis], e0: [n_graphs_in_batch, 1]
+            
         energy_grid = energy_grid.to(coeffs.device) # device guard
         basis_matrix = self.basis(energy_grid) # [N_E, n_basis]
         
         spectra = torch.matmul(coeffs, basis_matrix.T) # [n_graphs_in_batch, N_E]
-        return spectra
+        
+        return spectra, e0

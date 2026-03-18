@@ -37,6 +37,7 @@ class XANESDataset(InMemoryDataset):
         * ``edge_shift``      (E, 3) Cartesian PBC shift for each edge
         * ``absorber_mask``   (N,) bool, True for the single absorber site
         * ``y``               (1, N_E) interpolated XANES spectrum
+        * ``E0``              (1,) absolute edge energy (default 0.0)
     """
     
     def __init__(
@@ -189,7 +190,9 @@ class XANESDataset(InMemoryDataset):
                 # Use helper to build graph
                 try:
                     data = atoms_to_graph(atoms, r_max=self.r_max)
-                    data.y = y # Add target
+                    data.y = y        # Add spectrum target
+                    # Add E0 target as a graph-level feature
+                    data.E0 = torch.tensor([row.get('E0', 0.0)], dtype=torch.float)
                     
                     if self.pre_transform is not None:
                         data = self.pre_transform(data)

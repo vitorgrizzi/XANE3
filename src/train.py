@@ -26,19 +26,20 @@ def validate(model, loader, criterion, device, energy_grid):
     total_mse = 0
     total_grad = 0
     total_lap = 0
-
+    total_e0 = 0
     # No need to compute gradients for validation
     with torch.no_grad():
         for data in loader:
             data = data.to(device)
-            spectra_pred = model.predict_spectra(data, energy_grid)
-            loss, mse, grad_loss, lap_loss = criterion(spectra_pred, data.y, energy_grid)
+            spectra_pred, e0_pred = model.predict_spectra(data, energy_grid)
+            loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, energy_grid, e0_pred, data.E0.view(-1, 1))
             total_loss += loss.item() * data.num_graphs
             total_mse += mse.item() * data.num_graphs
             total_grad += grad_loss.item() * data.num_graphs
             total_lap += lap_loss.item() * data.num_graphs
+            total_e0 += e0_loss.item() * data.num_graphs if isinstance(e0_loss, torch.Tensor) else e0_loss * data.num_graphs
     n = len(loader.dataset)
-    return total_loss / n, total_mse / n, total_grad / n, total_lap / n
+    return total_loss / n, total_mse / n, total_grad / n, total_lap / n, total_e0 / n
 
 
 def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_clip=None):
@@ -47,6 +48,7 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_c
     total_mse = 0
     total_grad = 0
     total_lap = 0
+    total_e0 = 0
     
     # Reset GPU memory stats to measure peak memory usage during current epoch only
     if torch.cuda.is_available():
@@ -56,8 +58,8 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_c
         batch_data = batch_data.to(device)
         optimizer.zero_grad() # erases gradients from previous step (pytorch accumulates gradients by default)
         
-        spectra_pred = model.predict_spectra(batch_data, energy_grid)
-        loss, mse, grad_loss, lap_loss = criterion(spectra_pred, batch_data.y, energy_grid)
+        spectra_pred, e0_pred = model.predict_spectra(batch_data, energy_grid)
+        loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, energy_grid, e0_pred, batch_data.E0.view(-1, 1))
         
         # Backpropagate loss through computational graph to fill .grad attribute of model parameter tensors
         loss.backward() 
@@ -75,9 +77,10 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_c
         total_mse += mse.item() * batch_data.num_graphs
         total_grad += grad_loss.item() * batch_data.num_graphs
         total_lap += lap_loss.item() * batch_data.num_graphs
+        total_e0 += e0_loss.item() * batch_data.num_graphs if isinstance(e0_loss, torch.Tensor) else e0_loss * batch_data.num_graphs
         
     n = len(loader.dataset)
-    return total_loss / n, total_mse / n, total_grad / n, total_lap / n
+    return total_loss / n, total_mse / n, total_grad / n, total_lap / n, total_e0 / n
 
 
 def run_training(model, train_loader, val_loader, config, model_config=None, data_config=None):
@@ -139,8 +142,8 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
             f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
             f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
             f.write("-" * 40 + "\n")
-            f.write(f"{'Epoch':<8} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
-            f.write("-" * 148 + "\n")
+            f.write(f"{'Epoch':<8} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0':<10} {'V E0':<10} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+            f.write("-" * 170 + "\n")
     elif log_path and start_epoch > 0:
         with open(log_path, 'a') as f:
             f.write(f"--- Resumed training from epoch {start_epoch + 1} ---\n")
@@ -175,10 +178,10 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
              criterion.lambda_grad = max_lambda_grad
              criterion.lambda_lap = max_lambda_lap
              
-        train_loss, train_mse, train_grad, train_lap = train_epoch(
+        train_loss, train_mse, train_grad, train_lap, train_e0 = train_epoch(
             model, train_loader, optimizer, criterion, device, energy_grid, config.get('grad_clip')
         ) 
-        val_loss, val_mse, val_grad, val_lap = validate(model, val_loader, criterion, device, energy_grid)
+        val_loss, val_mse, val_grad, val_lap, val_e0 = validate(model, val_loader, criterion, device, energy_grid)
         epoch_time_min = (time.time() - epoch_start) / 60
 
         is_annealing_phase = use_loss_annealing and epoch < warmup_epochs + fade_epochs
@@ -210,6 +213,8 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
                 "val_grad": val_grad,
                 "train_lap": train_lap,
                 "val_lap": val_lap,
+                "train_e0": train_e0,
+                "val_e0": val_e0,
                 "lambda_grad": criterion.lambda_grad,
                 "lambda_lap": criterion.lambda_lap,
                 "lr": current_lr,
@@ -224,7 +229,7 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
                 f.write(
                     f"{epoch+1:<8} {train_loss:<12.4f} {val_loss:<12.4f} "
                     f"{train_mse:<12.4f} {val_mse:<12.4f} {train_grad:<12.4f} {val_grad:<12.4f} "
-                    f"{train_lap:<12.4f} {val_lap:<12.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
+                    f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<10.4f} {val_e0:<10.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
                 )
             
         # Checkpointing
@@ -318,13 +323,15 @@ def main(cfg: DictConfig):
         emin=cfg.model.emin,
         emax=cfg.model.emax,
         dropout=cfg.model.get('dropout', 0.1),
-        global_bg=cfg.model.get('global_bg', True)
+        global_bg=cfg.model.get('global_bg', True),
+        pred_E0=cfg.model.get('pred_E0', False)
     ).to(device)
     
     # Optimization & Criterion parameters
     lambda_grad = cfg.training.get('lambda_grad', 0.5)
     lambda_lap = cfg.training.get('lambda_lap', 0.0)
-    criterion = SpectrumLoss(lambda_grad=lambda_grad, lambda_lap=lambda_lap)
+    lambda_e0 = cfg.training.get('lambda_e0', 1.0)
+    criterion = SpectrumLoss(lambda_grad=lambda_grad, lambda_lap=lambda_lap, lambda_e0=lambda_e0)
     energy_grid = torch.linspace(cfg.model.emin, cfg.model.emax, cfg.model.num_energy_points).to(device)
     
     config = {

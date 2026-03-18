@@ -17,6 +17,7 @@ model:
   num_energy_points: 150 # number of energy points
   dropout: 0.05 # dropout rate
   global_bg: true # whether to use a global background for the edge step
+  pred_E0: false # whether to predict absolute edge energy
   # emin, emax, num_energy_points must match the values used in the dataset creation
 
 training:
@@ -24,8 +25,9 @@ training:
   batch_size: 8 # batch size
   epochs: 150 # number of epochs
   weight_decay: 0.01 # weight decay
-  lambda_grad: 200 # regularization factor for the gradient matching loss
-  lambda_lap: 100 # regularization factor for the laplacian (2nd deriv) loss
+  lambda_grad: 15.0 # regularization factor for the gradient matching loss
+  lambda_lap: 12.0 # regularization factor for the laplacian (2nd deriv) loss
+  lambda_e0: 1.0 # regularization factor for the E0 L1 loss
   use_loss_annealing: true # gradually turn on laplacian/derivative losses
   warmup_epochs: 20 # number of epochs to train with pure MSE loss
   fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties

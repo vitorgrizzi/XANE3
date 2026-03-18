@@ -48,7 +48,8 @@ def load_model(checkpoint_path, device):
         emin=model_config['emin'],
         emax=model_config['emax'],
         dropout=model_config['dropout'],
-        global_bg=model_config['global_bg']
+        global_bg=model_config['global_bg'],
+        pred_E0=model_config.get('pred_E0', False)
     )
     
     model.load_state_dict(state_dict)
@@ -74,9 +75,10 @@ def predict(model, atoms, r_max, device, num_energy_points=100):
             num_energy_points,
             device=device
         ) 
-        spectrum = model.predict_spectra(data, energy_grid)
-    
-    return energy_grid.cpu().numpy(), spectrum.squeeze().cpu().numpy()
+        
+        spectrum, e0 = model.predict_spectra(data, energy_grid)
+        e0_val = e0.item() if e0 is not None else None
+        return energy_grid.cpu().numpy(), spectrum.squeeze().cpu().numpy(), e0_val
 
 def tag_absorber_atoms(atoms, args):
     """Applying given absorber tags or Z filters to an Atoms object."""
@@ -153,8 +155,12 @@ def main():
         
         print("Running inference...")
         try:
-            energies, intensities = predict(model, atoms, r_max, device, num_e_points)
-            title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
+            energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
+            if e0_pred is not None:
+                title = f"Predicted XANES (E0: {e0_pred:.2f} eV): {os.path.basename(args.structure)}"
+            else:
+                title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
+                
             plot_spectrum(energies, intensities, title, args.output)
             print(f"Prediction saved to {args.output}")
         except ValueError as e:
@@ -175,13 +181,21 @@ def main():
                 tag_absorber_atoms(atoms, args)
                 
                 try:
-                    energies, intensities = predict(model, atoms, r_max, device, num_e_points)
-                    results.append({
+                    res_dict = {
                         'id': row.id,
-                        'source': row.get('source', 'unknown'),
-                        'energies': energies,
-                        'intensities': intensities
-                    })
+                        'source': row.get('source', 'unknown')
+                    }
+                    
+                    energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
+                    if e0_pred is not None:
+                        title = f"Predicted XANES (E0: {e0_pred:.2f} eV): DB ID {row.id}"
+                        res_dict['E0_pred'] = e0_pred
+                    else:
+                        title = f"Predicted XANES Spectrum: DB ID {row.id}"
+                        
+                    res_dict['energies'] = energies
+                    res_dict['intensities'] = intensities
+                    results.append(res_dict)
                     
                     if args.plot_db:
                         target = row.data.get('xanes', None)
@@ -197,7 +211,6 @@ def main():
                             except Exception as n_err:
                                 print(f"Warning: normalization of target failed for row {row.id}: {n_err}")
                                 
-                        title = f"Predicted XANES Spectrum: DB ID {row.id}"
                         out_path = os.path.join(plot_dir, f"prediction_id_{row.id}.png")
                         plot_spectrum(energies, intensities, title, out_path, target)
 
