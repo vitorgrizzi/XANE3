@@ -6,20 +6,15 @@ Usage:
 """
 import argparse
 import os
-import sys
-
-print("Initializing imports...", flush=True)
 import torch
-print("Imported torch.", flush=True)
-
 import numpy as np
 import matplotlib
 matplotlib.use('Agg') # Set non-interactive backend to prevent hanging on headless environments
 import matplotlib.pyplot as plt
 from ase.io import read
 from src.model import XANES_E3GNN
-from src.data import atoms_to_graph
-print("All modules imported.", flush=True)
+from src.data import XANESDataset, atoms_to_graph
+
 
 def load_model(checkpoint_path, device):
     """
@@ -35,7 +30,7 @@ def load_model(checkpoint_path, device):
         data_config = checkpoint.get('data_config')
     else:
         raise ValueError("Provided checkpoint is not a valid training dictionary or is missing configuration blocks.")
-    print("Using model and data configuration from checkpoint.", flush=True)
+    print("Using model and data configuration from checkpoint.")
 
     # Initialize model with config parameters
     model = XANES_E3GNN(
@@ -117,7 +112,6 @@ def plot_spectrum(energies, intensities, title, output_path, target_xanes=None):
     plt.close()
 
 def main():
-    print("Parsing arguments...", flush=True)
     parser = argparse.ArgumentParser(description="Predict XANES spectrum for a structure or a database.")
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to best_model.pt")
     parser.add_argument("--structure", type=str, help="Path to structure file (CIF, POSCAR, XYZ)")
@@ -132,11 +126,10 @@ def main():
     if not args.structure and not args.db:
         parser.error("At least one of --structure or --db must be provided.")
 
-    print("Checking CUDA availability...", flush=True)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Using device: {device}", flush=True)
+    print(f"Using device: {device}")
 
-    print(f"Loading model from {args.checkpoint}...", flush=True)
+    print(f"Loading model from {args.checkpoint}...")
     model, model_config, data_config = load_model(args.checkpoint, device)
     
     # Configuration aliases
@@ -183,6 +176,18 @@ def main():
                     
                     if args.plot_db:
                         target = row.data.get('xanes', None)
+                        if target is not None:
+                            try:
+                                target = np.asarray(target)
+                                if target.ndim == 2:
+                                    # Normalize target XANES using the same logic as training
+                                    idx = np.argsort(target[:, 0])
+                                    E_raw, mu_raw = target[idx, 0], target[idx, 1]
+                                    norm_xas, _ = XANESDataset.normalize_xanes(E=E_raw, mu=mu_raw)
+                                    target = norm_xas
+                            except Exception as n_err:
+                                print(f"Warning: normalization of target failed for row {row.id}: {n_err}")
+                                
                         title = f"Predicted XANES Spectrum: DB ID {row.id}"
                         out_path = os.path.join(plot_dir, f"prediction_id_{row.id}.png")
                         plot_spectrum(energies, intensities, title, out_path, target)
