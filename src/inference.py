@@ -99,14 +99,23 @@ def plot_spectrum(energies, intensities, title, output_path, target_xanes=None):
     plt.xlabel("Energy (eV)")
     plt.ylabel("Intensity (a.u.)")
     
+    # Limit x-axis to predicted energies
+    plt.xlim(energies.min(), energies.max())
+    
+    mse_text = ""
     if target_xanes is not None:
         try:
             plt.plot(target_xanes[:, 0], target_xanes[:, 1], lw=1.5, color='darkorange', alpha=0.8, linestyle='--', label='Target')
             plt.legend()
+            
+            # Calculate MSE over the predicted range
+            target_interp = np.interp(energies, target_xanes[:, 0], target_xanes[:, 1])
+            mse = np.mean((intensities - target_interp)**2)
+            mse_text = f" (MSE: {mse:.4f})"
         except Exception:
             pass # ignore plotting target if it's malformed
             
-    plt.title(title)
+    plt.title(title + mse_text)
     plt.grid(alpha=0.3)
     plt.savefig(output_path)
     plt.close()
