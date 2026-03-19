@@ -69,16 +69,26 @@ def generate_validation_plots(
         data = data.to(device)
         
         with torch.no_grad():
-            spectrum_pred = model.predict_spectra(data, energy_grid).cpu().squeeze().numpy()
+            spectra_pred, e0_pred = model.predict_spectra(data, energy_grid)
+            spectrum_pred = spectra_pred.cpu().squeeze().numpy()
             spectrum_true = data.y.cpu().squeeze().numpy()
 
         mse = np.mean((spectrum_true - spectrum_pred)**2)
+        
+        # Build title with optional E0 information
+        title = f"Val Index: {idx}\nMSE: {mse:.4f}"
+        if e0_pred is not None and hasattr(data, 'E0'):
+            e0_true = data.E0.item()
+            e0_p = e0_pred.item()
+            title += f"\nE0: p={e0_p:.2f}, t={e0_true:.2f}"
+        elif e0_pred is not None:
+            title += f"\nE0 (pred): {e0_pred.item():.2f}"
         
         plot_spectra_comparison(
             energies, 
             spectrum_true, 
             spectrum_pred, 
-            title=f"Val Index: {idx}\nMSE: {mse:.4f}",
+            title=title,
             ax=axes[i],
             show_legend=(i == 0)
         )
