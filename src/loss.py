@@ -22,27 +22,33 @@ class SpectrumLoss(nn.Module):
             pred_y: [batch_size, N_E]
             true_y: [batch_size, N_E]
         """
-        # 1. Intensity MSE
+        # Intensity MSE
         loss_0 = self.mse(pred_y, true_y)
         
-        # Calculate energy spacing (delta E)
-        dE = energy_grid[1:] - energy_grid[:-1] # [N_E - 1]
-        
-        # 2. Gradient MSE (1st derivative)
-        diff_pred = (pred_y[:, 1:] - pred_y[:, :-1]) / dE
-        diff_true = (true_y[:, 1:] - true_y[:, :-1]) / dE
-        loss_1 = self.mse(diff_pred, diff_true) 
+        # Initialize penalties
+        loss_1 = torch.zeros_like(loss_0)
+        loss_2 = torch.zeros_like(loss_0)
 
-        # 3. Laplacian MSE (2nd derivative)
-        loss_2 = torch.tensor(0.0, device=pred_y.device)
-        if self.lambda_lap > 0:
-            dE_lap = 0.5 * (dE[1:] + dE[:-1])
-            lap_pred = (diff_pred[:, 1:] - diff_pred[:, :-1]) / dE_lap
-            lap_true = (diff_true[:, 1:] - diff_true[:, :-1]) / dE_lap
-            loss_2 = self.mse(lap_pred, lap_true)
+        # I check here to avoid computing derivatives during warmup 
+        # or when they are not needed
+        if self.lambda_grad > 0 or self.lambda_lap > 0:
+            dE = energy_grid[1:] - energy_grid[:-1]
+            diff_pred = (pred_y[:, 1:] - pred_y[:, :-1]) / dE
+            diff_true = (true_y[:, 1:] - true_y[:, :-1]) / dE
             
-        # 4. E0 Loss (L1)
-        loss_e0 = torch.tensor(0.0, device=pred_y.device)
+            # Compute Gradient loss if needed
+            if self.lambda_grad > 0:
+                loss_1 = self.mse(diff_pred, diff_true)
+
+            # Compute Laplacian loss if needed
+            if self.lambda_lap > 0:
+                dE_lap = 0.5 * (dE[1:] + dE[:-1]) # [N_E - 2]
+                lap_pred = (diff_pred[:, 1:] - diff_pred[:, :-1]) / dE_lap
+                lap_true = (diff_true[:, 1:] - diff_true[:, :-1]) / dE_lap
+                loss_2 = self.mse(lap_pred, lap_true)
+
+        # E0 Loss (L1)
+        loss_e0 = torch.zeros_like(loss_0)
         if pred_e0 is not None and true_e0 is not None:
             loss_e0 = self.l1(pred_e0, true_e0)
         
