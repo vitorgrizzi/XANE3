@@ -53,11 +53,11 @@ class AbsorberQueryAttention(nn.Module):
         q_global = q_global / count  # [N_graphs, n_scalars]
 
         # Expand query to all nodes in the graph
-        q_expanded = q_global[batch]               # [N_nodes, n_scalars]
+        q_expanded = q_global[batch] # [N_nodes, n_scalars]
         
         # Attention scores
         cat_features = torch.cat([q_expanded, scalars], dim=1)
-        e = self.attn_mlp(cat_features)            # [N_nodes, 1]
+        e = self.attn_mlp(cat_features) # [N_nodes, 1]
         
         # Mask out the absorber itself (score = -inf)
         e = e.masked_fill(absorber_mask.unsqueeze(1), -1e9)

@@ -327,6 +327,11 @@ def main(cfg: DictConfig):
         pred_E0=cfg.model.get('pred_E0', False)
     ).to(device)
     
+    if cfg.model.get('pred_E0', False) and hasattr(dataset, 'e0_mean'):
+        model.e0_mean.fill_(dataset.e0_mean)
+        model.e0_std.fill_(dataset.e0_std)
+
+    
     # Optimization & Criterion parameters
     lambda_grad = cfg.training.get('lambda_grad', 0.5)
     lambda_lap = cfg.training.get('lambda_lap', 0.0)

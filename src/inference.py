@@ -77,7 +77,13 @@ def predict(model, atoms, r_max, device, num_energy_points=100):
         ) 
         
         spectrum, e0 = model.predict_spectra(data, energy_grid)
-        e0_val = e0.item() if e0 is not None else None
+        
+        # Un-normalize E0 prediction physically using the model's saved buffers
+        if e0 is not None:
+            e0_val = (e0.item() * model.e0_std.item()) + model.e0_mean.item()
+        else:
+            e0_val = None
+            
         return energy_grid.cpu().numpy(), spectrum.squeeze().cpu().numpy(), e0_val
 
 def tag_absorber_atoms(atoms, args):

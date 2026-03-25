@@ -100,7 +100,7 @@ class MultiScaleGaussianBasis(nn.Module):
             # it) is different for each atom (predicted along the coefficients c_k of 
             # the Gaussians). 
             
-            # Note: This sigmoid function is exactly the Fermi-Dirac distribution, where 
-            #       bg_width = k_b*T and bg_center = E0. 
+            # Note: This sigmoid is exactly the Fermi-Dirac distribution up to a minus sign 
+            #       in the exponential argument, where bg_width = k_b*T and bg_center = E0. 
             
         return B

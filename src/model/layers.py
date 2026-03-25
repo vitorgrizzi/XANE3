@@ -81,7 +81,7 @@ class GatedResidual(nn.Module):
         return torch.cat([x[:, start:end] for start, end in slices], dim=-1)
 
     def forward(self, x, m):
-        residual = self.sc(x)
+        residual = self.sc(x) # self-interaction
         x_scalars = self._extract_scalars(x, self.scalar_slices_in)
         m_scalars = self._extract_scalars(m, self.scalar_slices_out)
         

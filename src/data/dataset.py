@@ -63,6 +63,10 @@ class XANESDataset(InMemoryDataset):
             emin / emax / num_energy_points: Target energy grid for spectrum interpolation.
             preprocess: If True, forces reprocessing of the dataset even if processed files exist.
             filter_multiple_absorbers: If True, only keep graphs with exactly one absorber atom.
+
+        OBS1: Because the dataset fits in memory, PyG just concatenates all graphs into a single, big, 
+              disjoint graph `_data` in which individual graphs are identified by an index tensor `_slices` 
+              that tell us where each graph begins and ends. 
         """
         self.db_path = db_path
         self.r_max = r_max
@@ -94,6 +98,19 @@ class XANESDataset(InMemoryDataset):
         if os.path.exists(self.processed_paths[0]):
             self.load(self.processed_paths[0])
         # Note that processed_path is created by the super().__init__() method
+
+        # 5. Normalize E0 on the fly
+        if len(self) > 0 and hasattr(self[0], 'E0'):
+            e0_all = torch.cat([data.E0 for data in self], dim=0)
+            self.e0_mean = float(e0_all.mean())
+            self.e0_std = float(e0_all.std())
+            if self.e0_std < 1e-6:
+                self.e0_std = 1.0
+
+            # PyG handles the internal structures differently depending on the version
+            if hasattr(self, '_data') and getattr(self._data, 'E0', None) is not None:
+                self._data.E0 = (self._data.E0 - self.e0_mean) / self.e0_std
+
 
     @staticmethod
     def normalize_xanes(E=None, mu=None, E0=None, pre_range=(-55, -20), post_range=(80, 150), post_order=1):
@@ -190,9 +207,8 @@ class XANESDataset(InMemoryDataset):
                 # Use helper to build graph
                 try:
                     data = atoms_to_graph(atoms, r_max=self.r_max)
-                    data.y = y        # Add spectrum target
-                    # Add E0 target as a graph-level feature
-                    data.E0 = torch.tensor([row.get('E0', 0.0)], dtype=torch.float)
+                    data.y = y # Add spectrum target
+                    data.E0 = torch.tensor([row.get('E0', 0.0)], dtype=torch.float) # Add E0 target as a graph-level feature
                     
                     if self.pre_transform is not None:
                         data = self.pre_transform(data)

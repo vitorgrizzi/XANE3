@@ -87,6 +87,9 @@ class XANES_E3GNN(nn.Module):
             nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity(),
             nn.Linear(256, n_out)
         )
+        # Add dropout after SiLU because dropout scales surviving neurons by 1/(1-p), 
+        # so adding it before could cause problems for z<0 values and since SiLU is not bounded
+        # the scale of the output is preserved.
         
         self.pred_E0 = pred_E0
         if self.pred_E0:
@@ -95,10 +98,11 @@ class XANES_E3GNN(nn.Module):
                 nn.SiLU(),
                 nn.Linear(readout_dim // 2, 1)
             )
-        # Add dropout after SiLU because dropout scales surviving neurons by 1/(1-p), 
-        # so adding it before could cause problems for z<0 values and since SiLU is not bounded
-        # the scale of the output is preserved.
-        
+            # Register buffers so the model nows how to reconstruct E0 from z-scores. 
+            # Standard values are just identity placeholders (updated in train.py)
+            self.register_buffer('e0_mean', torch.tensor(0.0))
+            self.register_buffer('e0_std', torch.tensor(1.0))
+
         # Basis
         self.basis = MultiScaleGaussianBasis(
             n_basis=num_basis, emin=emin, emax=emax, scales_ratios=basis_scales, global_bg=global_bg
