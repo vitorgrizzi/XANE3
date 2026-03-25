@@ -292,6 +292,7 @@ def main(cfg: DictConfig):
         num_energy_points=cfg.model.num_energy_points,
         preprocess=cfg.data.get('preprocess', False),
         filter_multiple_absorbers=cfg.data.get('filter_multiple_absorbers', False),
+        e0_filter_range=cfg.data.get('e0_filter_range', None),
     )
     
     # Split dataset into train and validation

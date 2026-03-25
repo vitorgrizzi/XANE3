@@ -14,8 +14,6 @@ from ase.neighborlist import neighbor_list
 from tqdm import tqdm
 
 
-
-
 class XANESDataset(InMemoryDataset):
     """
     In-memory dataset for XANES spectra prediction.
@@ -51,6 +49,7 @@ class XANESDataset(InMemoryDataset):
         num_energy_points: int = 150,
         preprocess: bool = False,
         filter_multiple_absorbers: bool = False,
+        e0_filter_range: tuple[float, float] | None = None, # (min_e0, max_e0)
         transform=None,
         pre_transform=None,
     ):
@@ -75,6 +74,7 @@ class XANESDataset(InMemoryDataset):
         self.num_energy_points = num_energy_points
         self.target_energy_grid = torch.linspace(emin, emax, num_energy_points)
         self.filter_multiple_absorbers = filter_multiple_absorbers
+        self.e0_filter_range = e0_filter_range
         
         # 1. Direct path loading
         if processed_path is not None and os.path.exists(processed_path):
@@ -190,7 +190,7 @@ class XANESDataset(InMemoryDataset):
                 raw_y = raw_spectrum[sort_idx, 1]
                 
                 # Apply the proper physical normalization before interpolation since the 
-                # energy range of the raw data is larger than `uniform_energy_grid`
+                # energy range of the raw data is larger than or equal to `uniform_energy_grid`
                 try:
                     norm_xas, _ = self.normalize_xanes(E=raw_e, mu=raw_y)
                     norm_y = norm_xas[:, 1]
@@ -206,9 +206,17 @@ class XANESDataset(InMemoryDataset):
 
                 # Use helper to build graph
                 try:
+                    e0_val = float(row.get('E0', 0.0))
+                    
+                    # Filter out E0 outliers (e.g. non-Fe elements) if range is provided
+                    if self.e0_filter_range is not None:
+                        e_min, e_max = self.e0_filter_range
+                        if not (e_min <= e0_val <= e_max):
+                            continue # Skip non-Iron or outlier energy levels
+
                     data = atoms_to_graph(atoms, r_max=self.r_max)
                     data.y = y # Add spectrum target
-                    data.E0 = torch.tensor([row.get('E0', 0.0)], dtype=torch.float) # Add E0 target as a graph-level feature
+                    data.E0 = torch.tensor([e0_val], dtype=torch.float) 
                     
                     if self.pre_transform is not None:
                         data = self.pre_transform(data)

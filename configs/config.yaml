@@ -46,6 +46,7 @@ data:
   num_workers: 0 # number of workers for data loading
   r_max: 5.0 # maximum radius
   preprocess: false # whether to preprocess the data
+  e0_filter_range: [7050, 7150] # [min_e0, max_e0] range to filter the dataset (set to `null` for all)
 
 wandb:
   project: "xanes_e3gnn" # project name
