@@ -212,7 +212,7 @@ class XANESDataset(InMemoryDataset):
                     if self.e0_filter_range is not None:
                         e_min, e_max = self.e0_filter_range
                         if not (e_min <= e0_val <= e_max):
-                            continue # Skip non-Iron or outlier energy levels
+                            continue 
 
                     data = atoms_to_graph(atoms, r_max=self.r_max)
                     data.y = y # Add spectrum target

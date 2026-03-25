@@ -27,7 +27,7 @@ training:
   weight_decay: 0.01 # weight decay
   lambda_grad: 11.0 # regularization factor for the gradient matching loss
   lambda_lap: 8.0 # regularization factor for the laplacian (2nd deriv) loss
-  lambda_e0: 1.0 # regularization factor for the E0 L1 loss
+  lambda_e0: 0.01 # regularization factor for the E0 L1 loss
   use_loss_annealing: true # gradually turn on laplacian/derivative losses
   warmup_epochs: 20 # number of epochs to train with pure MSE loss
   fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties
