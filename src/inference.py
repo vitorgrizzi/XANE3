@@ -162,12 +162,14 @@ def main():
         print("Running inference...")
         try:
             energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
+            energies_plot = energies
             if e0_pred is not None:
                 title = f"Predicted XANES (E0: {e0_pred:.2f} eV): {os.path.basename(args.structure)}"
+                energies_plot = energies + e0_pred
             else:
                 title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
                 
-            plot_spectrum(energies, intensities, title, args.output)
+            plot_spectrum(energies_plot, intensities, title, args.output)
             print(f"Prediction saved to {args.output}")
         except ValueError as e:
             print(f"Error: {e}\nTip: Ensure absorber atoms are tagged (tag=1).")
@@ -193,13 +195,15 @@ def main():
                     }
                     
                     energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
+                    energies_plot = energies
                     if e0_pred is not None:
                         title = f"Predicted XANES (E0: {e0_pred:.2f} eV): DB ID {row.id}"
                         res_dict['E0_pred'] = e0_pred
+                        energies_plot = energies + e0_pred
                     else:
                         title = f"Predicted XANES Spectrum: DB ID {row.id}"
                         
-                    res_dict['energies'] = energies
+                    res_dict['energies'] = energies_plot
                     res_dict['intensities'] = intensities
                     results.append(res_dict)
                     
@@ -218,7 +222,7 @@ def main():
                                 print(f"Warning: normalization of target failed for row {row.id}: {n_err}")
                                 
                         out_path = os.path.join(plot_dir, f"prediction_id_{row.id}.png")
-                        plot_spectrum(energies, intensities, title, out_path, target)
+                        plot_spectrum(energies_plot, intensities, title, out_path, target)
 
                 except Exception as e:
                     print(f"Skipping row {row.id}: {e}")

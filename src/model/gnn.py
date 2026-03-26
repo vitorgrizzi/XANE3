@@ -197,12 +197,8 @@ class XANES_E3GNN(nn.Module):
             # Separate pooling for E0 with detached backbone features (Approach 1 + 3)
             # c_e0 = self.pooling_e0(h.detach(), mask, batch)
             
-            z_readout_e0 = torch.cat([
-                s_a.detach(), 
-                c.detach(), # or simply `c_e0` if you use the separate pooling
-                norm_v.detach(), 
-                norm_t.detach()
-            ], dim=1)
+            # Disconnects the E0 head from the rest of the network
+            z_readout_e0 = torch.cat([s_a.detach(), c.detach(), norm_v.detach(), norm_t.detach()], dim=1)
             
             e0 = self.e0_readout(z_readout_e0)
             

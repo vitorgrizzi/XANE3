@@ -77,15 +77,22 @@ def generate_validation_plots(
         
         # Build title with optional E0 information
         title = f"Val Index: {idx}\nMSE: {mse:.4f}"
+        
+        energies_plot = energies
+        
         if e0_pred is not None and hasattr(data, 'E0'):
-            e0_true = data.E0.item()
-            e0_p = e0_pred.item()
+            # Un-normalize targets and predictions using model buffers
+            e0_true = (data.E0.item() * model.e0_std.item()) + model.e0_mean.item()
+            e0_p = (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
             title += f"\nE0: p={e0_p:.2f}, t={e0_true:.2f}"
+            energies_plot = energies + e0_p
         elif e0_pred is not None:
-            title += f"\nE0 (pred): {e0_pred.item():.2f}"
+            e0_p = (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
+            title += f"\nE0 (pred): {e0_p:.2f}"
+            energies_plot = energies + e0_p
         
         plot_spectra_comparison(
-            energies, 
+            energies_plot, 
             spectrum_true, 
             spectrum_pred, 
             title=title,
