@@ -93,6 +93,11 @@ class XANES_E3GNN(nn.Module):
         
         self.pred_E0 = pred_E0
         if self.pred_E0:
+            # Separate pooling for E0
+            self.pooling_e0 = AbsorberQueryAttention(
+                irep_in=self.irreps_hidden,
+                hidden_dim=mul_0
+            )
             self.e0_readout = nn.Sequential(
                 nn.Linear(readout_dim, readout_dim // 2),
                 nn.SiLU(),
@@ -189,7 +194,17 @@ class XANES_E3GNN(nn.Module):
         
         e0 = None
         if self.pred_E0:
-            e0 = self.e0_readout(z_readout)
+            # Separate pooling for E0 with detached backbone features (Approach 1 + 3)
+            c_e0 = self.pooling_e0(h.detach(), mask, batch)
+            
+            z_readout_e0 = torch.cat([
+                s_a.detach(), 
+                c_e0, 
+                norm_v.detach(), 
+                norm_t.detach()
+            ], dim=1)
+            
+            e0 = self.e0_readout(z_readout_e0)
             
         return coeffs, e0
     
