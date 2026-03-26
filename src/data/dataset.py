@@ -109,8 +109,16 @@ class XANESDataset(InMemoryDataset):
 
             # PyG handles the internal structures differently depending on the version
             if hasattr(self, '_data') and getattr(self._data, 'E0', None) is not None:
+                print('1')
                 self._data.E0 = (self._data.E0 - self.e0_mean) / self.e0_std
-
+            elif hasattr(self, 'data') and getattr(self, 'data', None) is not None and getattr(self.data, 'E0', None) is not None:
+                print('2')
+                self.data.E0 = (self.data.E0 - self.e0_mean) / self.e0_std
+            elif hasattr(self, '_data_list') and self._data_list is not None:
+                print('3')
+                for data_item in self._data_list:
+                    if getattr(data_item, 'E0', None) is not None:
+                        data_item.E0 = (data_item.E0 - self.e0_mean) / self.e0_std
 
     @staticmethod
     def normalize_xanes(E=None, mu=None, E0=None, pre_range=(-55, -20), post_range=(80, 150), post_order=1):
