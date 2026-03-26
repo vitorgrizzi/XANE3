@@ -9,9 +9,23 @@ import os
 import torch
 import numpy as np
 from torch_geometric.data import InMemoryDataset, Data
+from torch_geometric.transforms import Compose
 from ase.db import connect
 from ase.neighborlist import neighbor_list
 from tqdm import tqdm
+
+
+class E0Normalization:
+    """Standard PyG transform for Z-score normalization of E0 targets."""
+    def __init__(self, mean, std):
+        self.mean = mean
+        self.std = std
+    def __call__(self, data):
+        if hasattr(data, 'E0') and data.E0 is not None:
+             data.E0 = (data.E0 - self.mean) / self.std
+        return data
+    def __repr__(self) -> str:
+        return f'{self.__class__.__name__}(mean={self.mean}, std={self.std})'
 
 
 class XANESDataset(InMemoryDataset):
@@ -99,26 +113,26 @@ class XANESDataset(InMemoryDataset):
             self.load(self.processed_paths[0])
         # Note that processed_path is created by the super().__init__() method
 
-        # 5. Normalize E0 on the fly
+        # 5. Normalize E0 on the fly via PyG transform
         if len(self) > 0 and hasattr(self[0], 'E0'):
+            # Compute the mean and std on the raw values 
             e0_all = torch.cat([data.E0 for data in self], dim=0)
             self.e0_mean = float(e0_all.mean())
             self.e0_std = float(e0_all.std())
             if self.e0_std < 1e-6:
                 self.e0_std = 1.0
 
-            # PyG handles the internal structures differently depending on the version
-            if hasattr(self, '_data') and getattr(self._data, 'E0', None) is not None:
-                print('1')
-                self._data.E0 = (self._data.E0 - self.e0_mean) / self.e0_std
-            elif hasattr(self, 'data') and getattr(self, 'data', None) is not None and getattr(self.data, 'E0', None) is not None:
-                print('2')
-                self.data.E0 = (self.data.E0 - self.e0_mean) / self.e0_std
-            elif hasattr(self, '_data_list') and self._data_list is not None:
-                print('3')
-                for data_item in self._data_list:
-                    if getattr(data_item, 'E0', None) is not None:
-                        data_item.E0 = (data_item.E0 - self.e0_mean) / self.e0_std
+            # Use a standard PyG transform class to reliably normalize items 
+            # as they are retrieved by the DataLoader.
+            e0_norm = E0Normalization(self.e0_mean, self.e0_std)
+
+            # Compose with existing transforms if any
+            if self.transform is None:
+                self.transform = e0_norm
+            else:
+                self.transform = Compose([self.transform, e0_norm])
+
+
 
     @staticmethod
     def normalize_xanes(E=None, mu=None, E0=None, pre_range=(-55, -20), post_range=(80, 150), post_order=1):
