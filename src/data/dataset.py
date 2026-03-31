@@ -9,9 +9,23 @@ import os
 import torch
 import numpy as np
 from torch_geometric.data import InMemoryDataset, Data
+from torch_geometric.transforms import Compose
 from ase.db import connect
 from ase.neighborlist import neighbor_list
 from tqdm import tqdm
+
+
+class E0Normalization:
+    """Standard PyG transform for Z-score normalization of E0 targets."""
+    def __init__(self, mean, std):
+        self.mean = mean
+        self.std = std
+    def __call__(self, data):
+        if hasattr(data, 'E0') and data.E0 is not None:
+             data.E0 = (data.E0 - self.mean) / self.std
+        return data
+    def __repr__(self) -> str:
+        return f'{self.__class__.__name__}(mean={self.mean}, std={self.std})'
 
 
 class XANESDataset(InMemoryDataset):
@@ -35,6 +49,7 @@ class XANESDataset(InMemoryDataset):
         * ``edge_shift``      (E, 3) Cartesian PBC shift for each edge
         * ``absorber_mask``   (N,) bool, True for the single absorber site
         * ``y``               (1, N_E) interpolated XANES spectrum
+        * ``E0``              (1,) absolute edge energy (default 0.0)
     """
     
     def __init__(
@@ -47,6 +62,8 @@ class XANESDataset(InMemoryDataset):
         emax: float = 100.0,
         num_energy_points: int = 150,
         preprocess: bool = False,
+        filter_multiple_absorbers: bool = False,
+        e0_filter_range: tuple[float, float] | None = None, # (min_e0, max_e0)
         transform=None,
         pre_transform=None,
     ):
@@ -58,6 +75,11 @@ class XANESDataset(InMemoryDataset):
             r_max: Cutoff radius (Å) for graph connectivity.
             emin / emax / num_energy_points: Target energy grid for spectrum interpolation.
             preprocess: If True, forces reprocessing of the dataset even if processed files exist.
+            filter_multiple_absorbers: If True, only keep graphs with exactly one absorber atom.
+
+        OBS1: Because the dataset fits in memory, PyG just concatenates all graphs into a single, big, 
+              disjoint graph `_data` in which individual graphs are identified by an index tensor `_slices` 
+              that tell us where each graph begins and ends. 
         """
         self.db_path = db_path
         self.r_max = r_max
@@ -65,6 +87,8 @@ class XANESDataset(InMemoryDataset):
         self.emax = emax
         self.num_energy_points = num_energy_points
         self.target_energy_grid = torch.linspace(emin, emax, num_energy_points)
+        self.filter_multiple_absorbers = filter_multiple_absorbers
+        self.e0_filter_range = e0_filter_range
         
         # 1. Direct path loading
         if processed_path is not None and os.path.exists(processed_path):
@@ -89,6 +113,65 @@ class XANESDataset(InMemoryDataset):
             self.load(self.processed_paths[0])
         # Note that processed_path is created by the super().__init__() method
 
+        # 5. Normalize E0 on the fly via PyG transform
+        if len(self) > 0 and hasattr(self[0], 'E0'):
+            # Compute the mean and std on the raw values 
+            e0_all = torch.cat([data.E0 for data in self], dim=0)
+            self.e0_mean = float(e0_all.mean())
+            self.e0_std = float(e0_all.std())
+            if self.e0_std < 1e-6:
+                self.e0_std = 1.0
+
+            # Use a standard PyG transform class to reliably normalize items 
+            # as they are retrieved by the DataLoader.
+            e0_norm = E0Normalization(self.e0_mean, self.e0_std)
+
+            # Compose with existing transforms if any
+            if self.transform is None:
+                self.transform = e0_norm
+            else:
+                self.transform = Compose([self.transform, e0_norm])
+
+
+
+    @staticmethod
+    def normalize_xanes(E=None, mu=None, E0=None, pre_range=(-55, -20), post_range=(80, 150), post_order=1):
+        """
+        Normalize a XANES spectrum using pre-edge subtraction and post-edge scaling to ensure unit edge step.
+        """
+        if E is not None and mu is not None:
+            E = np.asarray(E, dtype=float)
+            mu = np.asarray(mu, dtype=float)
+        else:
+            raise ValueError("Provide both E and mu.")
+
+        if E0 is None:
+            if np.min(E) <= 0 <= np.max(E):
+                E0 = 0.0
+            else:
+                dmu_dE = np.gradient(mu, E)
+                E0 = E[np.argmax(dmu_dE)]
+
+        # Define fitting windows
+        pre_mask = (E >= E0 + pre_range[0]) & (E <= E0 + pre_range[1])
+        post_mask = (E >= E0 + post_range[0]) & (E <= E0 + post_range[1])
+
+        if pre_mask.sum() < 2 or post_mask.sum() < post_order + 1:
+            raise ValueError("Not enough points in pre-edge or post-edge ranges for normalization.")
+
+        # Fits
+        p_pre = np.polyfit(E[pre_mask], mu[pre_mask], 1)
+        p_post = np.polyfit(E[post_mask], mu[post_mask], post_order)
+
+        pre_line = np.polyval(p_pre, E)
+        step = np.polyval(p_post, E0) - np.polyval(p_pre, E0)
+
+        if np.isclose(step, 0.0):
+            raise ValueError("Computed edge step is zero or too close to zero.")
+
+        mu_norm = (mu - pre_line) / step
+        return np.column_stack([E, mu_norm]), np.column_stack([E, mu])
+
     # ------------------------------------------------------------------
     # PyG boilerplate
     # ------------------------------------------------------------------
@@ -104,7 +187,11 @@ class XANESDataset(InMemoryDataset):
     # class that PyG expect us to override.
     def process(self):
         if self.db_path is None:
-            return
+            raise RuntimeError(
+                "PyG is attempting to process the dataset (because the processed .pt cache "
+                "file was not found), but `db_path` is None. Please provide `data.db_path` "
+                "in your config or CLI arguments so the dataset can be built."
+            )
 
         data_list = []
         uniform_energy_grid = self.target_energy_grid.numpy()
@@ -123,39 +210,53 @@ class XANESDataset(InMemoryDataset):
                 sort_idx = np.argsort(raw_spectrum[:, 0])
                 raw_e = raw_spectrum[sort_idx, 0]
                 raw_y = raw_spectrum[sort_idx, 1]
-                interp_y = np.interp(uniform_energy_grid, raw_e, raw_y)
-                y = torch.tensor(interp_y, dtype=torch.float).unsqueeze(0) # (1, N_E) xanes on uniform energy grid
-                # (1, N_E) to indicate PyG that `y` is a graph property, not a node property.
+                
+                # Apply the proper physical normalization before interpolation since the 
+                # energy range of the raw data is larger than or equal to `uniform_energy_grid`
+                try:
+                    norm_xas, _ = self.normalize_xanes(E=raw_e, mu=raw_y)
+                    norm_y = norm_xas[:, 1]
+                except Exception as e:
+                    print(f"Skipping row id={row.id}: Normalization failed - {e}")
+                    continue
+
+                # Interpolating the xanes using `uniform_energy_grid`, which often 
+                # has a smaller energy range than the computed XANES
+                interp_y = np.interp(uniform_energy_grid, raw_e, norm_y)
+                y = torch.tensor(interp_y, dtype=torch.float).unsqueeze(0)
+                # y has (1, N_E) shape to indicate PyG that `y` is a graph property, not a node property.
 
                 # Use helper to build graph
                 try:
+                    e0_val = float(row.get('E0', 0.0))
+                    
+                    # Filter out E0 outliers (e.g. non-Fe elements) if range is provided
+                    if self.e0_filter_range is not None:
+                        e_min, e_max = self.e0_filter_range
+                        if not (e_min <= e0_val <= e_max):
+                            continue 
+
                     data = atoms_to_graph(atoms, r_max=self.r_max)
-                    data.y = y # Add target
+                    data.y = y # Add spectrum target
+                    data.E0 = torch.tensor([e0_val], dtype=torch.float) 
                     
                     if self.pre_transform is not None:
                         data = self.pre_transform(data)
                         
+                    if self.filter_multiple_absorbers and data.absorber_mask.sum() != 1:
+                        continue
+
                     data_list.append(data)
                 except ValueError as e:
                     print(f"Skipping row id={row.id}: {e}")
                     continue
 
         if len(data_list) > 0:
-            # Scale targets so the mean of their maximums is exactly 1.0
-            maxes = [d.y.max().item() for d in data_list]
-            average_max = sum(maxes) / len(maxes)
-            
-            if average_max > 0:
-                scale_factor = 1.0 / average_max
-                print(f"Dataset scaling factor: {scale_factor:.4f} (Average max before scaling was {average_max:.4f})")
-                for d in data_list:
-                    d.y = d.y * scale_factor
-                    
-        print(f"Processed {len(data_list)} graphs from {self.db_path}")
+            print(f"Processed {len(data_list)} graphs from {self.db_path} with proper physical edge-step normalization.")
         self.save(data_list, self.processed_paths[0])
 
 
-def atoms_to_graph(atoms, r_max=5.0):
+def atoms_to_graph(atoms, r_max=6.0):
     """
     Converts an ASE Atoms object into a PyG Data object ready for E3GNN.
     
@@ -196,59 +297,6 @@ def atoms_to_graph(atoms, r_max=5.0):
     ) # Note that 'y' is added later in the process() method.
 
     return data
-def create_dummy_data(num_graphs=2, num_energy_points=50, emin=-10.0, emax=50.0):
-    """
-    Creates a synthetic dataset for testing purposes.
-    
-    Returns:
-        tuple: (list of torch_geometric.data.Data, energy_grid)
-    """
-    energy_grid = torch.linspace(emin, emax, num_energy_points)
-    data_list = []
-    
-    for _ in range(num_graphs):
-        num_nodes = torch.randint(8, 16, (1,)).item()
-        
-        # Structural tensors
-        z = torch.randint(1, 100, (num_nodes,), dtype=torch.long)
-        pos = torch.randn(num_nodes, 3)
-        cell = torch.eye(3) * 10.0
-        
-        # Random edges
-        num_edges = num_nodes * 4
-        edge_index = torch.stack([
-            torch.randint(0, num_nodes, (num_edges,)),
-            torch.randint(0, num_nodes, (num_edges,))
-        ], dim=0)
-        
-        # Remove self-loops
-        mask = edge_index[0] != edge_index[1]
-        edge_index = edge_index[:, mask]
-        
-        # PBC edge shifts
-        edge_shift = torch.randn(edge_index.size(1), 3)
-        
-        # Absorber site
-        absorber_mask = torch.zeros(num_nodes, dtype=torch.bool)
-        absorber_idx = torch.randint(0, num_nodes, (1,)).item()
-        absorber_mask[absorber_idx] = True
-        
-        # Target spectrum
-        y = torch.randn(1, num_energy_points)
-        
-        data = Data(
-            z=z,
-            pos=pos,
-            cell=cell,
-            edge_index=edge_index,
-            edge_shift=edge_shift,
-            absorber_mask=absorber_mask,
-            y=y
-        )
-        data_list.append(data)
-        
-    return data_list, energy_grid
-
 
 if __name__ == "__main__":
     # Example usage / Testing script
@@ -258,6 +306,7 @@ if __name__ == "__main__":
     parser.add_argument("--db", type=str, default="xanes_data.db", help="Path to ASE SQLite database.")
     parser.add_argument("--root", type=str, default="data/processed_test", help="Root directory for PyG processing.")
     parser.add_argument("--rmax", type=float, default=5.0, help="Neighbor cutoff radius.")
+    parser.add_argument("--filter-multiple-absorbers", default=False, help="Only keep graphs with exactly one absorber.")
     args = parser.parse_args()
 
     # Initialize dataset
@@ -269,6 +318,7 @@ if __name__ == "__main__":
         root=args.root,
         db_path=args.db,
         r_max=args.rmax,
+        filter_multiple_absorbers=args.filter_multiple_absorbers,
         preprocess=True # Force rebuild for testing
     )
 

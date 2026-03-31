@@ -8,152 +8,233 @@ import argparse
 import os
 import torch
 import numpy as np
+import matplotlib
+matplotlib.use('Agg') # Set non-interactive backend to prevent hanging on headless environments
 import matplotlib.pyplot as plt
 from ase.io import read
 from src.model import XANES_E3GNN
-from src.data import atoms_to_graph
-from omegaconf import OmegaConf
+from src.data import XANESDataset, atoms_to_graph
 
-def load_model(checkpoint_path, config_path=None):
+
+def load_model(checkpoint_path, device):
     """
-    Loads the trained model and its configuration.
-    
-    If config_path is not provided, it looks for it in the same directory as the checkpoint.
+    Loads the trained model and its configuration directly from a self-contained checkpoint.
     """
     # Load checkpoint
-    checkpoint = torch.load(checkpoint_path, map_location=torch.device('cpu'))
+    checkpoint = torch.load(checkpoint_path, map_location=device)
     
     # Check if this is a training checkpoint (dict) or a raw state_dict
     if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
         state_dict = checkpoint['model_state_dict']
-        saved_config = checkpoint.get('model_config')
+        model_config = checkpoint.get('model_config')
+        data_config = checkpoint.get('data_config')
     else:
-        state_dict = checkpoint
-        saved_config = None
+        raise ValueError("Provided checkpoint is not a valid training dictionary or is missing configuration blocks.")
+    print("Using model and data configuration from checkpoint.")
 
-    if config_path is None and saved_config is None:
-        # Default to standard config location
-        config_path = "configs/config.yaml" 
-    
-    if saved_config is not None:
-        print("Using model configuration from checkpoint.")
-        # Wrap in OmegaConf so we can use dot notation even for raw dicts
-        cfg_model = OmegaConf.create(saved_config)
-    else:
-        print(f"Loading model configuration from {config_path}...")
-        cfg = OmegaConf.load(config_path)
-        cfg_model = cfg.model
-    
     # Initialize model with config parameters
     model = XANES_E3GNN(
-        max_z=cfg_model.max_z,
-        num_layers=cfg_model.num_layers,
-        lmax=cfg_model.lmax,
-        mul_0=cfg_model.mul_0,
-        mul_1=cfg_model.mul_1,
-        mul_2=cfg_model.mul_2,
-        r_max=cfg_model.r_max,
-        num_basis=cfg_model.num_basis,
-        num_radial=cfg_model.num_radial,
-        basis_scales=cfg_model.basis_scales,
-        emin=cfg_model.emin,
-        emax=cfg_model.emax
+        max_z=model_config['max_z'],
+        num_layers=model_config['num_layers'],
+        lmax=model_config['lmax'],
+        mul_0=model_config['mul_0'],
+        mul_1=model_config['mul_1'],
+        mul_2=model_config['mul_2'],
+        r_max=data_config['r_max'],
+        num_basis=model_config['num_basis'],
+        num_radial=model_config['num_radial'],
+        radial_basis_type=model_config['radial_basis_type'],
+        basis_scales=model_config['basis_scales'],
+        emin=model_config['emin'],
+        emax=model_config['emax'],
+        dropout=model_config['dropout'],
+        global_bg=model_config['global_bg'],
+        pred_E0=model_config.get('pred_E0', False)
     )
     
     model.load_state_dict(state_dict)
-    model.eval()
+    model.to(device)
+    model.eval() # Set model to evaluation mode, turns dropout into identity
     
-    # If we used a saved_config, we might need a way to return the full cfg
-    # for other parts of the script (like r_max for graph construction).
-    if saved_config is not None:
-        # Create a dummy cfg object that matches what the script expects
-        full_cfg = OmegaConf.create({"model": saved_config})
-    else:
-        full_cfg = cfg
-        
-    return model, full_cfg
+    return model, model_config, data_config
 
-def predict(model, atoms, r_max, num_energy_points=100):
+def predict(model, atoms, r_max, device, num_energy_points=100):
     """Predicts the spectrum for an ASE Atoms object."""
     # Convert Atoms to PyG Data
     data = atoms_to_graph(atoms, r_max=r_max)
     
     # Add dummy batch attribute
     data.batch = torch.zeros(data.num_nodes, dtype=torch.long)
+    data = data.to(device)
     
     with torch.no_grad():
         # We use the energy grid parameters from the model's basis settings
         energy_grid = torch.linspace(
             model.basis.emin, 
             model.basis.emax, 
-            num_energy_points
+            num_energy_points,
+            device=device
         ) 
-        spectrum = model.predict_spectra(data, energy_grid)
+        
+        spectrum, e0 = model.predict_spectra(data, energy_grid)
+        
+        # Un-normalize E0 prediction physically using the model's saved buffers
+        if e0 is not None:
+            e0_val = (e0.item() * model.e0_std.item()) + model.e0_mean.item()
+        else:
+            e0_val = None
+            
+        return energy_grid.cpu().numpy(), spectrum.squeeze().cpu().numpy(), e0_val
+
+def tag_absorber_atoms(atoms, args):
+    """Applying given absorber tags or Z filters to an Atoms object."""
+    tags = np.zeros(len(atoms), dtype=int)
+    if args.absorber_z is not None:
+        z_array = atoms.get_atomic_numbers()
+        indices = np.where(z_array == args.absorber_z)[0]
+        if len(indices) > 0:
+            tags[indices] = 1
+    if args.tag_absorbers is not None:
+        tags[args.tag_absorbers] = 1
     
-    return energy_grid.numpy(), spectrum.squeeze().numpy()
+    if args.absorber_z is not None or args.tag_absorbers is not None:
+        atoms.set_tags(tags)
+
+def plot_spectrum(energies, intensities, title, output_path, target_xanes=None):
+    """Plots the predicted (and optionally target) spectrum."""
+    plt.figure(figsize=(8, 5))
+    plt.plot(energies, intensities, lw=2, color='navy', label='Predicted')
+    plt.xlabel("Energy (eV)")
+    plt.ylabel("Intensity (a.u.)")
+    
+    # Limit x-axis to predicted energies
+    plt.xlim(energies.min(), energies.max())
+    
+    mse_text = ""
+    if target_xanes is not None:
+        try:
+            plt.plot(target_xanes[:, 0], target_xanes[:, 1], lw=1.5, color='darkorange', alpha=0.8, linestyle='--', label='Target')
+            plt.legend()
+            
+            # Calculate MSE over the predicted range
+            target_interp = np.interp(energies, target_xanes[:, 0], target_xanes[:, 1])
+            mse = np.mean((intensities - target_interp)**2)
+            mse_text = f" (MSE: {mse:.4f})"
+        except Exception:
+            pass # ignore plotting target if it's malformed
+            
+    plt.title(title + mse_text)
+    plt.grid(alpha=0.3)
+    plt.savefig(output_path)
+    plt.close()
 
 def main():
-    parser = argparse.ArgumentParser(description="Predict XANES spectrum for a structure.")
+    parser = argparse.ArgumentParser(description="Predict XANES spectrum for a structure or a database.")
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to best_model.pt")
-    parser.add_argument("--config", type=str, default="configs/config.yaml", help="Path to configuration file")
-    parser.add_argument("--structure", type=str, required=True, help="Path to structure file (CIF, POSCAR, XYZ)")
-    parser.add_argument("--output", type=str, default="prediction.png", help="Path to save the plot")
+    parser.add_argument("--structure", type=str, help="Path to structure file (CIF, POSCAR, XYZ)")
+    parser.add_argument("--db", type=str, help="Path to ASE SQLite database for batch inference")
+    parser.add_argument("--plot_db", action="store_true", help="Generate and save a PNG plot for each database item")
+    parser.add_argument("--output", type=str, default="prediction.png", help="Path to save the plot or NPZ results")
     parser.add_argument("--tag_absorbers", type=int, nargs='+', help="Specific indices of absorber atoms (set tag=1)")
     parser.add_argument("--absorber_z", type=int, help="Atomic number (Z) of absorbers to auto-tag")
     
     args = parser.parse_args()
     
-    # 1. Load Model
-    print(f"Loading model from {args.checkpoint}...")
-    model, cfg = load_model(args.checkpoint, args.config)
-    
-    # 2. Prepare Structure
-    print(f"Reading structure from {args.structure}...")
-    atoms = read(args.structure)
-    
-    tags = np.zeros(len(atoms), dtype=int)
-    
-    # Option A: Automatic tagging by atomic number (Z)
-    if args.absorber_z is not None:
-        z_array = atoms.get_atomic_numbers()
-        indices = np.where(z_array == args.absorber_z)[0]
-        if len(indices) == 0:
-            print(f"Warning: No atoms with Z={args.absorber_z} found in structure.")
-        else:
-            print(f"Auto-tagged {len(indices)} atoms with Z={args.absorber_z} as absorbers.")
-            tags[indices] = 1
-            
-    # Option B: Manual tagging by index (overwrites/adds to Z-tagging)
-    if args.tag_absorbers is not None:
-        tags[args.tag_absorbers] = 1
+    if not args.structure and not args.db:
+        parser.error("At least one of --structure or --db must be provided.")
 
-    # Apply tags if any were specified
-    if args.absorber_z is not None or args.tag_absorbers is not None:
-        atoms.set_tags(tags)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Using device: {device}")
+
+    print(f"Loading model from {args.checkpoint}...")
+    model, model_config, data_config = load_model(args.checkpoint, device)
     
-    # 3. Predict
-    print("Running inference...")
-    try:
-        energies, intensities = predict(
-            model, 
-            atoms, 
-            r_max=cfg.model.r_max, 
-            num_energy_points=cfg.model.num_energy_points
-        )
+    # Configuration aliases
+    r_max = data_config['r_max']
+    num_e_points = model_config['num_energy_points']
+
+    # CASE 1: Single structure file
+    if args.structure:
+        print(f"Reading structure from {args.structure}...")
+        atoms = read(args.structure)
+        tag_absorber_atoms(atoms, args)
         
-        # 4. Save/Plot
-        plt.figure(figsize=(8, 5))
-        plt.plot(energies, intensities, lw=2, color='navy')
-        plt.xlabel("Energy (eV)")
-        plt.ylabel("Intensity (a.u.)")
-        plt.title(f"Predicted XANES Spectrum: {os.path.basename(args.structure)}")
-        plt.grid(alpha=0.3)
-        plt.savefig(args.output)
-        print(f"Prediction saved to {args.output}")
-        
-    except ValueError as e:
-        print(f"Error: {e}")
-        print("Tip: Make sure the structure has absorber atoms tagged (tag=1) or use --absorber_z or --tag_absorbers.")
+        print("Running inference...")
+        try:
+            energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
+            energies_plot = energies
+            if e0_pred is not None:
+                title = f"Predicted XANES (E0: {e0_pred:.2f} eV): {os.path.basename(args.structure)}"
+                energies_plot = energies + e0_pred
+            else:
+                title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
+                
+            plot_spectrum(energies_plot, intensities, title, args.output)
+            print(f"Prediction saved to {args.output}")
+        except ValueError as e:
+            print(f"Error: {e}\nTip: Ensure absorber atoms are tagged (tag=1).")
+
+    # CASE 2: ASE Database batch inference
+    elif args.db:
+        from ase.db import connect
+        print(f"Processing database: {args.db}")
+        results = []
+        plot_dir = "db_predictions"
+        if args.plot_db:
+            os.makedirs(plot_dir, exist_ok=True)
+
+        with connect(args.db) as db:
+            for row in db.select():
+                atoms = row.toatoms()
+                tag_absorber_atoms(atoms, args)
+                
+                try:
+                    res_dict = {
+                        'id': row.id,
+                        'source': row.get('source', 'unknown')
+                    }
+                    
+                    energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
+                    energies_plot = energies
+                    if e0_pred is not None:
+                        title = f"Predicted XANES (E0: {e0_pred:.2f} eV): DB ID {row.id}"
+                        res_dict['E0_pred'] = e0_pred
+                        energies_plot = energies + e0_pred
+                    else:
+                        title = f"Predicted XANES Spectrum: DB ID {row.id}"
+                        
+                    res_dict['energies'] = energies_plot
+                    res_dict['intensities'] = intensities
+                    results.append(res_dict)
+                    
+                    if args.plot_db:
+                        target = row.data.get('xanes', None)
+                        if target is not None:
+                            try:
+                                target = np.asarray(target)
+                                if target.ndim == 2:
+                                    # Normalize target XANES using the same logic as training
+                                    idx = np.argsort(target[:, 0])
+                                    E_raw, mu_raw = target[idx, 0], target[idx, 1]
+                                    norm_xas, _ = XANESDataset.normalize_xanes(E=E_raw, mu=mu_raw)
+                                    target = norm_xas
+                            except Exception as n_err:
+                                print(f"Warning: normalization of target failed for row {row.id}: {n_err}")
+                                
+                        out_path = os.path.join(plot_dir, f"prediction_id_{row.id}.png")
+                        plot_spectrum(energies_plot, intensities, title, out_path, target)
+
+                except Exception as e:
+                    print(f"Skipping row {row.id}: {e}")
+
+        if results:
+            out_path = args.output if args.output.endswith('.npz') else "predictions.npz"
+            np.savez(out_path, results=results)
+            print(f"Saved {len(results)} predictions to {out_path}")
+            if args.plot_db:
+                print(f"Generated {len(results)} plots in '{plot_dir}/'")
+        else:
+            print("No predictions generated.")
 
 if __name__ == "__main__":
     main()

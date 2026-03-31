@@ -69,16 +69,33 @@ def generate_validation_plots(
         data = data.to(device)
         
         with torch.no_grad():
-            spectrum_pred = model.predict_spectra(data, energy_grid).cpu().squeeze().numpy()
+            spectra_pred, e0_pred = model.predict_spectra(data, energy_grid)
+            spectrum_pred = spectra_pred.cpu().squeeze().numpy()
             spectrum_true = data.y.cpu().squeeze().numpy()
 
         mse = np.mean((spectrum_true - spectrum_pred)**2)
         
+        # Build title with optional E0 information
+        title = f"Val Index: {idx}\nMSE: {mse:.4f}"
+        
+        energies_plot = energies
+        
+        if e0_pred is not None and hasattr(data, 'E0'):
+            # Un-normalize targets and predictions using model buffers
+            e0_true = (data.E0.item() * model.e0_std.item()) + model.e0_mean.item()
+            e0_p = (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
+            title += f"\nE0: p={e0_p:.2f}, t={e0_true:.2f}"
+            energies_plot = energies + e0_p
+        elif e0_pred is not None:
+            e0_p = (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
+            title += f"\nE0 (pred): {e0_p:.2f}"
+            energies_plot = energies + e0_p
+        
         plot_spectra_comparison(
-            energies, 
+            energies_plot, 
             spectrum_true, 
             spectrum_pred, 
-            title=f"Val Index: {idx}\nMSE: {mse:.4f}",
+            title=title,
             ax=axes[i],
             show_legend=(i == 0)
         )

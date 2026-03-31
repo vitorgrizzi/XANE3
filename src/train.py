@@ -11,7 +11,7 @@ from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
 from src.data.dataset import XANESDataset
 from src.visualization import generate_validation_plots
-from src.inference import load_model
+
 
 
 def get_gpu_memory():
@@ -26,19 +26,20 @@ def validate(model, loader, criterion, device, energy_grid):
     total_mse = 0
     total_grad = 0
     total_lap = 0
-
+    total_e0 = 0
     # No need to compute gradients for validation
     with torch.no_grad():
         for data in loader:
             data = data.to(device)
-            spectra_pred = model.predict_spectra(data, energy_grid)
-            loss, mse, grad_loss, lap_loss = criterion(spectra_pred, data.y, energy_grid)
+            spectra_pred, e0_pred = model.predict_spectra(data, energy_grid)
+            loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, energy_grid, e0_pred, data.E0.view(-1, 1))
             total_loss += loss.item() * data.num_graphs
             total_mse += mse.item() * data.num_graphs
             total_grad += grad_loss.item() * data.num_graphs
             total_lap += lap_loss.item() * data.num_graphs
+            total_e0 += e0_loss.item() * data.num_graphs if isinstance(e0_loss, torch.Tensor) else e0_loss * data.num_graphs
     n = len(loader.dataset)
-    return total_loss / n, total_mse / n, total_grad / n, total_lap / n
+    return total_loss / n, total_mse / n, total_grad / n, total_lap / n, total_e0 / n
 
 
 def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_clip=None):
@@ -47,6 +48,7 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_c
     total_mse = 0
     total_grad = 0
     total_lap = 0
+    total_e0 = 0
     
     # Reset GPU memory stats to measure peak memory usage during current epoch only
     if torch.cuda.is_available():
@@ -56,8 +58,8 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_c
         batch_data = batch_data.to(device)
         optimizer.zero_grad() # erases gradients from previous step (pytorch accumulates gradients by default)
         
-        spectra_pred = model.predict_spectra(batch_data, energy_grid)
-        loss, mse, grad_loss, lap_loss = criterion(spectra_pred, batch_data.y, energy_grid)
+        spectra_pred, e0_pred = model.predict_spectra(batch_data, energy_grid)
+        loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, energy_grid, e0_pred, batch_data.E0.view(-1, 1))
         
         # Backpropagate loss through computational graph to fill .grad attribute of model parameter tensors
         loss.backward() 
@@ -75,12 +77,13 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_c
         total_mse += mse.item() * batch_data.num_graphs
         total_grad += grad_loss.item() * batch_data.num_graphs
         total_lap += lap_loss.item() * batch_data.num_graphs
+        total_e0 += e0_loss.item() * batch_data.num_graphs if isinstance(e0_loss, torch.Tensor) else e0_loss * batch_data.num_graphs
         
     n = len(loader.dataset)
-    return total_loss / n, total_mse / n, total_grad / n, total_lap / n
+    return total_loss / n, total_mse / n, total_grad / n, total_lap / n, total_e0 / n
 
 
-def run_training(model, train_loader, val_loader, config, model_config=None):
+def run_training(model, train_loader, val_loader, config, model_config=None, data_config=None):
     """
     Run the full training loop with given loaders and config.
     
@@ -139,8 +142,8 @@ def run_training(model, train_loader, val_loader, config, model_config=None):
             f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
             f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
             f.write("-" * 40 + "\n")
-            f.write(f"{'Epoch':<8} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
-            f.write("-" * 148 + "\n")
+            f.write(f"{'Epoch':<8} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0':<10} {'V E0':<10} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+            f.write("-" * 170 + "\n")
     elif log_path and start_epoch > 0:
         with open(log_path, 'a') as f:
             f.write(f"--- Resumed training from epoch {start_epoch + 1} ---\n")
@@ -175,10 +178,10 @@ def run_training(model, train_loader, val_loader, config, model_config=None):
              criterion.lambda_grad = max_lambda_grad
              criterion.lambda_lap = max_lambda_lap
              
-        train_loss, train_mse, train_grad, train_lap = train_epoch(
+        train_loss, train_mse, train_grad, train_lap, train_e0 = train_epoch(
             model, train_loader, optimizer, criterion, device, energy_grid, config.get('grad_clip')
         ) 
-        val_loss, val_mse, val_grad, val_lap = validate(model, val_loader, criterion, device, energy_grid)
+        val_loss, val_mse, val_grad, val_lap, val_e0 = validate(model, val_loader, criterion, device, energy_grid)
         epoch_time_min = (time.time() - epoch_start) / 60
 
         is_annealing_phase = use_loss_annealing and epoch < warmup_epochs + fade_epochs
@@ -210,6 +213,8 @@ def run_training(model, train_loader, val_loader, config, model_config=None):
                 "val_grad": val_grad,
                 "train_lap": train_lap,
                 "val_lap": val_lap,
+                "train_e0": train_e0,
+                "val_e0": val_e0,
                 "lambda_grad": criterion.lambda_grad,
                 "lambda_lap": criterion.lambda_lap,
                 "lr": current_lr,
@@ -224,7 +229,7 @@ def run_training(model, train_loader, val_loader, config, model_config=None):
                 f.write(
                     f"{epoch+1:<8} {train_loss:<12.4f} {val_loss:<12.4f} "
                     f"{train_mse:<12.4f} {val_mse:<12.4f} {train_grad:<12.4f} {val_grad:<12.4f} "
-                    f"{train_lap:<12.4f} {val_lap:<12.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
+                    f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<10.4f} {val_e0:<10.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
                 )
             
         # Checkpointing
@@ -238,7 +243,8 @@ def run_training(model, train_loader, val_loader, config, model_config=None):
                     'optimizer_state_dict': optimizer.state_dict(),
                     'scheduler_state_dict': scheduler.state_dict(),
                     'best_val_loss': best_val_loss,
-                    'model_config': model_config
+                    'model_config': model_config,
+                    'data_config': data_config
                 }, save_path)
         else:
             if not is_annealing_phase:
@@ -251,7 +257,7 @@ def run_training(model, train_loader, val_loader, config, model_config=None):
 def main(cfg: DictConfig):
     print(OmegaConf.to_yaml(cfg))
     
-    # 1. Setup WandB
+    # Setup WandB
     if cfg.wandb.mode != 'disabled':
         # Safely attempt to login. Will look for WANDB_API_KEY env var
         # or you can pass it here: wandb.login(key="YOUR_KEY")
@@ -264,7 +270,7 @@ def main(cfg: DictConfig):
             mode=cfg.wandb.mode
         )
 
-    # 2. Device
+    # Device
     if cfg.training.device == "auto":
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     else:
@@ -285,9 +291,11 @@ def main(cfg: DictConfig):
         emax=cfg.model.emax,
         num_energy_points=cfg.model.num_energy_points,
         preprocess=cfg.data.get('preprocess', False),
+        filter_multiple_absorbers=cfg.data.get('filter_multiple_absorbers', False),
+        e0_filter_range=cfg.data.get('e0_filter_range', None),
     )
     
-    # Split
+    # Split dataset into train and validation
     g = torch.Generator().manual_seed(42)
     train_dataset, val_dataset = torch.utils.data.random_split(dataset, [0.8, 0.2], generator=g)
     
@@ -300,7 +308,7 @@ def main(cfg: DictConfig):
         shuffle=False, num_workers=cfg.data.num_workers,
     )
     
-    # 4. Model
+    # Instantiate Model
     model = XANES_E3GNN(
         max_z=cfg.model.max_z,
         num_layers=cfg.model.num_layers,
@@ -308,7 +316,7 @@ def main(cfg: DictConfig):
         mul_0=cfg.model.mul_0,
         mul_1=cfg.model.mul_1,
         mul_2=cfg.model.mul_2,
-        r_max=cfg.model.r_max,
+        r_max=cfg.data.r_max,
         num_basis=cfg.model.num_basis,
         num_radial=cfg.model.num_radial,
         radial_basis_type=cfg.model.get('radial_basis_type', 'bessel'),
@@ -316,14 +324,20 @@ def main(cfg: DictConfig):
         emin=cfg.model.emin,
         emax=cfg.model.emax,
         dropout=cfg.model.get('dropout', 0.1),
-        global_bg=cfg.model.get('global_bg', True)
+        global_bg=cfg.model.get('global_bg', True),
+        pred_E0=cfg.model.get('pred_E0', False)
     ).to(device)
     
-    # 5. Optimization & Criterion
-    # Setup Loss Function
+    if cfg.model.get('pred_E0', False) and hasattr(dataset, 'e0_mean'):
+        model.e0_mean.fill_(dataset.e0_mean)
+        model.e0_std.fill_(dataset.e0_std)
+
+    
+    # Optimization & Criterion parameters
     lambda_grad = cfg.training.get('lambda_grad', 0.5)
     lambda_lap = cfg.training.get('lambda_lap', 0.0)
-    criterion = SpectrumLoss(lambda_grad=lambda_grad, lambda_lap=lambda_lap)
+    lambda_e0 = cfg.training.get('lambda_e0', 1.0)
+    criterion = SpectrumLoss(lambda_grad=lambda_grad, lambda_lap=lambda_lap, lambda_e0=lambda_e0)
     energy_grid = torch.linspace(cfg.model.emin, cfg.model.emax, cfg.model.num_energy_points).to(device)
     
     config = {
@@ -346,17 +360,22 @@ def main(cfg: DictConfig):
         'fade_epochs': cfg.training.get('fade_epochs', 1)
     }
     
-    # 6. Run Training
-    run_training(model, train_loader, val_loader, config, model_config=OmegaConf.to_container(cfg.model, resolve=True))
+    # Run Training
+    run_training(
+        model, train_loader, val_loader, config, 
+        model_config=OmegaConf.to_container(cfg.model, resolve=True),
+        data_config=OmegaConf.to_container(cfg.data, resolve=True)
+    )
 
-    # 7. Post-training evaluation plots
+    # Post-training evaluation plots
     num_samples = cfg.training.get('num_val_samples', 0)
     if num_samples > 0 and config['save_path'] and os.path.exists(config['save_path']):
         print(f"\nTraining finished. Generating {num_samples} validation plots...")
         try:
             # Reload the best model to ensure we plot the best results
-            best_model, _ = load_model(config['save_path'])
-            best_model = best_model.to(device)
+            checkpoint = torch.load(config['save_path'], map_location=device)
+            model.load_state_dict(checkpoint['model_state_dict'])
+            best_model = model.to(device)
             
             output_dir = "validation_plots"
             os.makedirs(output_dir, exist_ok=True)
@@ -386,12 +405,12 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     
-    # 1. Resolve paths
+    # Resolve paths
     config_path = os.path.abspath(args.config)
     config_dir = os.path.dirname(config_path)
     config_name = os.path.basename(config_path).replace(".yaml", "").replace(".yml", "")
     
-    # 2. Initialize Hydra from the directory of the provided config file
+    # Initialize Hydra from the directory of the provided config file
     with initialize_config_dir(version_base=None, config_dir=config_dir):
         cfg = compose(config_name=config_name)
         main(cfg)

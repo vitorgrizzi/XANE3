@@ -8,29 +8,30 @@ model:
   mul_0: 32     # number of basis functions for l=0
   mul_1: 16     # number of basis functions for l=1
   mul_2: 8      # number of basis functions for l=2
-  r_max: 5.0    # maximum radius
   radial_basis_type: "bessel" # type of radial basis functions to use, can be "bessel" or "gaussian"
-  num_radial: 12 # number of radial basis functions (spherical bessel) used to encode interatomic distances 
-  basis_scales: [0.5, 0.75, 1.25, 2.0] # intial variances of readout Gaussian basis functions
-  num_basis: 120 # number of readout Gaussian basis functions 
+  num_radial: 16 # number of radial basis functions used to encode interatomic distances 
+  global_bg: true # whether to use a global background for the edge step
+  basis_scales: [0.1, 0.5, 1.0, 2.0, 4.0] # intial variances of readout Gaussian basis functions [0.1, 0.3, 0.5, 0.75, 1.25, 2.0, 3.5]
+  num_basis: 200  # number of readout Gaussians basis functions 
+  pred_E0: false # whether to predict absolute edge energy
   emin: -30.0 # minimum energy
   emax: 100.0 # maximum energy
   num_energy_points: 150 # number of energy points
   dropout: 0.1 # dropout rate
-  global_bg: true # whether to use a global background for the edge step
   # emin, emax, num_energy_points must match the values used in the dataset creation
 
 training:
   lr: 1e-3 # learning rate
-  batch_size: 8 # batch size
-  epochs: 150 # number of epochs
-  weight_decay: 0.02 # weight decay
-  lambda_grad: 150 # regularization factor for the gradient matching loss
-  lambda_lap: 200 # regularization factor for the laplacian (2nd deriv) loss
+  batch_size: 12 # batch size
+  epochs: 200 # number of epochs
+  weight_decay: 0.01 # weight decay
+  lambda_grad: 11.0 # regularization factor for the gradient matching loss
+  lambda_lap: 8.0 # regularization factor for the laplacian (2nd deriv) loss
+  lambda_e0: 0.01 # regularization factor for the E0 L1 loss
   use_loss_annealing: true # gradually turn on laplacian/derivative losses
   warmup_epochs: 20 # number of epochs to train with pure MSE loss
-  fade_epochs: 10 # number of epochs to linearly ramp up derivative penalties
-  patience: 20 # number of epochs to wait for improvement before stopping
+  fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties
+  patience: 15 # number of epochs to wait for improvement before stopping
   grad_clip: 5.0 # gradient clipping value
   save_path: "best_model.pt" # path to save the best model
   load_path: null # path to load the model from
@@ -45,6 +46,7 @@ data:
   num_workers: 0 # number of workers for data loading
   r_max: 5.0 # maximum radius
   preprocess: false # whether to preprocess the data
+  e0_filter_range: [7050, 7150] # [min_e0, max_e0] range to filter the dataset (set to `null` for all)
 
 wandb:
   project: "xanes_e3gnn" # project name

@@ -27,6 +27,133 @@ class AtomicEmbedding(nn.Module):
         return self.embedding(z)
 
 
+class EquivariantLayerNorm(nn.Module):
+    """
+    Custom Equivariant Layer Normalization.
+    For L=0 features: Standard LayerNorm over channels.
+    For L>0 features: RMSNorm over channels and spatial components (no centering/beta).
+    """
+    def __init__(self, irreps, eps=1e-5):
+        super().__init__()
+        self.irreps = o3.Irreps(irreps)
+        self.eps = eps
+        
+        # We need a separate gamma for each (multiplicity, L) block
+        self.gammas = nn.ParameterList()
+        # For L=0, we also keep the standard beta
+        self.betas = nn.ParameterList()
+        
+        for mul, ir in self.irreps:
+            self.gammas.append(nn.Parameter(torch.ones(1, mul)))
+            if ir.l == 0:
+                self.betas.append(nn.Parameter(torch.zeros(1, mul)))
+
+    def forward(self, x):
+        # x shape: [N, sum(dim_i * mul_i)]
+        out = []
+        idx = 0
+        beta_idx = 0
+        
+        for i, (mul, ir) in enumerate(self.irreps):
+            length = mul * ir.dim
+            # Slice the specific L block: shape [N, mul * (2L+1)]
+            field = x[:, idx : idx + length] 
+            idx += length
+            
+            # Reshape to [N, mul, 2L+1] to separate channels from spatial components
+            field = field.view(-1, mul, ir.dim)
+            
+            if ir.l == 0:
+                # Standard LayerNorm for scalars (across channels)
+                mean = field.mean(dim=1, keepdim=True)
+                var = field.var(dim=1, keepdim=True, unbiased=False)
+                field_norm = (field - mean) / torch.sqrt(var + self.eps)
+                # Apply gamma and beta
+                field_norm = field_norm * self.gammas[i].unsqueeze(-1) + self.betas[beta_idx].unsqueeze(-1)
+                beta_idx += 1
+            else:
+                # RMSNorm for higher-order tensors (without Beta)
+                # Mean across BOTH channels (dim=1) and spatial components (dim=2)
+                var = (field ** 2).mean(dim=(1, 2), keepdim=True)
+                field_norm = field / torch.sqrt(var + self.eps)
+                # Apply gamma (broadcasting seamlessly over the 2L+1 dimension)
+                field_norm = field_norm * self.gammas[i].unsqueeze(-1)
+                
+            # Flatten back to [N, mul * (2L+1)]
+            out.append(field_norm.view(-1, length))
+            
+        return torch.cat(out, dim=-1)
+
+
+class GatedResidual(nn.Module):
+    """
+    Equivariant Gated Residual Connection.
+    
+    Computes: gate * Linear(x) + (1 - gate) * message
+    where `gate` is a per-channel scalar learned from the scalar (l=0) features
+    of both the input and the message. It avoids breaking equivariance by explicitly
+    broadcasting the scalar gates across the 2l+1 dimensions of higher-l irreps.
+
+    Computes gates inside node $i$ to decide how much to listen to the aggregated 
+    neighborhood versus its own history.
+    """
+    def __init__(self, irreps_in, irreps_out):
+        super().__init__()
+        self.irreps_in = o3.Irreps(irreps_in)
+        self.irreps_out = o3.Irreps(irreps_out)
+        self.sc = o3.Linear(self.irreps_in, self.irreps_out)
+        
+        # Precompute slices to carefully extract scalar features without assuming ordering
+        self.scalar_slices_in = []
+        current_idx = 0
+        for mul, ir in self.irreps_in:
+            if ir.l == 0:
+                self.scalar_slices_in.append((current_idx, current_idx + mul))
+            current_idx += mul * ir.dim
+            
+        self.scalar_slices_out = []
+        current_idx = 0
+        for mul, ir in self.irreps_out:
+            if ir.l == 0:
+                self.scalar_slices_out.append((current_idx, current_idx + mul))
+            current_idx += mul * ir.dim
+            
+        n_scalars_in = sum(end - start for start, end in self.scalar_slices_in)
+        n_scalars_out = sum(end - start for start, end in self.scalar_slices_out)
+        n_gate_values = sum(mul for mul, ir in self.irreps_out)
+        
+        self.gate_mlp = nn.Sequential(
+            nn.Linear(n_scalars_in + n_scalars_out, n_gate_values),
+            nn.Sigmoid()
+        )
+        
+        # Precompute the fast interleave pattern to expand scalar gates to full (2l+1) tensor shape
+        gate_repeats = []
+        for mul, ir in self.irreps_out:
+            gate_repeats.extend([ir.dim] * mul)
+        self.register_buffer('gate_repeats', torch.tensor(gate_repeats, dtype=torch.long))
+
+    def _extract_scalars(self, x, slices):
+        if not slices:
+            return torch.empty(x.shape[0], 0, device=x.device, dtype=x.dtype)
+        return torch.cat([x[:, start:end] for start, end in slices], dim=-1)
+
+    def forward(self, x, m):
+        residual = self.sc(x) # self-interaction
+        x_scalars = self._extract_scalars(x, self.scalar_slices_in)
+        m_scalars = self._extract_scalars(m, self.scalar_slices_out)
+        
+        gate_input = torch.cat([x_scalars, m_scalars], dim=-1)
+        gate_values = self.gate_mlp(gate_input)  # [N, mul_0 + mul_1 + mul_2]
+        
+        # Expand gates from shape [N, mul_0 + mul_1 + mul_2] to [N, 1*mul_0 + 3*mul_1 + 5*mul_2]
+        gate_expanded = torch.repeat_interleave(gate_values, self.gate_repeats, dim=-1)
+        
+        # This formulation helps to avoid over-smoothing because the network can choose to
+        # completely preserve the information from the previous layer by setting the gate to 1.
+        return gate_expanded * residual + (1 - gate_expanded) * m
+
+
 class CustomInteractionBlock(nn.Module):
     """
     E(3)-equivariant interaction block with gated non-linearity.
@@ -41,18 +168,16 @@ class CustomInteractionBlock(nn.Module):
                  irreps_sh,
                  number_of_radial_basis_functions,
                  r_max=5.0,
-                 dropout=0.1,
                  radial_basis_type='bessel'):
         super().__init__()
         
         self.irreps_in = o3.Irreps(irreps_in)
         self.irreps_out = o3.Irreps(irreps_out)
         self.irreps_sh = o3.Irreps(irreps_sh)
-        self.dropout = nn.Dropout(dropout)
         
         # --- Build Gate irreps ---
         # Gate needs: scalar activations for l=0, and one gate scalar per
-        # non-scalar channel (l>0) to modulate them.
+        # non-scalar channel (l>0).
         irreps_scalars = o3.Irreps(
             [(mul, ir) for mul, ir in self.irreps_out if ir.l == 0]
         )
@@ -66,6 +191,8 @@ class CustomInteractionBlock(nn.Module):
 
         # The TP must produce: scalars + gate_scalars + non-scalars
         self.irreps_tp_out = irreps_scalars + irreps_gates + irreps_nonscalars
+        
+        self.norm = EquivariantLayerNorm(self.irreps_tp_out)
 
         # Gate module
         act_scalars = [torch.nn.functional.silu] * len(irreps_scalars)
@@ -114,13 +241,13 @@ class CustomInteractionBlock(nn.Module):
             torch.nn.functional.silu,
         )
         
-        # --- Residual connection ---
-        self.has_residual = (self.irreps_in == self.irreps_out)
-        self.sc = None
+        # --- Gated Residual connection ---
+        self.has_residual = (self.irreps_in == self.irreps_out) # `True` only from the second layer onwards
+        self.residual = None
         if self.has_residual:
-            self.sc = o3.Linear(self.irreps_in, self.irreps_out)
-            
-            
+            self.residual = GatedResidual(self.irreps_in, self.irreps_out)
+                
+    
 
     def radial_basis(self, length):
         """
@@ -157,11 +284,9 @@ class CustomInteractionBlock(nn.Module):
         weights = self.fc(radial)
         
         # 2. Message computation via tensor product
-        x_j = x[edge_src]
-        m_ij = self.tp(x_j, edge_attr, weights)
-        
-        # Apply dropout to messages before aggregation
-        m_ij = self.dropout(m_ij)
+        x_j = x[edge_src] # (E, mul_in)
+        m_ij = self.tp(x_j, edge_attr, weights) # (E, mul_tp_out)
+        # Note that message only uses features from the source node
         
         # 3. Aggregate messages at destination nodes (Mean is more stable than Add)
         if HAS_TORCH_SCATTER:
@@ -173,11 +298,14 @@ class CustomInteractionBlock(nn.Module):
             count.index_add_(0, edge_dst, torch.ones_like(m_ij[:,:1]))
             m_i = m_i / count.clamp(min=1)
 
-        # 4. Gated non-linearity
+        # 4. Layer Normalization
+        m_i = self.norm(m_i)
+        
+        # 5. Gated non-linearity
         m_i = self.gate(m_i)
 
-        # 5. Residual connection
-        if self.sc is not None:
-            m_i = m_i + self.sc(x)
+        # 6. Gated residual connection
+        if self.residual is not None:
+            m_i = self.residual(x, m_i)
             
         return m_i
