@@ -154,13 +154,14 @@ class GatedResidual(nn.Module):
         return gate_expanded * residual + (1 - gate_expanded) * m
 
 
-class CustomInteractionBlock(nn.Module):
+class InteractionBlock(nn.Module):
     """
     E(3)-equivariant interaction block with gated non-linearity.
 
     Performs message passing: m_ij = TP(h_j, Y_ij) * MLP(d_ij),
-    aggregates messages, applies residual connection, and gates
-    the output (scalar activation on l=0, gated activation on l>0).
+    aggregates messages, applies layer norm, gates the context 
+    message, and then finds how to best mix the context with 
+    current embedding h_i to produce the output.
     """
     def __init__(self,
                  irreps_in,
@@ -192,7 +193,7 @@ class CustomInteractionBlock(nn.Module):
         # The TP must produce: scalars + gate_scalars + non-scalars
         self.irreps_tp_out = irreps_scalars + irreps_gates + irreps_nonscalars
         
-        self.norm = EquivariantLayerNorm(self.irreps_tp_out)
+        self.layernorm = EquivariantLayerNorm(self.irreps_tp_out)
 
         # Gate module
         act_scalars = [torch.nn.functional.silu] * len(irreps_scalars)
@@ -280,17 +281,16 @@ class CustomInteractionBlock(nn.Module):
 
     def forward(self, x, edge_attr=None, edge_length=None, edge_src=None, edge_dst=None):
         # 1. Radial embedding -> TP weights
-        radial = self.radial_basis(edge_length)
-        weights = self.fc(radial)
+        radial = self.radial_basis(edge_length) # (N_edges, num_radial)
+        tp_weights_radial = self.fc(radial) # (N_edges, irreps_tp_out)
         
         # 2. Message computation via tensor product
-        x_j = x[edge_src] # (E, mul_in)
-        m_ij = self.tp(x_j, edge_attr, weights) # (E, mul_tp_out)
-        # Note that message only uses features from the source node
+        x_j = x[edge_src] # (N_edges, irreps_in)
+        m_ij = self.tp(x_j, edge_attr, tp_weights_radial) # (N_edges, irreps_tp_out)
         
         # 3. Aggregate messages at destination nodes (Mean is more stable than Add)
         if HAS_TORCH_SCATTER:
-            m_i = scatter(m_ij, edge_dst, dim=0, dim_size=x.shape[0], reduce='mean')
+            m_i = scatter(m_ij, edge_dst, dim=0, dim_size=x.shape[0], reduce='mean') # (N, irreps_tp_out)
         else:
             m_i = torch.zeros(x.shape[0], m_ij.shape[1], device=x.device, dtype=x.dtype)
             count = torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
@@ -299,10 +299,10 @@ class CustomInteractionBlock(nn.Module):
             m_i = m_i / count.clamp(min=1)
 
         # 4. Layer Normalization
-        m_i = self.norm(m_i)
+        m_i = self.layernorm(m_i) # (N, irreps_tp_out)
         
         # 5. Gated non-linearity
-        m_i = self.gate(m_i)
+        m_i = self.gate(m_i) # (N, irreps_out)
 
         # 6. Gated residual connection
         if self.residual is not None:
