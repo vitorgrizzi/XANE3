@@ -3,7 +3,7 @@ import torch.nn as nn
 from e3nn import o3
 from torch_scatter import scatter_add
 
-from src.model import MultiScaleGaussianBasis, AtomicEmbedding, CustomInteractionBlock, AbsorberQueryAttention
+from src.model import MultiScaleGaussianBasis, AtomicEmbedding, InteractionBlock, AbsorberQueryAttention
 
 
 class XANES_E3GNN(nn.Module):
@@ -45,7 +45,7 @@ class XANES_E3GNN(nn.Module):
         
         # Layer 0: scalars -> hidden
         self.layers.append(
-            CustomInteractionBlock(
+            InteractionBlock(
                 irreps_in=self.irreps_in,
                 irreps_out=self.irreps_hidden,
                 irreps_sh=self.irreps_sh,
@@ -58,7 +58,7 @@ class XANES_E3GNN(nn.Module):
         # Subsequent layers: hidden -> hidden
         for _ in range(num_layers - 1):
              self.layers.append(
-                CustomInteractionBlock(
+                InteractionBlock(
                     irreps_in=self.irreps_hidden,
                     irreps_out=self.irreps_hidden,
                     irreps_sh=self.irreps_sh,
@@ -128,20 +128,20 @@ class XANES_E3GNN(nn.Module):
              raise ValueError("data.z is None")
              
         pos = data.pos # (N, 3)
-        edge_index = data.edge_index # (2, E)
+        edge_index = data.edge_index # (2, N_edges)
         batch = data.batch # (N,)
         
         # Embed
         h = self.embedding(z) # (N, mul_0)
         
         # Edge attributes  (PBC-aware)
-        edge_src, edge_dst = edge_index # edge_src and edge_dst are of shape (E,)
-        edge_shift = getattr(data, 'edge_shift', torch.zeros_like(pos[edge_src])) # (E, 3)
-        vec = pos[edge_dst] - pos[edge_src] + edge_shift # (E, 3)
-        edge_len = vec.norm(dim=1) # (E,)
+        edge_src, edge_dst = edge_index # edge_src and edge_dst are of shape (N_edges,)
+        edge_shift = getattr(data, 'edge_shift', torch.zeros_like(pos[edge_src])) # (N_edges, 3)
+        vec = pos[edge_dst] - pos[edge_src] + edge_shift # (N_edges, 3)
+        edge_len = vec.norm(dim=1) # (N_edges,)
         edge_sh = o3.spherical_harmonics(
             self.irreps_sh, vec, normalize=True, normalization='component'
-        ) # (E, irreps_sh.dim)
+        ) # (N_edges, irreps_sh.dim)
         
         # Interaction Blocks
         for layer in self.layers:
@@ -149,7 +149,9 @@ class XANES_E3GNN(nn.Module):
                 x=h, edge_attr=edge_sh, edge_length=edge_len,
                 edge_src=edge_src, edge_dst=edge_dst,
             ) # (N, irreps_hidden.dim)
-            
+            # Note that all edge_attr, edge_length, edge_src, edge_dst are computed once
+            # and passed through all layers (they are constant). Only `x` changes.
+
         # Slice features by irrep type using stored multiplicities
         current_idx = 0
         slices = []
