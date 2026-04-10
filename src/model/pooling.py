@@ -39,7 +39,7 @@ class AbsorberQueryAttention(nn.Module):
         put this global query with each node's scalar features through a MLP to compute 
         attention scores. In other words, we use the global query to attend to all atoms 
         in the graph. Finally, aggregate the features of all atoms in the graph weighted 
-        by the attention scores.
+        by the attention scores to produce a context vector.
         Args:
             x: Feature tensor [N_nodes, feature_dim] matching irep_in.
             absorber_mask: Boolean mask [N_nodes], True for absorber atoms.
@@ -49,7 +49,7 @@ class AbsorberQueryAttention(nn.Module):
             context: Pooled context vectors [N_graphs, n_scalars].
         """
         # Extract scalar features (assumed to be first n_scalars channels)
-        scalars = x[:, :self.n_scalars]
+        scalars = x[:, :self.n_scalars] # [N_nodes, n_scalars]
         
         # Compute Global Query per graph (Average of all absorbers in the graph)
         # batch[absorber_mask] maps each absorber to its graph index
@@ -61,14 +61,16 @@ class AbsorberQueryAttention(nn.Module):
         q_expanded = q_global[batch] # [N_nodes, n_scalars]
         
         # Attention scores
-        cat_features = torch.cat([q_expanded, scalars], dim=1)
+        cat_features = torch.cat([q_expanded, scalars], dim=1) # [N_nodes, 2*n_scalars]
         raw_scores = self.attn_mlp(cat_features) # [N_nodes, 1]
         
-        # Mask out the absorber itself (score = -inf)
-        raw_scores = raw_scores.masked_fill(absorber_mask.unsqueeze(1), -1e9)
+        # Mask out the absorbers (score = -inf)
+        raw_scores = raw_scores.masked_fill(absorber_mask.unsqueeze(1), -1e9) # [N_nodes, 1]
         
-        # Softmax per graph and weighted sum
-        weighted = scatter_softmax(raw_scores, batch, dim=0) * scalars
-        context = scatter_add(weighted, batch, dim=0)
+        # Softmax per graph to compute attention scores
+        attention_scores = scatter_softmax(raw_scores, batch, dim=0) # [N_nodes, n_scalars]
+        
+        # Weighted sum of scalar features using attention scores
+        context = scatter_add(attention_scores * scalars, batch, dim=0) # [N_graphs, n_scalars]
             
         return context
