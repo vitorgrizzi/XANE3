@@ -87,7 +87,7 @@ class EquivariantLayerNorm(nn.Module):
 
 class EquivariantGatedAdaptiveResidual(nn.Module):
     """
-    Equivariant Gated Residual Connection (Equivariant-Gated Adaptive Residual).
+    Equivariant Gated Adaptive Residual Connection.
     
     Computes: gate * Linear(x) + (1 - gate) * message
     where `gate` is a per-channel scalar learned from the scalar (l=0) features
