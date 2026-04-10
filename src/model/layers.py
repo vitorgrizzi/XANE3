@@ -97,7 +97,7 @@ class EquivariantGatedAdaptiveResidual(nn.Module):
     Computes gates inside node $i$ to decide how much to listen to the aggregated 
     neighborhood versus its own history. Technically, we use invariant scalar 
     features to control the flow of information without destroying geometric 
-    information contained in the L>0 features and thus equivariance.
+    information contained in the L>0 features and thus preserving equivariance.
     """
     def __init__(self, irreps_in, irreps_out):
         super().__init__()
