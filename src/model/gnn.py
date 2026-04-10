@@ -33,8 +33,11 @@ class XANES_E3GNN(nn.Module):
         # 1. Embeddings & Irreps
         self.embedding = AtomicEmbedding(max_z, mul_0)
         
-        # Define hidden irreps: e.g. 64x0e + 32x1o + 16x2e
-        self.irreps_hidden = o3.Irreps(f"{mul_0}x0e + {mul_1}x1o + {mul_2}x2e")
+        # Define hidden irreps: e.g. f"{mul_0}x0e + {mul_1}x1o + {mul_2}x2e"
+        hidden_list = [(mul_0, "0e")]
+        if lmax >= 1: hidden_list.append((mul_1, "1o"))
+        if lmax >= 2: hidden_list.append((mul_2, "2e"))
+        self.irreps_hidden = o3.Irreps(hidden_list)
         
         # Input irreps to first layer: just scalars (0e) from embedding
         self.irreps_in = o3.Irreps(f"{mul_0}x0e")
