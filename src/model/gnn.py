@@ -33,10 +33,13 @@ class XANES_E3GNN(nn.Module):
         # 1. Embeddings & Irreps
         self.embedding = AtomicEmbedding(max_z, mul_0)
         
-        # Define hidden irreps: e.g. f"{mul_0}x0e + {mul_1}x1o + {mul_2}x2e"
+        # Define hidden irreps dynamically based on lmax and provided multiplicities
         hidden_list = [(mul_0, "0e")]
-        if lmax >= 1: hidden_list.append((mul_1, "1o"))
-        if lmax >= 2: hidden_list.append((mul_2, "2e"))
+        if lmax >= 1 and mul_1 > 0:
+            hidden_list.append((mul_1, "1o"))
+        if lmax >= 2 and mul_2 > 0:
+            hidden_list.append((mul_2, "2e"))
+        
         self.irreps_hidden = o3.Irreps(hidden_list)
         
         # Input irreps to first layer: just scalars (0e) from embedding
@@ -78,8 +81,12 @@ class XANES_E3GNN(nn.Module):
         )
         
         # 4. Readout Head
-        # s_a (mul_0) + context (mul_0) + norm_v (mul_1) + norm_t (mul_2)
-        readout_dim = mul_0 + mul_0 + mul_1 + mul_2
+        # Dynamically compute readout dimension based on active irreps
+        readout_dim = mul_0 + mul_0 # s_a + context
+        if lmax >= 1 and mul_1 > 0:
+            readout_dim += mul_1
+        if lmax >= 2 and mul_2 > 0:
+            readout_dim += mul_2
         
         # If we have a global background, the basis has size num_basis + 1
         n_out = num_basis + 1 if global_bg else num_basis
@@ -155,56 +162,63 @@ class XANES_E3GNN(nn.Module):
             # Note that all edge_attr, edge_length, edge_src, edge_dst are computed once
             # and passed through all layers (they are constant). Only `x` changes.
 
-        # Slice features by irrep type using stored multiplicities
+        # Dynamic slicing and feature extraction
+        mask = data.absorber_mask
         current_idx = 0
-        slices = []
+        s_site = None
+        v_site = None
+        t_site = None
+        
         for multiplicity, irrep in self.irreps_hidden:
             length = multiplicity * irrep.dim
-            slices.append((current_idx, current_idx + length))
-            current_idx += length
+            feat_slice = h[:, current_idx : current_idx + length]
             
-        s_range, v_range, t_range = slices[0], slices[1], slices[2]
-        
-        scalars_all = h[:, s_range[0]:s_range[1]]
-        l1_all = h[:, v_range[0]:v_range[1]].reshape(-1, self.mul_1, 3)
-        l2_all = h[:, t_range[0]:t_range[1]].reshape(-1, self.mul_2, 5)
-        
-        # Absorber-specific features aggregation (Linear combination of sites)
-        mask = data.absorber_mask
-        batch_abs = batch[mask]
-        num_graphs = int(batch.max()) + 1
-        
-        s_site = scalars_all[mask] 
-        v_site = l1_all[mask]      
-        t_site = l2_all[mask]      
-        
-        # Invariant norms per site (more stable and rotation invariant)
-        nv_site = torch.norm(v_site, dim=-1) # [N_absorbers, mul_1]
-        nt_site = torch.norm(t_site, dim=-1) # [N_absorbers, mul_2]
+            if irrep.l == 0:
+                s_site = feat_slice[mask] # [N_abs, mul_0]
+            elif irrep.l == 1:
+                v_site = feat_slice.view(-1, multiplicity, 3)[mask] # [N_abs, mul_1, 3]
+            elif irrep.l == 2:
+                t_site = feat_slice.view(-1, multiplicity, 5)[mask] # [N_abs, mul_2, 5]
+                
+            current_idx += length
 
-        # Average features across absorbers per graph
-        s_a = scatter_add(s_site, batch_abs, dim=0, dim_size=num_graphs)
-        norm_v = scatter_add(nv_site, batch_abs, dim=0, dim_size=num_graphs)
-        norm_t = scatter_add(nt_site, batch_abs, dim=0, dim_size=num_graphs)
-        
+        # Aggregate features across absorbers per graph
+        batch_abs = batch[mask]
+        num_graphs = h.shape[0] if batch is None else int(batch.max()) + 1 # num_graphs safely
         n_abs = scatter_add(torch.ones_like(batch_abs, dtype=torch.float), batch_abs, dim=0, dim_size=num_graphs).clamp(min=1).unsqueeze(1)
-        s_a, norm_v, norm_t = s_a / n_abs, norm_v / n_abs, norm_t / n_abs
         
-        # Context Pooling
-        c = self.pooling(h, mask, batch) # [N_graph, mul_0]
+        # Invariant norms per site
+        readout_parts = []
+        
+        # 1. Scalar features
+        s_a = scatter_add(s_site, batch_abs, dim=0, dim_size=num_graphs) / n_abs
+        readout_parts.append(s_a)
+        
+        # 2. Context from pooling
+        c = self.pooling(h, mask, batch) 
+        readout_parts.append(c)
+        
+        # 3. Vector norms
+        if v_site is not None:
+            nv_site = torch.norm(v_site, dim=-1) # [N_absorbers, mul_1]
+            norm_v = scatter_add(nv_site, batch_abs, dim=0, dim_size=num_graphs) / n_abs
+            readout_parts.append(norm_v)
+            
+        # 4. Tensor norms
+        if t_site is not None:
+            nt_site = torch.norm(t_site, dim=-1) # [N_absorbers, mul_2]
+            norm_t = scatter_add(nt_site, batch_abs, dim=0, dim_size=num_graphs) / n_abs
+            readout_parts.append(norm_t)
         
         # Concatenate & predict coefficients
-        z_readout = torch.cat([s_a, c, norm_v, norm_t], dim=1) 
+        z_readout = torch.cat(readout_parts, dim=1) 
         coeffs = self.readout_mlp(z_readout)
         
         e0 = None
         if self.pred_E0:
-            # Separate pooling for E0 with detached backbone features (Approach 1 + 3)
-            # c_e0 = self.pooling_e0(h.detach(), mask, batch)
-            
             # Disconnects the E0 head from the rest of the network
-            z_readout_e0 = torch.cat([s_a.detach(), c.detach(), norm_v.detach(), norm_t.detach()], dim=1)
-            
+            # z_readout already contains all the available invariant features
+            z_readout_e0 = z_readout.detach()
             e0 = self.e0_readout(z_readout_e0)
             
         return coeffs, e0
