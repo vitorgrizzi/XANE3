@@ -85,9 +85,9 @@ class EquivariantLayerNorm(nn.Module):
         return torch.cat(out, dim=-1)
 
 
-class GatedResidual(nn.Module):
+class InvariantGatedAdaptiveResidual(nn.Module):
     """
-    Equivariant Gated Residual Connection.
+    Equivariant Gated Residual Connection (Invariant-Gated Adaptive Residual).
     
     Computes: gate * Linear(x) + (1 - gate) * message
     where `gate` is a per-channel scalar learned from the scalar (l=0) features
@@ -95,7 +95,9 @@ class GatedResidual(nn.Module):
     broadcasting the scalar gates across the 2l+1 dimensions of higher-l irreps.
 
     Computes gates inside node $i$ to decide how much to listen to the aggregated 
-    neighborhood versus its own history.
+    neighborhood versus its own history. Technically, we use invariant scalar 
+    features to control the flow of information without destroying geometric 
+    information contained in the L>0 features and thus equivariance.
     """
     def __init__(self, irreps_in, irreps_out):
         super().__init__()
@@ -246,7 +248,7 @@ class InteractionBlock(nn.Module):
         self.has_residual = (self.irreps_in == self.irreps_out) # `True` only from the second layer onwards
         self.residual = None
         if self.has_residual:
-            self.residual = GatedResidual(self.irreps_in, self.irreps_out)
+            self.residual = InvariantGatedAdaptiveResidual(self.irreps_in, self.irreps_out)
                 
     
 

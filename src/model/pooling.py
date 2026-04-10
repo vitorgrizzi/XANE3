@@ -35,6 +35,11 @@ class AbsorberQueryAttention(nn.Module):
         
     def forward(self, x, absorber_mask, batch):
         """
+        Average the scalar features of the absorbers to create a global query. Then, we 
+        put this global query with each node's scalar features through a MLP to compute 
+        attention scores. In other words, we use the global query to attend to all atoms 
+        in the graph. Finally, aggregate the features of all atoms in the graph weighted 
+        by the attention scores.
         Args:
             x: Feature tensor [N_nodes, feature_dim] matching irep_in.
             absorber_mask: Boolean mask [N_nodes], True for absorber atoms.
@@ -49,22 +54,21 @@ class AbsorberQueryAttention(nn.Module):
         # Compute Global Query per graph (Average of all absorbers in the graph)
         # batch[absorber_mask] maps each absorber to its graph index
         q_global = scatter_add(scalars[absorber_mask], batch[absorber_mask], dim=0, dim_size=int(batch.max()) + 1)
-        count = scatter_add(torch.ones_like(batch[absorber_mask]), batch[absorber_mask], dim=0, dim_size=int(batch.max()) + 1).clamp(min=1).unsqueeze(1)
-        q_global = q_global / count  # [N_graphs, n_scalars]
+        num_absorbers = scatter_add(torch.ones_like(batch[absorber_mask]), batch[absorber_mask], dim=0, dim_size=int(batch.max()) + 1).clamp(min=1).unsqueeze(1)
+        q_global = q_global / num_absorbers  # [N_graphs, n_scalars]
 
         # Expand query to all nodes in the graph
         q_expanded = q_global[batch] # [N_nodes, n_scalars]
         
         # Attention scores
         cat_features = torch.cat([q_expanded, scalars], dim=1)
-        e = self.attn_mlp(cat_features) # [N_nodes, 1]
+        raw_scores = self.attn_mlp(cat_features) # [N_nodes, 1]
         
         # Mask out the absorber itself (score = -inf)
-        e = e.masked_fill(absorber_mask.unsqueeze(1), -1e9)
+        raw_scores = raw_scores.masked_fill(absorber_mask.unsqueeze(1), -1e9)
         
-        # Softmax per graph + weighted sum
-        alpha = scatter_softmax(e, batch, dim=0)
-        weighted = alpha * scalars
+        # Softmax per graph and weighted sum
+        weighted = scatter_softmax(raw_scores, batch, dim=0) * scalars
         context = scatter_add(weighted, batch, dim=0)
             
         return context
