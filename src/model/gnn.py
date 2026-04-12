@@ -163,22 +163,22 @@ class XANES_E3GNN(nn.Module):
             # and passed through all layers (they are constant). Only `x` changes.
 
         # Dynamic slicing and feature extraction
-        mask = data.absorber_mask
+        mask = data.absorber_mask # [N], `True` for absorber and False for non-absorber atoms
         current_idx = 0
-        s_site = None
-        v_site = None
-        t_site = None
+        s_node = None # node/atom scalar features
+        v_node = None # node/atom vector features
+        t_node = None # node/atom tensor features
         
         for multiplicity, irrep in self.irreps_hidden:
             length = multiplicity * irrep.dim
             feat_slice = h[:, current_idx : current_idx + length]
             
             if irrep.l == 0:
-                s_site = feat_slice[mask] # [N_abs, mul_0]
+                s_node = feat_slice[mask] # [N_abs, mul_0]
             elif irrep.l == 1:
-                v_site = feat_slice.view(-1, multiplicity, 3)[mask] # [N_abs, mul_1, 3]
+                v_node = feat_slice.view(-1, multiplicity, 3)[mask] # [N_abs, mul_1, 3]
             elif irrep.l == 2:
-                t_site = feat_slice.view(-1, multiplicity, 5)[mask] # [N_abs, mul_2, 5]
+                t_node = feat_slice.view(-1, multiplicity, 5)[mask] # [N_abs, mul_2, 5]
                 
             current_idx += length
 
@@ -187,33 +187,36 @@ class XANES_E3GNN(nn.Module):
         num_graphs = h.shape[0] if batch is None else int(batch.max()) + 1 # num_graphs safely
         n_abs = scatter_add(torch.ones_like(batch_abs, dtype=torch.float), batch_abs, dim=0, dim_size=num_graphs).clamp(min=1).unsqueeze(1)
         
-        # Invariant norms per site
+        # Invariant norms per atom/node
         readout_parts = []
         
-        # 1. Scalar features
-        s_a = scatter_add(s_site, batch_abs, dim=0, dim_size=num_graphs) / n_abs
+        # Extracting scalar node features
+        s_a = scatter_add(s_node, batch_abs, dim=0, dim_size=num_graphs) / n_abs
         readout_parts.append(s_a)
         
-        # 2. Context from pooling
+        # Finding absorbers context from attention pooling
         c = self.pooling(h, mask, batch) 
         readout_parts.append(c)
         
-        # 3. Vector norms
-        if v_site is not None:
-            nv_site = torch.norm(v_site, dim=-1) # [N_absorbers, mul_1]
-            norm_v = scatter_add(nv_site, batch_abs, dim=0, dim_size=num_graphs) / n_abs
+        # Computing invariant vector norms from node vector features
+        if v_node is not None:
+            nv_node = torch.norm(v_node, dim=-1) # [N_absorbers, mul_1]
+            norm_v = scatter_add(nv_node, batch_abs, dim=0, dim_size=num_graphs) / n_abs
             readout_parts.append(norm_v)
             
-        # 4. Tensor norms
-        if t_site is not None:
-            nt_site = torch.norm(t_site, dim=-1) # [N_absorbers, mul_2]
-            norm_t = scatter_add(nt_site, batch_abs, dim=0, dim_size=num_graphs) / n_abs
+        # Computing invariant tensor norms from node tensor features
+        if t_node is not None:
+            nt_node = torch.norm(t_node, dim=-1) # [N_absorbers, mul_2]
+            norm_t = scatter_add(nt_node, batch_abs, dim=0, dim_size=num_graphs) / n_abs
             readout_parts.append(norm_t)
         
-        # Concatenate & predict coefficients
+        # Concatenate absorber features with its context
         z_readout = torch.cat(readout_parts, dim=1) 
+
+        # Predict Gaussian basis coefficients
         coeffs = self.readout_mlp(z_readout)
         
+        # Predict edge energy offset if requested
         e0 = None
         if self.pred_E0:
             # Disconnects the E0 head from the rest of the network
