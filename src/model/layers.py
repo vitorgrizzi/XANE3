@@ -14,9 +14,13 @@ except ImportError:
 
 class AtomicEmbedding(nn.Module):
     """
-    Learnable embedding for atomic numbers.
-    Maps integer Z to a vector of size `embedding_dim`. 
-    Returns the initial node embedding for each atom type. 
+    Learnable embedding for atomic numbers. Maps integer Z to a vector of 
+    size `embedding_dim`. Returns the initial node embedding for each atom type. 
+
+    This is superior to traditional one-hot encoding because it allows the model 
+    to learn relationships between different atomic numbers. One-hot-encoding 
+    treats all atom types as orthogonal and thus equally distinct, which is far 
+    from true (e.g., F is more chemically similar to Cl than to Fe).
     """
     def __init__(self, max_z=100, embedding_dim=64):
         super().__init__()
@@ -32,15 +36,30 @@ class EquivariantLayerNorm(nn.Module):
     Custom Equivariant Layer Normalization.
     For L=0 features: Standard LayerNorm over channels.
     For L>0 features: RMSNorm over channels and spatial components (no centering/beta).
+
+    The idea of layer normalization is to normalize the features of each layer to have 
+    mean 0 and variance 1. Then, we scale and shift the features by learnable parameters 
+    gamma and beta to learn the best representation. This helps to prevent the features 
+    from growing too large or too small during trainin (which can lead to instability) 
+    and also allow the network to emphasize important features or suppress irrelevant ones. 
+    
+    In the context of equivariant networks, we need to be careful not to break equivariance. 
+    We cannot center L>0 features because that would break the equivariance (add a constant 
+    vector to a vector changes its direction). Instead, we normalize the features by their 
+    norm (RMSNorm), and then learn the scale of each irreducible representation using gamma. 
+    Note that gamma is a vector (1, mul), so each irrep/channel has its own learnable scale. 
+    By multiplying the RMSE normalized channel/irrep by a constant, we scale it without 
+    altering its direction or geometric meaning.
+
     """
     def __init__(self, irreps, eps=1e-5):
         super().__init__()
         self.irreps = o3.Irreps(irreps)
         self.eps = eps
         
-        # We need a separate gamma for each (multiplicity, L) block
+        # We need a separate gamma vector (1,mul) for each L-block
         self.gammas = nn.ParameterList()
-        # For L=0, we also keep the standard beta
+        # For L=0, we also keep the standard beta (1,mul)
         self.betas = nn.ParameterList()
         
         for mul, ir in self.irreps:
@@ -74,10 +93,10 @@ class EquivariantLayerNorm(nn.Module):
             else:
                 # RMSNorm for higher-order tensors (without Beta)
                 # Mean across BOTH channels (dim=1) and spatial components (dim=2)
-                var = (field ** 2).mean(dim=(1, 2), keepdim=True)
-                field_norm = field / torch.sqrt(var + self.eps)
-                # Apply gamma (broadcasting seamlessly over the 2L+1 dimension)
-                field_norm = field_norm * self.gammas[i].unsqueeze(-1)
+                var = (field ** 2).mean(dim=(1, 2), keepdim=True) # [N, 1, 1]
+                field_norm = field / torch.sqrt(var + self.eps) # [N, mul, 2L+1]
+                # Apply gamma (same scaling is broadcasted across the 2L+1 components of each channel/irrep)
+                field_norm = field_norm * self.gammas[i].unsqueeze(-1) # [N, mul, 2L+1]
                 
             # Flatten back to [N, mul * (2L+1)]
             out.append(field_norm.view(-1, length))
@@ -98,6 +117,11 @@ class EquivariantGatedAdaptiveResidual(nn.Module):
     neighborhood versus its own history. Technically, we use invariant scalar 
     features to control the flow of information without destroying geometric 
     information contained in the L>0 features and thus preserving equivariance.
+
+    The difference to the LayerNorm is that the "gamma" here (gate) is not a 
+    learnable parameter, but rather a function of the scalar input features. 
+    Also, we don't normalize the features here, we just scale them by the 
+    gate constructed by mixing all scalar features.
     """
     def __init__(self, irreps_in, irreps_out):
         super().__init__()
@@ -246,9 +270,9 @@ class InteractionBlock(nn.Module):
         
         # --- Gated Residual connection ---
         self.has_residual = (self.irreps_in == self.irreps_out) # `True` only from the second layer onwards
-        self.residual = None
+        self.gated_residual = None
         if self.has_residual:
-            self.residual = EquivariantGatedAdaptiveResidual(self.irreps_in, self.irreps_out)
+            self.gated_residual = EquivariantGatedAdaptiveResidual(self.irreps_in, self.irreps_out)
                 
     
 
@@ -304,10 +328,11 @@ class InteractionBlock(nn.Module):
         m_i = self.layernorm(m_i) # (N, irreps_tp_out)
         
         # 5. Gated non-linearity
-        m_i = self.gate(m_i) # (N, irreps_out)
+        m_i = self.gate(m_i) # (N, irreps_out) 
+        # Note: consumes `irreps_gates` scalars from `irreps_tp_out` to gate/activate non-scalar features
 
         # 6. Gated residual connection
-        if self.residual is not None:
-            m_i = self.residual(x, m_i)
+        if self.gated_residual is not None:
+            m_i = self.gated_residual(x, m_i)
             
         return m_i
