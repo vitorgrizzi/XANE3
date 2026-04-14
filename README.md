@@ -1,4 +1,4 @@
-# E3GNN-XANES
+# XANE(3)
 
 An E(3)-Equivariant Graph Neural Network (GNN) implementation for predicting X-ray Absorption Near Edge Structure (XANES) spectra.
 
