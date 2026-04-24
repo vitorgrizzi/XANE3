@@ -1,122 +1,181 @@
 # XANE(3)
 
-An E(3)-Equivariant Graph Neural Network (GNN) implementation for predicting X-ray Absorption Near Edge Structure (XANES) spectra.
+E3GNN-XANES is an E(3)-equivariant graph neural network for predicting X-ray Absorption Near Edge Structure (XANES) spectra from periodic atomistic structures. It builds PBC-aware PyTorch Geometric graphs from ASE structures, focuses the readout on tagged absorber atoms, and reconstructs spectra from learned coefficients over a multi-scale Gaussian basis.
 
-## Key Features
+## What Is Implemented
 
-- **Physics-Informed Architecture**: Strictly enforces the physics of core-hole interactions.
-- **E(3) Equivariance**: Built with `e3nn` to handle geometric tensors and maintain rotational invariance.
-- **PBC-Aware Periodicity**: Handles Periodic Boundary Conditions correctly via displacement vectors, allowing seamless training on bulk solids.
-- **Multi-Site Handling**: Correctly processes structures with multiple absorber atoms, generating per-site spectral predictions.
-- **Multi-Scale Gaussian Basis**: Uses multiple widths of Radial Basis Functions (RBFs) to capture both sharp absorption edges and broad scattering oscillations.
-- **Absorber-Query Attention**: Concentrates environmental context using the absorbing atom as the attention query.
+- PBC-aware graph construction from ASE `Atoms` objects using ASE neighbor lists.
+- One prediction target per absorber site, with absorber atoms identified by ASE atom tags.
+- E(3)-equivariant message passing with `e3nn` irreps and tensor-product interaction blocks.
+- Absorber-query attention pooling for per-site spectral context.
+- Multi-scale Gaussian spectral basis plus an optional learned sigmoid edge background.
+- Composite training loss with intensity MSE, first-derivative matching, second-derivative matching, and optional E0 prediction.
+- FDMNES output ingestion into an ASE SQLite database.
+- Single-structure and batch database inference from self-contained training checkpoints.
 
-## Project Structure
+## Repository Layout
 
 ```text
 E3GNN_xanes/
-├── src/
-│   ├── data/
-│   │   ├── assemble_dataset.py  # Parses FDMNES outputs into ASE SQLite DB
-│   │   ├── dataset.py           # PyG dataset implementation (ASE DB backed)
-│   │   ├── preprocess.py        # Data augmentation and energy grid processing
-│   │   └── utils.py             # Spectral normalization & parsing utilities
-│   ├── model/
-│   │   ├── basis.py             # Multi-scale Gaussian basis + Sigmoid background
-│   │   ├── layers.py            # Equivariant interaction blocks (Bessel/Gaussian)
-│   │   ├── pooling.py           # Absorber-query attention
-│   │   └── gnn.py               # Main PBC-aware architecture
-│   ├── loss.py                  # Combined MSE + Gradient loss + Laplacian loss
-│   ├── train.py                 # Training entry point (Hydra/WandB)
-│   ├── inference.py             # Model loading and spectral prediction API
-│   ├── visualization.py         # Plotting tools for model evaluation
-│   ├── eval_validation.py       # Detailed post-training performance metrics
-│   └── config.py                # Configuration schema and defaults
-├── configs/
-│   └── config.yaml              # Hydra configuration for model & training
-├── tests/
-│   ├── test_data.py             # Verification for PBC & multi-site data
-│   └── test_model.py            # Equivariance & forward pass tests
-├── requirements.txt
-└── README.md
+|-- configs/
+|   `-- config.yaml              # Model, training, data, and wandb settings
+|-- src/
+|   |-- data/
+|   |   |-- assemble_dataset.py  # FDMNES directory tree -> ASE SQLite DB
+|   |   |-- dataset.py           # ASE DB / ASE Atoms -> PyG graphs
+|   |   |-- preprocess.py        # Manual PyG cache generation
+|   |   `-- utils.py             # Spectrum utilities
+|   |-- model/
+|   |   |-- basis.py             # Multi-scale Gaussian basis and edge background
+|   |   |-- gnn.py               # Main E3GNN architecture
+|   |   |-- layers.py            # Equivariant interaction blocks
+|   |   `-- pooling.py           # Absorber-query attention
+|   |-- eval_validation.py       # Validation plotting helper
+|   |-- inference.py             # Checkpoint loading and prediction CLI
+|   |-- loss.py                  # Spectrum loss
+|   |-- train.py                 # Training entry point
+|   `-- visualization.py         # Plotting utilities
+|-- tests/
+|-- requirements.txt
+|-- pyproject.toml
+`-- README.md
 ```
 
-## Installation
+## Environment
 
-1. Create a conda environment:
-   ```bash
-   conda create -n gnn_xanes python=3.10
-   conda activate gnn_xanes
-   ```
+The pinned requirements currently target Python 3.12, PyTorch 2.8.0, CUDA 12.8, and matching PyG wheels.
 
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-## Workflow
-
-### 1. Data Preparation
-First, assemble your FDMNES calculation outputs into an ASE SQLite database:
 ```bash
-python src/data/assemble_dataset.py
+conda create -n gnn_xanes python=3.12
+conda activate gnn_xanes
+pip install -r requirements.txt
+pip install -e .
 ```
-This utility recursively scans directories, extracts structural data (with PBC), and stores normalized spectra in `xanes_dataset.db`.
 
-### 2. Verification
-Ensure the data pipeline and model geometry are correct:
+If you need a CPU-only or different CUDA build, install the matching PyTorch and PyG wheels first, then install the remaining packages from `requirements.txt` with the index lines adjusted.
+
+## Data Contract
+
+Training data is an ASE SQLite database. Each database row should contain:
+
+- An ASE `Atoms` object with cell and PBC information.
+- Absorber atoms marked with `tag == 1`.
+- A raw XANES array stored in `row.data["xanes"]` with shape `(N, 2)`, where column 0 is energy and column 1 is intensity.
+- Optional searchable metadata such as `source`, `absorber_z`, `n_atoms`, and `E0`.
+
+`XANESDataset` converts each tagged absorber site into a PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `y`, and `E0`. The PBC shift is stored as a Cartesian displacement so the model uses
+
+```text
+edge_vector = pos[dst] - pos[src] + edge_shift
+```
+
+## Build A Dataset From FDMNES Outputs
+
+The assembly script recursively scans FDMNES calculation folders. Each valid calculation directory is expected to contain:
+
+- `fdmnes_in.txt`
+- a `*conv.txt` spectrum file
+- a `*stdout.txt` file containing a single `E_edge = ... eV` value
+
+Run:
+
 ```bash
-# Test the PBC dataset pipeline
+python src/data/assemble_dataset.py --data_path /path/to/fdmnes/runs --output_path /path/to/output_dir
+```
+
+The current script writes `xanes_data_test.db` inside `--output_path`.
+
+## Preprocess Graphs
+
+Training can build the PyG cache automatically, but explicit preprocessing is useful before large runs:
+
+```bash
+python src/data/preprocess.py --db_path /path/to/xanes_data_test.db --root processed --rmax 5.0 --emin -30.0 --emax 100.0 --num_energy_points 150 --preprocess
+```
+
+The cache file is written under `<root>/processed/` and can later be loaded directly with `data.processed_path`.
+
+## Train
+
+Edit `configs/config.yaml` so the data block points to either a database or a processed PyG cache:
+
+```yaml
+data:
+  root: "processed"
+  db_path: "/path/to/xanes_data_test.db"
+  processed_path: null
+  r_max: 5.0
+  preprocess: false
+```
+
+Then run:
+
+```bash
+python src/train.py --config configs/config.yaml
+```
+
+Notes:
+
+- `src/train.py` currently accepts a config file path through `--config`; ordinary Hydra CLI overrides are not wired through this wrapper.
+- `model.emin`, `model.emax`, and `model.num_energy_points` must match the spectrum grid used for preprocessing.
+- `training.save_path` defaults to `best_model.pt`.
+- `training.log_path` defaults to `training.log`.
+- `training.num_val_samples` controls the validation plot generated after training.
+- W&B is disabled by default with `wandb.mode: "disabled"`.
+
+## Inference
+
+Single structure prediction:
+
+```bash
+python src/inference.py --checkpoint best_model.pt --structure structure.cif --absorber_z 26 --output prediction.png
+```
+
+Use `--absorber_z` to tag all atoms with a given atomic number, or `--tag_absorbers` to tag explicit zero-based atom indices:
+
+```bash
+python src/inference.py --checkpoint best_model.pt --structure POSCAR --tag_absorbers 0 3
+```
+
+Batch database prediction:
+
+```bash
+python src/inference.py --checkpoint best_model.pt --db /path/to/xanes_data_test.db --absorber_z 26 --plot_db --output predictions.npz
+```
+
+With `--plot_db`, per-row plots are written to `db_predictions/`.
+
+## Tests And Checks
+
+The data pipeline smoke test builds a small temporary ASE DB and verifies the generated PBC-aware graphs:
+
+```bash
 python tests/test_data.py
-
-# Test model forward pass & equivariance
-python -m pytest tests/test_model.py
 ```
 
-### 3. Training
-Train the model using the Hydra-based entry point:
+The broader pytest suite currently includes older synthetic-fixture checks that may need cleanup before they pass end to end. Once those fixtures are refreshed, run:
+
 ```bash
-python src/train.py data.db_path=/path/to/xanes_dataset.db
-```
-Configuration settings (layers, hidden dims, learning rate, etc.) can be modified in `configs/config.yaml` or overridden via CLI.
-
-## Mathematical Framework
-
-**Equivariant Message Passing**:
-The interaction between atoms is modeled using an E(3)-equivariant Tensor Product (TP). The message $m_{ij}$ from neighbor $j$ to site $i$ is computed as:
-```math
-m_{ij} = \bigoplus_{l_{out}} \sum_{l_1, l_2} w_{l_1, l_2, l_{out}}(|\mathbf{r}_{ij}|) \left[ h_j^{(l_1)} \otimes Y^{(l_2)}(\hat{\mathbf{r}}_{ij}) \right]^{(l_{out})}
-```
-Where:
-- $\otimes$ denotes the tensor product decomposed via Clebsch-Gordan coefficients.
-- $h_j^{(l_1)}$ are the irrep-based node features of center $j$.
-- $Y^{(l_2)}(\hat{\mathbf{r}}_{ij})$ are the spherical harmonics of the unit edge vector.
-- $w(|\mathbf{r}_{ij}|)$ are weights predicted by an MLP from the radial basis.
-
-The update rule for node $i$ includes gated activations and a residual connection:
-```math
-h_i^{(l+1)} = \text{Gate}\left( \frac{1}{|\mathcal{N}(i)|} \sum_{j \in \mathcal{N}(i)} m_{ij} \right) + \mathbf{W}_{res} h_i^{(l)}
+python -m pytest tests
 ```
 
-**Spectral Reconstruction**:
-```math
-\hat{\mu}(E) = \sum_{k} c_k \cdot B_k(E)
-```
-Where $B_k$ are the basis functions (Multi-scale Gaussians + Global Sigmoid Background) and $c_k$ are the coefficients predicted by the graph readout.
+Some helper scripts in `tests/` are exploratory checks rather than polished pytest tests, so failures there should be interpreted against the current code path before treating them as model regressions.
 
-**Loss Function**:
-To ensure high-fidelity spectral shapes, we minimize a composite loss:
-```math
-\mathcal{L} = \mathcal{L}_{MSE} + \lambda_{grad} \mathcal{L}_{grad} + \lambda_{lap} \mathcal{L}_{lap}
-```
-Where:
-- $\mathcal{L}_{MSE}$: Standard Mean Squared Error on intensity.
-- $\mathcal{L}_{grad}$: MSE between the first derivatives (Spectral Gradient) of predicted and true spectra.
-- $\mathcal{L}_{lap}$: MSE between the second derivatives (Spectral Laplacian) to ensure peak sharpness.
+## Model Summary
 
-**Periodic Interaction**:
-The model computes true displacement vectors $\mathbf{r}_{ij}$ that wrap across cell boundaries:
-```math
-\mathbf{r}_{ij} = \mathbf{pos}_j - \mathbf{pos}_i + \mathbf{S}_{ij} \cdot \mathbf{A}
+The model predicts spectral basis coefficients from absorber-centered invariant features:
+
+```text
+spectrum(E) = sum_k coeff_k * basis_k(E)
 ```
-Where $\mathbf{S}_{ij}$ is the integer periodic shift and $\mathbf{A}$ is the lattice matrix.
+
+The basis is a set of fixed-width Gaussian groups with learnable centers, optionally augmented with a learnable sigmoid-like background term. The training objective is
+
+```text
+L = MSE(y_pred, y_true)
+  + lambda_grad * MSE(dy_pred/dE, dy_true/dE)
+  + lambda_lap  * MSE(d2y_pred/dE2, d2y_true/dE2)
+  + lambda_e0   * L1(E0_pred, E0_true)
+```
+
+`pred_E0` is disabled by default. When enabled, the model stores E0 normalization buffers in the checkpoint so inference can report physical E0 values.
