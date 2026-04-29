@@ -194,7 +194,7 @@ def estimate_local_edge_energy(x_arr, y_arr, e0_tabulated):
 
     # Normalize spectrum for `EDGE_THRESHOLD` to have a physical meaning
     y_norm = normalize_xanes_for_onset(E=x_arr - e0_tabulated, mu=y_arr, E0=0.0)
-    y_onset = smooth_signal(y_norm[mask])
+    y_onset = smooth_signal(y_norm[mask]) # smooth spectrum for reliable derivatives
 
     crossings = np.flatnonzero(y_onset >= EDGE_THRESHOLD)
     if crossings.size:
