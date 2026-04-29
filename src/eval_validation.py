@@ -20,8 +20,8 @@ def main():
     args = parser.parse_args()
     
     # 1. Load Model and Config
-    model, model_config, data_config = load_model(args.checkpoint)
-    device = next(model.parameters()).device
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model, model_config, data_config, inference_config = load_model(args.checkpoint, device)
     
     # 2. Setup Dataset
     root_path = data_config.get('root', '.')
@@ -60,7 +60,8 @@ def main():
         energy_grid=energy_grid,
         num_samples=args.num_samples,
         output_path=args.output,
-        device=device
+        device=device,
+        inference_config=inference_config,
     )
 
 if __name__ == "__main__":

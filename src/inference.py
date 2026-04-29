@@ -16,6 +16,12 @@ from src.model import XANES_E3GNN
 from src.data import XANESDataset, atoms_to_graph
 
 
+DEFAULT_INFERENCE_CONFIG = {
+    "energy_axis": "absolute",
+    "e0_source": "tabulated",
+}
+
+
 def load_model(checkpoint_path, device):
     """
     Loads the trained model and its configuration directly from a self-contained checkpoint.
@@ -28,6 +34,10 @@ def load_model(checkpoint_path, device):
         state_dict = checkpoint['model_state_dict']
         model_config = checkpoint.get('model_config')
         data_config = checkpoint.get('data_config')
+        inference_config = {
+            **DEFAULT_INFERENCE_CONFIG,
+            **(checkpoint.get('inference_config') or {}),
+        }
     else:
         raise ValueError("Provided checkpoint is not a valid training dictionary or is missing configuration blocks.")
     print("Using model and data configuration from checkpoint.")
@@ -56,7 +66,39 @@ def load_model(checkpoint_path, device):
     model.to(device)
     model.eval() # Set model to evaluation mode, turns dropout into identity
     
-    return model, model_config, data_config
+    return model, model_config, data_config, inference_config
+
+
+def unnormalize_predicted_e0(model, e0_pred):
+    """Convert a normalized predicted E0 tensor to eV when the model predicts E0."""
+    if e0_pred is None:
+        return None
+    if not hasattr(model, "e0_mean") or not hasattr(model, "e0_std"):
+        return float(e0_pred.item())
+    return (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
+
+
+def resolve_energy_axis(energy_grid, inference_config, row_e0=None, predicted_e0=None):
+    """Return the requested plotting/saving energy axis and the E0 value used."""
+    cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
+    if cfg.get("energy_axis") != "absolute":
+        return energy_grid, None
+
+    if cfg.get("e0_source") == "predicted":
+        if predicted_e0 is not None:
+            return energy_grid + predicted_e0, predicted_e0
+        return energy_grid, None
+
+    if row_e0 is not None:
+        row_e0 = float(row_e0)
+        return energy_grid + row_e0, row_e0
+
+    return energy_grid, None
+
+
+def e0_label(inference_config):
+    cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
+    return cfg.get("e0_source", "tabulated")
 
 def predict(model, atoms, r_max, device, num_energy_points=100):
     """Predicts the spectrum for an ASE Atoms object."""
@@ -78,11 +120,7 @@ def predict(model, atoms, r_max, device, num_energy_points=100):
         
         spectrum, e0 = model.predict_spectra(data, energy_grid)
         
-        # Un-normalize E0 prediction physically using the model's saved buffers
-        if e0 is not None:
-            e0_val = (e0.item() * model.e0_std.item()) + model.e0_mean.item()
-        else:
-            e0_val = None
+        e0_val = unnormalize_predicted_e0(model, e0)
             
         return energy_grid.cpu().numpy(), spectrum.squeeze().cpu().numpy(), e0_val
 
@@ -147,7 +185,7 @@ def main():
     print(f"Using device: {device}")
 
     print(f"Loading model from {args.checkpoint}...")
-    model, model_config, data_config = load_model(args.checkpoint, device)
+    model, model_config, data_config, inference_config = load_model(args.checkpoint, device)
     
     # Configuration aliases
     r_max = data_config['r_max']
@@ -162,10 +200,11 @@ def main():
         print("Running inference...")
         try:
             energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
-            energies_plot = energies
-            if e0_pred is not None:
-                title = f"Predicted XANES (E0: {e0_pred:.2f} eV): {os.path.basename(args.structure)}"
-                energies_plot = energies + e0_pred
+            energies_plot, e0_plot = resolve_energy_axis(
+                energies, inference_config, predicted_e0=e0_pred
+            )
+            if e0_plot is not None:
+                title = f"Predicted XANES (E0 {e0_label(inference_config)}: {e0_plot:.2f} eV): {os.path.basename(args.structure)}"
             else:
                 title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
                 
@@ -195,11 +234,15 @@ def main():
                     }
                     
                     energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
-                    energies_plot = energies
+                    row_e0 = row.get('E0', None)
+                    energies_plot, e0_plot = resolve_energy_axis(
+                        energies, inference_config, row_e0=row_e0, predicted_e0=e0_pred
+                    )
                     if e0_pred is not None:
-                        title = f"Predicted XANES (E0: {e0_pred:.2f} eV): DB ID {row.id}"
                         res_dict['E0_pred'] = e0_pred
-                        energies_plot = energies + e0_pred
+                    if e0_plot is not None:
+                        title = f"Predicted XANES (E0 {e0_label(inference_config)}: {e0_plot:.2f} eV): DB ID {row.id}"
+                        res_dict['E0'] = e0_plot
                     else:
                         title = f"Predicted XANES Spectrum: DB ID {row.id}"
                         
@@ -218,6 +261,9 @@ def main():
                                     E_raw, mu_raw = target[idx, 0], target[idx, 1]
                                     norm_xas, _ = XANESDataset.normalize_xanes(E=E_raw, mu=mu_raw)
                                     target = norm_xas
+                                    if e0_plot is not None:
+                                        target = target.copy()
+                                        target[:, 0] += e0_plot
                             except Exception as n_err:
                                 print(f"Warning: normalization of target failed for row {row.id}: {n_err}")
                                 

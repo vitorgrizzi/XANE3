@@ -47,6 +47,10 @@ data:
   preprocess: false # whether to preprocess the data
   e0_filter_range: [7050, 7150] # [min_e0, max_e0] range to filter the dataset (set to `null` for all)
 
+inference:
+  energy_axis: "absolute" # "relative" or "absolute"
+  e0_source: "tabulated" # "tabulated" or "predicted"
+
 wandb:
   project: "xanes_e3gnn" # project name
   entity: null # entity name

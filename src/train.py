@@ -99,7 +99,7 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, accele
     return metrics[0].item() / n, metrics[1].item() / n, metrics[2].item() / n, metrics[3].item() / n, metrics[4].item() / n
 
 
-def run_training(model, train_loader, val_loader, config, accelerator, model_config=None, data_config=None):
+def run_training(model, train_loader, val_loader, config, accelerator, model_config=None, data_config=None, inference_config=None):
     """
     Run the full training loop with given loaders and config.
     
@@ -273,7 +273,8 @@ def run_training(model, train_loader, val_loader, config, accelerator, model_con
                     'scheduler_state_dict': scheduler.state_dict(),
                     'best_val_loss': best_val_loss,
                     'model_config': model_config,
-                    'data_config': data_config
+                    'data_config': data_config,
+                    'inference_config': inference_config,
                 }, save_path)
         else:
             if not is_annealing_phase:
@@ -395,7 +396,8 @@ def main(cfg: DictConfig):
     run_training(
         model, train_loader, val_loader, config, accelerator,
         model_config=OmegaConf.to_container(cfg.model, resolve=True),
-        data_config=OmegaConf.to_container(cfg.data, resolve=True)
+        data_config=OmegaConf.to_container(cfg.data, resolve=True),
+        inference_config=OmegaConf.to_container(cfg.get('inference', {}), resolve=True),
     )
 
     # Post-training evaluation plots
@@ -418,7 +420,8 @@ def main(cfg: DictConfig):
                 energy_grid=energy_grid,
                 num_samples=num_samples,
                 output_path=output_path,
-                device=device
+                device=device,
+                inference_config=OmegaConf.to_container(cfg.get('inference', {}), resolve=True),
             )
         except Exception as e:
             print(f"Warning: Could not generate validation plots: {e}")

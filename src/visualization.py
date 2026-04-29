@@ -4,6 +4,52 @@ import numpy as np
 import os
 import random
 
+
+DEFAULT_INFERENCE_CONFIG = {
+    "energy_axis": "absolute",
+    "e0_source": "tabulated",
+}
+
+
+def _dataset_e0_stats(dataset):
+    current = dataset
+    visited = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if hasattr(current, "e0_mean") and hasattr(current, "e0_std"):
+            return float(current.e0_mean), float(current.e0_std)
+        current = getattr(current, "dataset", None)
+    return None, None
+
+
+def _unnormalize_e0(value, dataset=None, model=None):
+    mean, std = _dataset_e0_stats(dataset)
+    if mean is None or std is None:
+        if model is not None and hasattr(model, "e0_mean") and hasattr(model, "e0_std"):
+            mean = float(model.e0_mean.item())
+            std = float(model.e0_std.item())
+        else:
+            return float(value)
+    return float(value) * std + mean
+
+
+def _resolve_plot_e0(data, e0_pred, model, dataset, inference_config):
+    cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
+    if cfg.get("energy_axis", "relative") != "absolute":
+        return None, cfg
+
+    source = cfg.get("e0_source", "tabulated")
+    if source == "predicted":
+        if e0_pred is not None:
+            return _unnormalize_e0(e0_pred.item(), dataset=dataset, model=model), cfg
+        return None, cfg
+
+    if hasattr(data, "E0"):
+        return _unnormalize_e0(data.E0.item(), dataset=dataset, model=model), cfg
+
+    return None, cfg
+
+
 def plot_spectra_comparison(
     energies, 
     spectrum_true, 
@@ -37,7 +83,8 @@ def generate_validation_plots(
     energy_grid, 
     num_samples=6, 
     output_path="val_plots.png",
-    device="cpu"
+    device="cpu",
+    inference_config=None,
 ):
     """
     Selects random samples from validation dataset, runs inference, and saves a grid plot.
@@ -78,18 +125,14 @@ def generate_validation_plots(
         # Build title with optional E0 information
         title = f"Val Index: {idx}\nMSE: {mse:.4f}"
         
-        energies_plot = energies
-        
-        if e0_pred is not None and hasattr(data, 'E0'):
-            # Un-normalize targets and predictions using model buffers
-            e0_true = (data.E0.item() * model.e0_std.item()) + model.e0_mean.item()
-            e0_p = (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
-            title += f"\nE0: p={e0_p:.2f}, t={e0_true:.2f}"
-            energies_plot = energies + e0_p
-        elif e0_pred is not None:
-            e0_p = (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
-            title += f"\nE0 (pred): {e0_p:.2f}"
-            energies_plot = energies + e0_p
+        e0_plot, axis_cfg = _resolve_plot_e0(
+            data, e0_pred, model, val_dataset, inference_config
+        )
+        energies_plot = energies + e0_plot if e0_plot is not None else energies
+        if e0_plot is not None:
+            title += f"\nE0 ({axis_cfg.get('e0_source', 'tabulated')}): {e0_plot:.2f}"
+        elif axis_cfg.get("energy_axis") == "absolute":
+            title += "\nrelative axis (E0 unavailable)"
         
         plot_spectra_comparison(
             energies_plot, 
