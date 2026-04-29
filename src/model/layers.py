@@ -329,7 +329,7 @@ class InteractionBlock(nn.Module):
         
         # 5. Gated non-linearity
         m_i = self.gate(m_i) # (N, irreps_out) 
-        # Note: consumes `irreps_gates` scalars from `irreps_tp_out` to gate/activate non-scalar features
+        # Note: Gate "consumes" `irreps_gates` scalars from `irreps_tp_out` to gate/activate non-scalar features
 
         # 6. Gated residual connection
         if self.gated_residual is not None:

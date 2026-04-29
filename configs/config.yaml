@@ -36,7 +36,6 @@ training:
   save_path: "best_model.pt" # path to save the best model
   load_path: null # path to load the model from
   log_path: "training.log" # path to save the training log
-  device: "auto" # device to use for training
   num_val_samples: 6 # Number of validation plots to generate after training, set to 0 to disable
 
 data:

@@ -64,6 +64,7 @@ class XANESDataset(InMemoryDataset):
         preprocess: bool = False,
         filter_multiple_absorbers: bool = False,
         e0_filter_range: tuple[float, float] | None = None, # (min_e0, max_e0)
+        mmap: bool = True,
         transform=None,
         pre_transform=None,
     ):
@@ -93,7 +94,7 @@ class XANESDataset(InMemoryDataset):
         # 1. Direct path loading
         if processed_path is not None and os.path.exists(processed_path):
             super().__init__(root, transform, pre_transform)
-            self.load(processed_path)
+            self.load(processed_path, mmap=mmap)
             return
 
         # 2. Force re-processing if requested
@@ -110,7 +111,7 @@ class XANESDataset(InMemoryDataset):
 
         # 4. Load processed data into memory
         if os.path.exists(self.processed_paths[0]):
-            self.load(self.processed_paths[0])
+            self.load(self.processed_paths[0], mmap=mmap)
         # Note that processed_path is created by the super().__init__() method
 
         # 5. Normalize E0 on the fly via PyG transform

@@ -5,7 +5,7 @@ __pycache__/
 
 # Data and processed files
 **/processed/
-data/
+/data/
 
 # Hydra and wandb
 outputs/

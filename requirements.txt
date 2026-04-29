@@ -14,5 +14,7 @@ torch_sparse
 torch_cluster
 e3nn
 ase
+mp-api
 hydra-core
 wandb
+accelerate

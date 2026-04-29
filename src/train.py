@@ -7,6 +7,7 @@ import torch.optim as optim
 from torch_geometric.loader import DataLoader
 from tqdm import tqdm
 import wandb
+from accelerate import Accelerator
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
 from src.data.dataset import XANESDataset
@@ -20,41 +21,50 @@ def get_gpu_memory():
         return torch.cuda.max_memory_allocated() / 1024**3
     return 0
 
-def validate(model, loader, criterion, device, energy_grid):
+def validate(model, loader, criterion, device, energy_grid, accelerator):
     model.eval()
-    total_loss = 0
-    total_mse = 0
-    total_grad = 0
-    total_lap = 0
-    total_e0 = 0
+    total_loss = 0.0
+    total_mse = 0.0
+    total_grad = 0.0
+    total_lap = 0.0
+    total_e0 = 0.0
+    total_graphs = 0
     # No need to compute gradients for validation
     with torch.no_grad():
         for data in loader:
             data = data.to(device)
             spectra_pred, e0_pred = model.predict_spectra(data, energy_grid)
             loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, energy_grid, e0_pred, data.E0.view(-1, 1))
-            total_loss += loss.item() * data.num_graphs
-            total_mse += mse.item() * data.num_graphs
-            total_grad += grad_loss.item() * data.num_graphs
-            total_lap += lap_loss.item() * data.num_graphs
-            total_e0 += e0_loss.item() * data.num_graphs if isinstance(e0_loss, torch.Tensor) else e0_loss * data.num_graphs
-    n = len(loader.dataset)
-    return total_loss / n, total_mse / n, total_grad / n, total_lap / n, total_e0 / n
+            n_graphs = data.num_graphs
+            total_loss += loss.item() * n_graphs
+            total_mse += mse.item() * n_graphs
+            total_grad += grad_loss.item() * n_graphs
+            total_lap += lap_loss.item() * n_graphs
+            total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
+            total_graphs += n_graphs
+
+    metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_graphs], device=device)
+    metrics = accelerator.reduce(metrics, reduction="sum")
+    
+    n = metrics[5].item()
+    if n == 0: n = 1
+    return metrics[0].item() / n, metrics[1].item() / n, metrics[2].item() / n, metrics[3].item() / n, metrics[4].item() / n
 
 
-def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_clip=None):
+def train_epoch(model, loader, optimizer, criterion, device, energy_grid, accelerator, grad_clip=None):
     model.train()
-    total_loss = 0
-    total_mse = 0
-    total_grad = 0
-    total_lap = 0
-    total_e0 = 0
+    total_loss = 0.0
+    total_mse = 0.0
+    total_grad = 0.0
+    total_lap = 0.0
+    total_e0 = 0.0
+    total_graphs = 0
     
     # Reset GPU memory stats to measure peak memory usage during current epoch only
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
         
-    for batch_data in tqdm(loader, desc="Training", leave=False):
+    for batch_data in tqdm(loader, desc="Training", leave=False, disable=not accelerator.is_main_process):
         batch_data = batch_data.to(device)
         optimizer.zero_grad() # erases gradients from previous step (pytorch accumulates gradients by default)
         
@@ -62,28 +72,34 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, grad_c
         loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, energy_grid, e0_pred, batch_data.E0.view(-1, 1))
         
         # Backpropagate loss through computational graph to fill .grad attribute of model parameter tensors
-        loss.backward() 
+        accelerator.backward(loss) 
 
         # Gradient clipping to prevent exploding gradients
         if grad_clip is not None:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            accelerator.clip_grad_norm_(model.parameters(), grad_clip)
 
         # Update model parameters with the gradients stored in .grad attribute computed by backpropagation
         optimizer.step() 
         
         # The loss returned is the average over the batch (MSE with reduction='mean'), 
         # so we multiply by the number of graphs in the batch to get the total batch loss
-        total_loss += loss.item() * batch_data.num_graphs
-        total_mse += mse.item() * batch_data.num_graphs
-        total_grad += grad_loss.item() * batch_data.num_graphs
-        total_lap += lap_loss.item() * batch_data.num_graphs
-        total_e0 += e0_loss.item() * batch_data.num_graphs if isinstance(e0_loss, torch.Tensor) else e0_loss * batch_data.num_graphs
+        n_graphs = batch_data.num_graphs
+        total_loss += loss.item() * n_graphs
+        total_mse += mse.item() * n_graphs
+        total_grad += grad_loss.item() * n_graphs
+        total_lap += lap_loss.item() * n_graphs
+        total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
+        total_graphs += n_graphs
         
-    n = len(loader.dataset)
-    return total_loss / n, total_mse / n, total_grad / n, total_lap / n, total_e0 / n
+    metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_graphs], device=device)
+    metrics = accelerator.reduce(metrics, reduction="sum")
+    
+    n = metrics[5].item()
+    if n == 0: n = 1
+    return metrics[0].item() / n, metrics[1].item() / n, metrics[2].item() / n, metrics[3].item() / n, metrics[4].item() / n
 
 
-def run_training(model, train_loader, val_loader, config, model_config=None, data_config=None):
+def run_training(model, train_loader, val_loader, config, accelerator, model_config=None, data_config=None):
     """
     Run the full training loop with given loaders and config.
     
@@ -92,9 +108,10 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
         train_loader: DataLoader for training set.
         val_loader: DataLoader for validation set.
         config: Dictionary or OmegaConf containing lr, epochs, criterion, energy_grid, etc.
+        accelerator: HuggingFace Accelerator instance.
         model_config: Dictionary containing model hyperparameters for self-contained checkpoints.
     """
-    device = config.get('device', next(model.parameters()).device)
+    device = accelerator.device
 
     # AdamW optimizer with optional weight decay (equivalent to L2 regularization)
     optimizer = optim.AdamW(model.parameters(), lr=config['lr'], weight_decay=config.get('weight_decay', 0.01))
@@ -103,6 +120,8 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode='min', factor=0.5, patience=config['patience'] // 2
     )
+    # Note: ReduceLROnPlateau requires a metric to step, so it should intentionally 
+    #       NOT be passed to accelerator.prepare(). We will step it manually.
 
     criterion = config['criterion']
     energy_grid = config['energy_grid']
@@ -120,7 +139,8 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
 
     # Load checkpoint if provided
     if load_path and os.path.exists(load_path):
-        print(f"Loading checkpoint from {load_path}")
+        if accelerator.is_main_process:
+            print(f"Loading checkpoint from {load_path}")
         checkpoint = torch.load(load_path, map_location=device)
         
         # Checkpoint is a dict with 'model_state_dict'
@@ -129,24 +149,30 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch']
         best_val_loss = checkpoint.get('best_val_loss', float('inf'))
-        print(f"Resuming training from epoch {start_epoch + 1}")
+        if accelerator.is_main_process:
+            print(f"Resuming training from epoch {start_epoch + 1}")
+
+    model, optimizer, train_loader, val_loader = accelerator.prepare(
+        model, optimizer, train_loader, val_loader
+    )
 
     # Initialize local text log file if starting fresh
-    if log_path and start_epoch == 0:
-        with open(log_path, 'w') as f:
-            f.write("=== XANES E3GNN Training Log ===\n")
-            f.write(f"Device: {device}\n")
-            f.write(f"Learning Rate: {config['lr']}\n")
-            f.write(f"Max Epochs: {config['epochs']}\n")
-            f.write(f"Patience: {config['patience']}\n")
-            f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
-            f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
-            f.write("-" * 40 + "\n")
-            f.write(f"{'Epoch':<8} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0':<10} {'V E0':<10} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
-            f.write("-" * 170 + "\n")
-    elif log_path and start_epoch > 0:
-        with open(log_path, 'a') as f:
-            f.write(f"--- Resumed training from epoch {start_epoch + 1} ---\n")
+    if accelerator.is_main_process:
+        if log_path and start_epoch == 0:
+            with open(log_path, 'w') as f:
+                f.write("=== XANES E3GNN Training Log ===\n")
+                f.write(f"Device: {device}\n")
+                f.write(f"Learning Rate: {config['lr']}\n")
+                f.write(f"Max Epochs: {config['epochs']}\n")
+                f.write(f"Patience: {config['patience']}\n")
+                f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
+                f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
+                f.write("-" * 40 + "\n")
+                f.write(f"{'Epoch':<8} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0':<10} {'V E0':<10} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+                f.write("-" * 170 + "\n")
+        elif log_path and start_epoch > 0:
+            with open(log_path, 'a') as f:
+                f.write(f"--- Resumed training from epoch {start_epoch + 1} ---\n")
 
     # Get maximum configured penalty values
     max_lambda_grad = config.get('lambda_grad', 0.0)
@@ -179,9 +205,9 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
              criterion.lambda_lap = max_lambda_lap
              
         train_loss, train_mse, train_grad, train_lap, train_e0 = train_epoch(
-            model, train_loader, optimizer, criterion, device, energy_grid, config.get('grad_clip')
+            model, train_loader, optimizer, criterion, device, energy_grid, accelerator, config.get('grad_clip')
         ) 
-        val_loss, val_mse, val_grad, val_lap, val_e0 = validate(model, val_loader, criterion, device, energy_grid)
+        val_loss, val_mse, val_grad, val_lap, val_e0 = validate(model, val_loader, criterion, device, energy_grid, accelerator)
         epoch_time_min = (time.time() - epoch_start) / 60
 
         is_annealing_phase = use_loss_annealing and epoch < warmup_epochs + fade_epochs
@@ -195,51 +221,54 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
             scheduler.step(val_loss) # Reduce LR if `val_loss` doesn't decrease
         current_lr = optimizer.param_groups[0]['lr']
         
-        print(
-            f"Epoch {epoch+1}/{config['epochs']} | "
-            f"Train: {train_loss:.4f} | Val: {val_loss:.4f} | "
-            f"Time: {epoch_time_min:.2f}m | LR: {current_lr:.2e}"
-        )
-        
-        # Log to wandb if active
-        if wandb.run is not None:
-            wandb.log({
-                "epoch": epoch,
-                "train_loss": train_loss,
-                "val_loss": val_loss,
-                "train_mse": train_mse,
-                "val_mse": val_mse,
-                "train_grad": train_grad,
-                "val_grad": val_grad,
-                "train_lap": train_lap,
-                "val_lap": val_lap,
-                "train_e0": train_e0,
-                "val_e0": val_e0,
-                "lambda_grad": criterion.lambda_grad,
-                "lambda_lap": criterion.lambda_lap,
-                "lr": current_lr,
-                "gpu_mem_gb": get_gpu_memory(),
-                "epoch_time_min": epoch_time_min
-            })
+        if accelerator.is_main_process:
+            print(
+                f"Epoch {epoch+1}/{config['epochs']} | "
+                f"Train: {train_loss:.4f} | Val: {val_loss:.4f} | "
+                f"Time: {epoch_time_min:.2f}m | LR: {current_lr:.2e}"
+            )
             
-        # Log to local text file
-        if log_path:
-            gpu_mem = get_gpu_memory()
-            with open(log_path, 'a') as f:
-                f.write(
-                    f"{epoch+1:<8} {train_loss:<12.4f} {val_loss:<12.4f} "
-                    f"{train_mse:<12.4f} {val_mse:<12.4f} {train_grad:<12.4f} {val_grad:<12.4f} "
-                    f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<10.4f} {val_e0:<10.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
-                )
+            # Log to wandb if active
+            if wandb.run is not None:
+                wandb.log({
+                    "epoch": epoch,
+                    "train_loss": train_loss,
+                    "val_loss": val_loss,
+                    "train_mse": train_mse,
+                    "val_mse": val_mse,
+                    "train_grad": train_grad,
+                    "val_grad": val_grad,
+                    "train_lap": train_lap,
+                    "val_lap": val_lap,
+                    "train_e0": train_e0,
+                    "val_e0": val_e0,
+                    "lambda_grad": criterion.lambda_grad,
+                    "lambda_lap": criterion.lambda_lap,
+                    "lr": current_lr,
+                    "gpu_mem_gb": get_gpu_memory(),
+                    "epoch_time_min": epoch_time_min
+                })
+                
+            # Log to local text file
+            if log_path:
+                gpu_mem = get_gpu_memory()
+                with open(log_path, 'a') as f:
+                    f.write(
+                        f"{epoch+1:<8} {train_loss:<12.4f} {val_loss:<12.4f} "
+                        f"{train_mse:<12.4f} {val_mse:<12.4f} {train_grad:<12.4f} {val_grad:<12.4f} "
+                        f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<10.4f} {val_e0:<10.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
+                    )
             
         # Checkpointing
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             epochs_without_improvement = 0
-            if save_path:
+            if save_path and accelerator.is_main_process:
+                # Use Accelerate's helper to get the unwrapped state dict cleanly
+                state_dict = accelerator.get_state_dict(model)
                 torch.save({
                     'epoch': epoch + 1,
-                    'model_state_dict': model.state_dict(),
+                    'model_state_dict': state_dict,
                     'optimizer_state_dict': optimizer.state_dict(),
                     'scheduler_state_dict': scheduler.state_dict(),
                     'best_val_loss': best_val_loss,
@@ -250,15 +279,19 @@ def run_training(model, train_loader, val_loader, config, model_config=None, dat
             if not is_annealing_phase:
                 epochs_without_improvement += 1
                 if epochs_without_improvement >= config['patience']:
-                    print(f"Early stopping at epoch {epoch+1}")
+                    if accelerator.is_main_process:
+                        print(f"Early stopping at epoch {epoch+1}")
                     break
 
 
 def main(cfg: DictConfig):
-    print(OmegaConf.to_yaml(cfg))
+    accelerator = Accelerator()
+    
+    if accelerator.is_main_process:
+        print(OmegaConf.to_yaml(cfg))
     
     # Setup WandB
-    if cfg.wandb.mode != 'disabled':
+    if accelerator.is_main_process and cfg.wandb.mode != 'disabled':
         # Safely attempt to login. Will look for WANDB_API_KEY env var
         # or you can pass it here: wandb.login(key="YOUR_KEY")
         wandb.login()
@@ -271,11 +304,9 @@ def main(cfg: DictConfig):
         )
 
     # Device
-    if cfg.training.device == "auto":
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    else:
-        device = torch.device(cfg.training.device)
-    print(f"Using device: {device}")
+    device = accelerator.device
+    if accelerator.is_main_process:
+        print(f"Using device: {device}")
 
     # 3. Data Loading
     root_path = hydra.utils.to_absolute_path(cfg.data.root)
@@ -362,14 +393,14 @@ def main(cfg: DictConfig):
     
     # Run Training
     run_training(
-        model, train_loader, val_loader, config, 
+        model, train_loader, val_loader, config, accelerator,
         model_config=OmegaConf.to_container(cfg.model, resolve=True),
         data_config=OmegaConf.to_container(cfg.data, resolve=True)
     )
 
     # Post-training evaluation plots
     num_samples = cfg.training.get('num_val_samples', 0)
-    if num_samples > 0 and config['save_path'] and os.path.exists(config['save_path']):
+    if accelerator.is_main_process and num_samples > 0 and config['save_path'] and os.path.exists(config['save_path']):
         print(f"\nTraining finished. Generating {num_samples} validation plots...")
         try:
             # Reload the best model to ensure we plot the best results
