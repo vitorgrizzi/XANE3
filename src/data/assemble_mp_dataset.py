@@ -12,8 +12,16 @@ from pymatgen.io.ase import AseAtomsAdaptor
 
 XAS_FIELDS = [
     "material_id",
+    "spectrum_id",
+    "absorbing_element",
+    "edge",
+    "spectrum_type",
     "spectrum",
 ]
+
+EDGE_SEARCH_WINDOW = (-20.0, 50.0)
+EDGE_THRESHOLD = 0.5
+EDGE_DERIVATIVE_HALF_WIDTH = 10.0
 
 
 def get_value(obj, key, default=None):
@@ -35,6 +43,7 @@ def save_to_database(dataset_items, db_path, db_name="mp_xanes_data.db"):
             spectrum = item["spectrum"]
             source = item["source"]
             e0_val = item["E0"]
+            e0_calc = item["E0_calc"]
             z_abs = item["Z_abs"]
 
             db.write(
@@ -45,6 +54,7 @@ def save_to_database(dataset_items, db_path, db_name="mp_xanes_data.db"):
                     "absorber_z": z_abs,
                     "n_atoms": len(atoms),
                     "E0": e0_val,
+                    "E0_calc": e0_calc,
                 },
             )
 
@@ -89,24 +99,129 @@ def clean_spectrum_arrays(x_values, y_values):
     return x_arr, y_arr
 
 
-def estimate_edge_energy(x_arr, y_arr):
-    dmu_de = np.gradient(y_arr, x_arr)
-    return float(x_arr[np.nanargmax(dmu_de)])
+def normalize_edge_label(edge):
+    edge = str(edge).upper().replace("-", "").replace("_", "")
+    if edge in {"L23", "L2,3"}:
+        raise ValueError("L2,3 edge has no single tabulated edge energy")
+    return edge
 
 
-def edge_reference_spectrum(x_arr, y_arr):
-    e0_val = estimate_edge_energy(x_arr, y_arr)
+def tabulated_edge_energy(absorbing_element, edge):
+    try:
+        import xraydb
+    except ImportError as exc:
+        raise RuntimeError(
+            "xraydb is required for tabulated X-ray edge energies. "
+            "Install it with `pip install xraydb` or update requirements.txt."
+        ) from exc
 
-    # The downstream dataset interpolates on a near-edge grid such as [-30, 100].
-    # If MP returns absolute energies, shift them to the same edge-relative
-    # convention used by the FDMNES conv files. If zero is already present, keep
-    # the MP axis as-is.
+    edge_label = normalize_edge_label(edge)
+    edge_data = xraydb.xray_edge(absorbing_element, edge_label)
+    if edge_data is None:
+        raise ValueError(
+            f"no tabulated {edge_label} edge energy for {absorbing_element}"
+        )
+
+    return float(edge_data.energy)
+
+
+def smooth_signal(y_arr, window=5):
+    if y_arr.size < window:
+        return y_arr
+    kernel = np.ones(window, dtype=float) / window
+    return np.convolve(y_arr, kernel, mode="same")
+
+
+def normalize_xanes_for_onset(E, mu, E0=0.0, pre_range=(-55, -20),
+                              post_range=(80, 150), post_order=1):
+    E = np.asarray(E, dtype=float)
+    mu = np.asarray(mu, dtype=float)
+
+    pre_mask = (E >= E0 + pre_range[0]) & (E <= E0 + pre_range[1])
+    post_mask = (E >= E0 + post_range[0]) & (E <= E0 + post_range[1])
+
+    if pre_mask.sum() < 2 or post_mask.sum() < post_order + 1:
+        raise ValueError(
+            "not enough points in pre-edge or post-edge ranges for normalization"
+        )
+
+    p_pre = np.polyfit(E[pre_mask], mu[pre_mask], 1)
+    p_post = np.polyfit(E[post_mask], mu[post_mask], post_order)
+
+    pre_line = np.polyval(p_pre, E)
+    step = np.polyval(p_post, E0) - np.polyval(p_pre, E0)
+
+    if np.isclose(step, 0.0):
+        raise ValueError("computed edge step is zero or too close to zero")
+
+    return (mu - pre_line) / step
+
+
+def estimate_local_edge_energy(x_arr, y_arr, e0_tabulated):
+    """
+    We estimate the edge energy from the absolute spectrum using the following procedure:
+
+    1) Use the `xraydb` tabulated edge energy as the reference center for the absorbing
+       element and edge.
+    
+    2) Define a local absolute-energy search interval around that reference using
+      `EDGE_SEARCH_WINDOW`.
+
+    3) Find the first energy in the local search interval where the smoothed normalized
+       spectrum reaches `EDGE_THRESHOLD`. 
+
+    4) Use `EDGE_DERIVATIVE_HALF_WIDTH` to define a narrower energy range around that
+       threshold-crossing energy.
+ 
+    5) Choose the point in that narrower range where the derivative is maximal. This will 
+       be our estimated edge energy. 
+    """
+    lo, hi = EDGE_SEARCH_WINDOW
+    mask = (x_arr >= e0_tabulated + lo) & (x_arr <= e0_tabulated + hi)
+    if mask.sum() < 3:
+        raise ValueError(
+            "not enough spectrum points near the tabulated edge to estimate E0_calc"
+        )
+
+    x_window = x_arr[mask]
+
+    # Normalize spectrum for `EDGE_THRESHOLD` to have a physical meaning
+    y_norm = normalize_xanes_for_onset(E=x_arr - e0_tabulated, mu=y_arr, E0=0.0)
+    y_onset = smooth_signal(y_norm[mask])
+
+    crossings = np.flatnonzero(y_onset >= EDGE_THRESHOLD)
+    if crossings.size:
+        center = float(x_window[crossings[0]])
+    else:
+        center = e0_tabulated
+
+    deriv_mask = (
+        (x_window >= center - EDGE_DERIVATIVE_HALF_WIDTH)
+        & (x_window <= center + EDGE_DERIVATIVE_HALF_WIDTH)
+    )
+    if deriv_mask.sum() < 3:
+        raise ValueError("not enough points in the derivative window to estimate E0_calc")
+
+    x_deriv = x_window[deriv_mask]
+    y_deriv = y_onset[deriv_mask]
+    derivative = np.gradient(y_deriv, x_deriv)
+
+    return float(x_deriv[np.nanargmax(derivative)])
+
+
+def edge_reference_spectrum(x_arr, y_arr, absorbing_element, edge):
+    e0_val = tabulated_edge_energy(absorbing_element, edge)
+
     if np.nanmin(x_arr) <= 0.0 <= np.nanmax(x_arr):
+        x_abs = x_arr + e0_val
         rel_x = x_arr
     else:
+        x_abs = x_arr
         rel_x = x_arr - e0_val
 
-    return np.column_stack([rel_x, y_arr]), e0_val
+    e0_calc = estimate_local_edge_energy(x_abs, y_arr, e0_val)
+
+    return np.column_stack([rel_x, y_arr]), e0_val, e0_calc
 
 
 def extract_spectrum(xas_doc):
@@ -118,7 +233,9 @@ def extract_spectrum(xas_doc):
         raise ValueError("missing spectrum x/y arrays")
 
     x_arr, y_arr = clean_spectrum_arrays(x_values, y_values)
-    return edge_reference_spectrum(x_arr, y_arr)
+    absorbing_element = get_absorbing_element(xas_doc)
+    edge = get_edge(xas_doc)
+    return edge_reference_spectrum(x_arr, y_arr, absorbing_element, edge)
 
 
 def get_absorbing_element(xas_doc):
@@ -131,6 +248,14 @@ def get_absorbing_element(xas_doc):
     if hasattr(absorbing_element, "symbol"):
         absorbing_element = absorbing_element.symbol
     return str(absorbing_element)
+
+
+def get_edge(xas_doc):
+    spectrum_doc = get_value(xas_doc, "spectrum")
+    edge = get_value(xas_doc, "edge", get_value(spectrum_doc, "edge"))
+    if edge is None:
+        raise ValueError("missing absorption edge")
+    return str(edge)
 
 
 def get_absorbing_indices(xas_doc):
@@ -294,7 +419,7 @@ def assemble_dataset_items(xas_docs, fallback_structures):
         material_id = str(get_value(xas_doc, "material_id"))
 
         try:
-            spectrum, e0_val = extract_spectrum(xas_doc)
+            spectrum, e0_val, e0_calc = extract_spectrum(xas_doc)
             absorbing_element = get_absorbing_element(xas_doc)
             absorbing_indices = get_absorbing_indices(xas_doc)
             structure = structure_from_doc(xas_doc, fallback_structures)
@@ -308,6 +433,7 @@ def assemble_dataset_items(xas_docs, fallback_structures):
                     "spectrum": spectrum,
                     "source": spectrum_source_id(xas_doc),
                     "E0": e0_val,
+                    "E0_calc": e0_calc,
                     "Z_abs": z_abs,
                 }
             )
@@ -324,13 +450,17 @@ def assemble_dataset_items(xas_docs, fallback_structures):
 
 
 def main(api_key, output_path, edge="K", spectrum_type="XANES", elements=None,
-         chunk_size=1000, db_name="mp_xanes_data.db"):
+         chunk_size=1000, db_name="mp_xanes_data.db", max_docs=None):
     if not api_key:
         raise ValueError("Provide an API key with --api_key or MP_API_KEY.")
 
-    # Raw dicts avoid pymatgen XAS object validation failures during MP decoding.
-    with MPRester(api_key, use_document_model=False, monty_decode=False) as mpr:
+    # Keep top-level docs as dicts, while accepting the current mp_api behavior
+    # that nested spectrum/structure payloads may already be Monty-decoded.
+    with MPRester(api_key, use_document_model=False) as mpr:
         xas_docs = fetch_xas_docs(mpr, edge, spectrum_type, elements, chunk_size)
+        if max_docs is not None:
+            xas_docs = xas_docs[:max_docs]
+            print(f"\nTruncated to {max_docs} documents for testing purposes.")
         material_ids = {
             str(get_value(doc, "material_id"))
             for doc in xas_docs
@@ -399,6 +529,12 @@ if __name__ == "__main__":
         default=1000,
         help="MP API chunk size for XAS and summary queries.",
     )
+    parser.add_argument(
+        "--max_docs",
+        type=int,
+        default=None,
+        help="Maximum number of documents to process (useful for testing).",
+    )
     args = parser.parse_args()
 
     main(
@@ -409,4 +545,5 @@ if __name__ == "__main__":
         elements=args.elements,
         chunk_size=args.chunk_size,
         db_name=args.db_name,
+        max_docs=args.max_docs,
     )
