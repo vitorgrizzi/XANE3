@@ -126,10 +126,17 @@ def tabulated_edge_energy(absorbing_element, edge):
 
 
 def smooth_signal(y_arr, window=5):
+    """
+    Slide kernel over `y_arr` and compute dot products. With our kernel choice 
+    this becomes a simple moving average. 
+    
+    OBS1: mode="same" ensures numpy returns an array of the same size as `y_arr`. To 
+          do this, it pads the boundaries with zeros. 
+    """
     if y_arr.size < window:
         return y_arr
     kernel = np.ones(window, dtype=float) / window
-    return np.convolve(y_arr, kernel, mode="same")
+    return np.convolve(y_arr, kernel, mode="same") 
 
 
 def normalize_xanes_for_onset(E, mu, E0=0.0, pre_range=(-55, -20),
