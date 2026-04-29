@@ -46,8 +46,6 @@ def inspect_and_plot(db_path, index=0):
             print(f"E0_calc:     {e0_calc:.4f} eV")
             if isinstance(e0, (float, int)):
                 print(f"E0 delta:    {e0_calc - e0:+.4f} eV")
-        else:
-            print(f"E0_calc:     {e0_calc}")
             
         print(f"Total Atoms: {len(atoms)}")
         
@@ -60,11 +58,12 @@ def inspect_and_plot(db_path, index=0):
             return
             
         spectrum = data['xanes']
+        energies = spectrum[:, 0]
         print(f"Spectrum shape: {spectrum.shape}")
+        print(f"Energy range:   {np.nanmin(energies):.1f} to {np.nanmax(energies):.1f} eV")
         print("="*50 + "\n")
         
         # Plotting
-        energies = spectrum[:, 0]
         intensities = spectrum[:, 1]
         
         # Detect if energies are relative (near 0) while E0 is absolute (e.g. > 100)
