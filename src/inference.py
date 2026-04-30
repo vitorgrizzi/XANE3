@@ -20,6 +20,15 @@ DEFAULT_INFERENCE_CONFIG = {
     "energy_axis": "absolute",
     "e0_source": "tabulated",
 }
+DEFAULT_SPECTRUM_NORMALIZATION = "edge_step"
+
+
+def checkpoint_spectrum_normalization(data_config, checkpoint=None):
+    if checkpoint is not None and checkpoint.get("spectrum_normalization") is not None:
+        return checkpoint["spectrum_normalization"]
+    return (data_config or {}).get(
+        "spectrum_normalization", DEFAULT_SPECTRUM_NORMALIZATION
+    )
 
 
 def load_model(checkpoint_path, device):
@@ -34,6 +43,10 @@ def load_model(checkpoint_path, device):
         state_dict = checkpoint['model_state_dict']
         model_config = checkpoint.get('model_config')
         data_config = checkpoint.get('data_config')
+        spectrum_normalization = checkpoint_spectrum_normalization(
+            data_config, checkpoint
+        )
+        data_config = {**(data_config or {}), "spectrum_normalization": spectrum_normalization}
         inference_config = {
             **DEFAULT_INFERENCE_CONFIG,
             **(checkpoint.get('inference_config') or {}),
@@ -63,6 +76,9 @@ def load_model(checkpoint_path, device):
     )
     
     model.load_state_dict(state_dict)
+    model.spectrum_normalization = spectrum_normalization
+    model.data_config = data_config
+    model.inference_config = inference_config
     model.to(device)
     model.eval() # Set model to evaluation mode, turns dropout into identity
     
@@ -99,6 +115,24 @@ def resolve_energy_axis(energy_grid, inference_config, row_e0=None, predicted_e0
 def e0_label(inference_config):
     cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
     return cfg.get("e0_source", "tabulated")
+
+
+def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMALIZATION):
+    if isinstance(spectrum_normalization, dict):
+        mode = checkpoint_spectrum_normalization(spectrum_normalization)
+    else:
+        mode = spectrum_normalization or DEFAULT_SPECTRUM_NORMALIZATION
+
+    if mode == "edge_step":
+        norm_xas, _ = XANESDataset.normalize_xanes(E=E, mu=mu)
+    elif mode == "robust_local":
+        norm_xas, _ = XANESDataset.normalize_xanes_robust_local(E=E, mu=mu)
+    elif mode == "none":
+        norm_xas = np.column_stack([E, mu])
+    else:
+        raise ValueError(f"Unknown spectrum_normalization: {mode}")
+    return norm_xas
+
 
 def predict(model, atoms, r_max, device, num_energy_points=100):
     """Predicts the spectrum for an ASE Atoms object."""
@@ -259,8 +293,9 @@ def main():
                                     # Normalize target XANES using the same logic as training
                                     idx = np.argsort(target[:, 0])
                                     E_raw, mu_raw = target[idx, 0], target[idx, 1]
-                                    norm_xas, _ = XANESDataset.normalize_xanes(E=E_raw, mu=mu_raw)
-                                    target = norm_xas
+                                    target = normalize_target_xanes(
+                                        E_raw, mu_raw, model.spectrum_normalization
+                                    )
                                     if e0_plot is not None:
                                         target = target.copy()
                                         target[:, 0] += e0_plot

@@ -6,14 +6,13 @@ instantiates XANESDataset, and validates the resulting Data objects.
 """
 import os
 import shutil
-import tempfile
 
 import numpy as np
 import torch
 from ase import Atoms
 from ase.db import connect
 
-from src.data.dataset import XANESDataset
+from src.data.dataset import XANESDataset, XANESOnDiskDataset
 
 
 def _make_test_db(db_path: str):
@@ -67,7 +66,10 @@ def _make_test_db(db_path: str):
 
 
 def test_xanes_dataset():
-    tmp = tempfile.mkdtemp(prefix="xanes_test_")
+    tmp = os.path.abspath(os.path.join(".tmp_tests", "xanes_dataset"))
+    if os.path.exists(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
     db_path = os.path.join(tmp, "test.db")
     root = os.path.join(tmp, "dataset_root")
 
@@ -84,10 +86,12 @@ def test_xanes_dataset():
             emin=-30.0,
             emax=100.0,
             num_energy_points=num_e,
+            spectrum_normalization="robust_local",
         )
 
-        # --- Count: 1 absorber + 3 absorbers = 4 graphs ---
-        assert len(dataset) == 4, f"Expected 4, got {len(dataset)}"
+        # --- Count: one graph per DB row, with one or more absorber atoms per mask ---
+        assert len(dataset) == 2, f"Expected 2, got {len(dataset)}"
+        expected_absorbers = [1, 3]
 
         for i, data in enumerate(dataset):
             # Required fields
@@ -108,9 +112,10 @@ def test_xanes_dataset():
             assert data.absorber_mask.shape == (n,), f"Graph {i}: bad mask shape"
             assert data.y.shape == (1, num_e), f"Graph {i}: bad y shape {data.y.shape}"
 
-            # Exactly one absorber per graph
-            assert data.absorber_mask.sum().item() == 1, (
-                f"Graph {i}: expected 1 absorber, got {data.absorber_mask.sum()}"
+            # Absorber mask preserves the row-level tags.
+            assert data.absorber_mask.sum().item() == expected_absorbers[i], (
+                f"Graph {i}: expected {expected_absorbers[i]} absorber(s), "
+                f"got {data.absorber_mask.sum()}"
             )
 
             # Edge vectors within cutoff
@@ -121,10 +126,10 @@ def test_xanes_dataset():
                 f"Graph {i}: max edge length {norms.max():.4f} > r_max={r_max}"
             )
 
-        print("✅ All assertions passed!")
+        print("All assertions passed.")
         print(f"   Graphs: {len(dataset)}")
         for i, d in enumerate(dataset):
-            abs_z = d.z[d.absorber_mask].item()
+            abs_z = d.z[d.absorber_mask].tolist()
             print(
                 f"   [{i}] atoms={d.z.size(0)}, edges={d.edge_index.size(1)}, "
                 f"absorber_Z={abs_z}, y_shape={tuple(d.y.shape)}, "
@@ -132,8 +137,62 @@ def test_xanes_dataset():
             )
 
     finally:
+        if "dataset" in locals() and hasattr(dataset, "close"):
+            dataset.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_xanes_on_disk_dataset():
+    tmp = os.path.abspath(os.path.join(".tmp_tests", "xanes_on_disk_dataset"))
+    if os.path.exists(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    db_path = os.path.join(tmp, "test.db")
+    root = os.path.join(tmp, "dataset_root")
+
+    dataset = None
+    try:
+        _make_test_db(db_path)
+
+        dataset = XANESOnDiskDataset(
+            root=root,
+            db_path=db_path,
+            r_max=5.0,
+            emin=-30.0,
+            emax=100.0,
+            num_energy_points=150,
+            spectrum_normalization="robust_local",
+            preprocess=True,
+        )
+
+        assert len(dataset) == 2, f"Expected 2, got {len(dataset)}"
+        assert dataset.processed_paths[0].endswith(".db")
+
+        data = dataset[1]
+        assert data.y.shape == (1, 150)
+        assert data.absorber_mask.sum().item() == 3
+        assert hasattr(dataset, "e0_mean")
+        assert hasattr(dataset, "e0_std")
+
+        dataset.close()
+        dataset = XANESOnDiskDataset(
+            root=root,
+            db_path=None,
+            r_max=5.0,
+            emin=-30.0,
+            emax=100.0,
+            num_energy_points=150,
+            spectrum_normalization="robust_local",
+        )
+        assert len(dataset) == 2
+        assert dataset[0].y.shape == (1, 150)
+
+    finally:
+        if dataset is not None:
+            dataset.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
     test_xanes_dataset()
+    test_xanes_on_disk_dataset()

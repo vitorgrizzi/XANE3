@@ -10,7 +10,7 @@ import wandb
 from accelerate import Accelerator
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
-from src.data.dataset import XANESDataset
+from src.data.dataset import build_xanes_dataset
 from src.visualization import generate_validation_plots
 
 
@@ -274,6 +274,7 @@ def run_training(model, train_loader, val_loader, config, accelerator, model_con
                     'best_val_loss': best_val_loss,
                     'model_config': model_config,
                     'data_config': data_config,
+                    'spectrum_normalization': (data_config or {}).get('spectrum_normalization', 'edge_step'),
                     'inference_config': inference_config,
                 }, save_path)
         else:
@@ -313,8 +314,13 @@ def main(cfg: DictConfig):
     root_path = hydra.utils.to_absolute_path(cfg.data.root)
     db_path = hydra.utils.to_absolute_path(cfg.data.get('db_path')) if cfg.data.get('db_path') else None
     proc_path = hydra.utils.to_absolute_path(cfg.data.get('processed_path')) if cfg.data.get('processed_path') else None
+    dataset_backend = cfg.data.get('dataset_backend', None)
+    if dataset_backend is None:
+        dataset_backend = 'in_memory' if proc_path else 'on_disk'
 
-    dataset = XANESDataset(
+    dataset = build_xanes_dataset(
+        dataset_backend=dataset_backend,
+        on_disk_backend=cfg.data.get('on_disk_backend', 'sqlite'),
         root=root_path,
         db_path=db_path,
         processed_path=proc_path,
@@ -325,6 +331,8 @@ def main(cfg: DictConfig):
         preprocess=cfg.data.get('preprocess', False),
         filter_multiple_absorbers=cfg.data.get('filter_multiple_absorbers', False),
         e0_filter_range=cfg.data.get('e0_filter_range', None),
+        spectrum_normalization=cfg.data.get('spectrum_normalization', 'edge_step'),
+        normalize_e0=cfg.model.get('pred_E0', False),
     )
     
     # Split dataset into train and validation
@@ -359,6 +367,7 @@ def main(cfg: DictConfig):
         global_bg=cfg.model.get('global_bg', True),
         pred_E0=cfg.model.get('pred_E0', False)
     ).to(device)
+    model.spectrum_normalization = cfg.data.get('spectrum_normalization', 'edge_step')
     
     if cfg.model.get('pred_E0', False) and hasattr(dataset, 'e0_mean'):
         model.e0_mean.fill_(dataset.e0_mean)

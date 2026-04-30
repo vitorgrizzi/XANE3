@@ -6,7 +6,7 @@ Usage:
 """
 import argparse
 import os
-from src.data.dataset import XANESDataset
+from src.data.dataset import build_xanes_dataset
 
 def main():
     # 1. Setup Parser with defaults
@@ -15,12 +15,30 @@ def main():
     # Required or common
     parser.add_argument("--db_path", type=str, required=True, help="Path to the raw ASE SQLite database (.db)")
     parser.add_argument("--root", type=str, default="data/processed", help="Root directory for processed files")
+    parser.add_argument(
+        "--dataset_backend",
+        choices=["on_disk", "in_memory"],
+        default="on_disk",
+        help="Processed dataset backend. Use on_disk for large MP datasets and multi-GPU training.",
+    )
+    parser.add_argument(
+        "--on_disk_backend",
+        choices=["sqlite", "rocksdb"],
+        default="sqlite",
+        help="PyG OnDiskDataset backend. sqlite is the portable default.",
+    )
     
     # Physics / Geometrical params (defaults hardcoded)
     parser.add_argument("--rmax", type=float, default=5.0, help="Cutoff radius (Å)")
     parser.add_argument("--emin", type=float, default=-30.0, help="Min energy (eV)")
     parser.add_argument("--emax", type=float, default=100.0, help="Max energy (eV)")
     parser.add_argument("--num_energy_points", type=int, default=150, help="Number of energy points")
+    parser.add_argument(
+        "--spectrum_normalization",
+        choices=["edge_step", "robust_local", "none"],
+        default="edge_step",
+        help="Spectrum normalization mode before interpolation.",
+    )
     
     # Filtering
     parser.add_argument("--preprocess", action="store_true", help="Force reprocessing.")
@@ -37,13 +55,17 @@ def main():
     print(f"--- Preprocessing Dataset ---")
     print(f"DB Path:      {db_path}")
     print(f"Root Path:    {root_path}")
+    print(f"Backend:      {args.dataset_backend}")
     print(f"R Max:        {args.rmax}")
     print(f"E0 Range:     {args.e0_filter_range}")
     print(f"Energy Grid:  {args.emin} to {args.emax} ({args.num_energy_points} pts)")
+    print(f"Normalization:{args.spectrum_normalization}")
     print("-" * 30)
 
     # 3. Trigger Dataset Creation
-    dataset = XANESDataset(
+    dataset = build_xanes_dataset(
+        dataset_backend=args.dataset_backend,
+        on_disk_backend=args.on_disk_backend,
         root=root_path,
         db_path=db_path,
         r_max=args.rmax,
@@ -52,7 +74,9 @@ def main():
         num_energy_points=args.num_energy_points,
         preprocess=args.preprocess,
         filter_multiple_absorbers=args.filter_multiple_absorbers,
-        e0_filter_range=tuple(args.e0_filter_range) if args.e0_filter_range else None
+        e0_filter_range=tuple(args.e0_filter_range) if args.e0_filter_range else None,
+        spectrum_normalization=args.spectrum_normalization,
+        normalize_e0=False,
     )
     
     print(f"\nSuccessfully processed {len(dataset)} graphs.")

@@ -1,14 +1,14 @@
 """
 Dataset classes for XANES spectra prediction.
 
-Reads structures from an ASE SQLite database (produced by assemble_dataset.py),
-builds PBC-aware graphs via ASE neighbor lists, and produces one PyG Data
-object per absorber site.
+Reads structures from an ASE SQLite database (produced by assemble_dataset.py
+or assemble_mp_dataset.py), builds PBC-aware graphs via ASE neighbor lists, and
+produces one PyG Data object per database row.
 """
 import os
 import torch
 import numpy as np
-from torch_geometric.data import InMemoryDataset, Data
+from torch_geometric.data import InMemoryDataset, OnDiskDataset, Data
 from torch_geometric.transforms import Compose
 from ase.db import connect
 from ase.neighborlist import neighbor_list
@@ -28,6 +28,51 @@ class E0Normalization:
         return f'{self.__class__.__name__}(mean={self.mean}, std={self.std})'
 
 
+XANES_ON_DISK_SCHEMA = {
+    "edge_index": {"dtype": torch.long, "size": (2, -1)},
+    "pos": {"dtype": torch.float, "size": (-1, 3)},
+    "z": {"dtype": torch.long, "size": (-1,)},
+    "cell": {"dtype": torch.float, "size": (3, 3)},
+    "edge_shift": {"dtype": torch.float, "size": (-1, 3)},
+    "absorber_mask": {"dtype": torch.bool, "size": (-1,)},
+    "y": {"dtype": torch.float, "size": (1, -1)},
+    "E0": {"dtype": torch.float, "size": (1,)},
+}
+
+
+def _xanes_cache_stem(r_max, emin, emax, num_energy_points, spectrum_normalization):
+    return (
+        f"data_rmax{r_max}_emin{emin}_emax{emax}"
+        f"_e{num_energy_points}_{spectrum_normalization}"
+    )
+
+
+def _compose_transform(existing_transform, new_transform):
+    if existing_transform is None:
+        return new_transform
+    return Compose([existing_transform, new_transform])
+
+
+def _attach_e0_normalization(dataset):
+    if len(dataset) == 0:
+        return
+
+    first = dataset.get(0)
+    if not hasattr(first, "E0") or first.E0 is None:
+        return
+
+    e0_all = torch.cat([dataset.get(i).E0 for i in range(len(dataset))], dim=0)
+    dataset.e0_mean = float(e0_all.mean())
+    dataset.e0_std = float(e0_all.std())
+    if dataset.e0_std < 1e-6:
+        dataset.e0_std = 1.0
+
+    dataset.transform = _compose_transform(
+        dataset.transform,
+        E0Normalization(dataset.e0_mean, dataset.e0_std),
+    )
+
+
 class XANESDataset(InMemoryDataset):
     """
     In-memory dataset for XANES spectra prediction.
@@ -37,9 +82,8 @@ class XANESDataset(InMemoryDataset):
       - Absorber atoms tagged with ``tag == 1``.
       - XANES spectrum stored in ``row.data['xanes']`` as an (N, 2) array.
 
-    For structures with multiple absorber atoms, this dataset creates
-    one graph per absorber site (same structure, different absorber mask)
-    so the model predicts a per-site spectrum.
+    For structures with multiple absorber atoms, the absorber mask contains all
+    tagged atoms so the model predicts the row-level target spectrum.
 
     Each ``Data`` object carries:
         * ``z``               (N,) atomic numbers
@@ -47,7 +91,7 @@ class XANESDataset(InMemoryDataset):
         * ``cell``            (3, 3) lattice matrix (row-vector convention)
         * ``edge_index``      (2, E) directed edges
         * ``edge_shift``      (E, 3) Cartesian PBC shift for each edge
-        * ``absorber_mask``   (N,) bool, True for the single absorber site
+        * ``absorber_mask``   (N,) bool, True for tagged absorber atoms
         * ``y``               (1, N_E) interpolated XANES spectrum
         * ``E0``              (1,) absolute edge energy (default 0.0)
     """
@@ -64,6 +108,8 @@ class XANESDataset(InMemoryDataset):
         preprocess: bool = False,
         filter_multiple_absorbers: bool = False,
         e0_filter_range: tuple[float, float] | None = None, # (min_e0, max_e0)
+        spectrum_normalization: str = "edge_step",
+        normalize_e0: bool = True,
         mmap: bool = True,
         transform=None,
         pre_transform=None,
@@ -77,6 +123,10 @@ class XANESDataset(InMemoryDataset):
             emin / emax / num_energy_points: Target energy grid for spectrum interpolation.
             preprocess: If True, forces reprocessing of the dataset even if processed files exist.
             filter_multiple_absorbers: If True, only keep graphs with exactly one absorber atom.
+            spectrum_normalization: `edge_step` for physical pre/post-edge normalization,
+                                    `robust_local` for short-window MP XANES,
+                                    `none` to use intensities as stored.
+            normalize_e0: If True, z-score normalize E0 targets as a transform.
 
         OBS1: Because the dataset fits in memory, PyG just concatenates all graphs into a single, big, 
               disjoint graph `_data` in which individual graphs are identified by an index tensor `_slices` 
@@ -90,11 +140,16 @@ class XANESDataset(InMemoryDataset):
         self.target_energy_grid = torch.linspace(emin, emax, num_energy_points)
         self.filter_multiple_absorbers = filter_multiple_absorbers
         self.e0_filter_range = e0_filter_range
+        self.spectrum_normalization = spectrum_normalization
+        self.normalize_e0 = normalize_e0
+        self._validate_spectrum_normalization()
         
         # 1. Direct path loading
         if processed_path is not None and os.path.exists(processed_path):
             super().__init__(root, transform, pre_transform)
-            self.load(processed_path, mmap=mmap)
+            self._load_processed(processed_path, mmap=mmap)
+            if self.normalize_e0:
+                _attach_e0_normalization(self)
             return
 
         # 2. Force re-processing if requested
@@ -111,27 +166,12 @@ class XANESDataset(InMemoryDataset):
 
         # 4. Load processed data into memory
         if os.path.exists(self.processed_paths[0]):
-            self.load(self.processed_paths[0], mmap=mmap)
+            self._load_processed(self.processed_paths[0], mmap=mmap)
         # Note that processed_path is created by the super().__init__() method
 
         # 5. Normalize E0 on the fly via PyG transform
-        if len(self) > 0 and hasattr(self[0], 'E0'):
-            # Compute the mean and std on the raw values 
-            e0_all = torch.cat([data.E0 for data in self], dim=0)
-            self.e0_mean = float(e0_all.mean())
-            self.e0_std = float(e0_all.std())
-            if self.e0_std < 1e-6:
-                self.e0_std = 1.0
-
-            # Use a standard PyG transform class to reliably normalize items 
-            # as they are retrieved by the DataLoader.
-            e0_norm = E0Normalization(self.e0_mean, self.e0_std)
-
-            # Compose with existing transforms if any
-            if self.transform is None:
-                self.transform = e0_norm
-            else:
-                self.transform = Compose([self.transform, e0_norm])
+        if self.normalize_e0:
+            _attach_e0_normalization(self)
 
 
 
@@ -173,12 +213,93 @@ class XANESDataset(InMemoryDataset):
         mu_norm = (mu - pre_line) / step
         return np.column_stack([E, mu_norm]), np.column_stack([E, mu])
 
+    def _load_processed(self, path, mmap=True):
+        try:
+            self.load(path, mmap=mmap)
+        except TypeError:
+            self.load(path)
+
+    @staticmethod
+    def normalize_xanes_robust_local(
+        E=None,
+        mu=None,
+        baseline_energy_max=0.0,
+        baseline_points=5,
+        top_fraction=0.10,
+        eps=1e-12,
+    ):
+        """
+        Normalize a short-window XANES spectrum without assuming a post-edge plateau.
+
+        The baseline is the median intensity below ``baseline_energy_max`` when
+        enough pre-edge points are present, otherwise the median of the first
+        few points. The scale is the mean of the highest ``top_fraction`` of
+        baseline-corrected intensities, which is steadier than scaling by one
+        maximum point.
+        """
+        if E is not None and mu is not None:
+            E = np.asarray(E, dtype=float)
+            mu = np.asarray(mu, dtype=float)
+        else:
+            raise ValueError("Provide both E and mu.")
+
+        finite = np.isfinite(E) & np.isfinite(mu)
+        E = E[finite]
+        mu = mu[finite]
+        if E.size < 3:
+            raise ValueError("Not enough finite spectrum points for normalization.")
+
+        order = np.argsort(E)
+        E = E[order]
+        mu = mu[order]
+
+        baseline_mask = E < baseline_energy_max
+        if baseline_mask.sum() >= 3:
+            baseline = float(np.nanmedian(mu[baseline_mask]))
+        else:
+            n_baseline = min(baseline_points, mu.size)
+            baseline = float(np.nanmedian(mu[:n_baseline]))
+
+        mu_corr = mu - baseline
+        n_top = max(1, int(np.ceil(mu_corr.size * top_fraction)))
+        top_values = np.sort(mu_corr)[-n_top:]
+        scale = float(np.nanmean(top_values))
+        if not np.isfinite(scale) or scale <= eps:
+            scale = float(np.nanmax(mu_corr))
+
+        if not np.isfinite(scale) or scale <= eps:
+            raise ValueError("Computed robust-local normalization scale is non-positive.")
+
+        mu_norm = mu_corr / scale
+        return np.column_stack([E, mu_norm]), np.column_stack([E, mu])
+
+    def _validate_spectrum_normalization(self):
+        valid = {"edge_step", "robust_local", "none"}
+        if self.spectrum_normalization not in valid:
+            raise ValueError(
+                f"spectrum_normalization must be one of {sorted(valid)}, "
+                f"got {self.spectrum_normalization!r}"
+            )
+
+    def _normalize_spectrum(self, E, mu):
+        if self.spectrum_normalization == "edge_step":
+            norm_xas, _ = self.normalize_xanes(E=E, mu=mu)
+            return norm_xas[:, 1]
+        if self.spectrum_normalization == "robust_local":
+            norm_xas, _ = self.normalize_xanes_robust_local(E=E, mu=mu)
+            return norm_xas[:, 1]
+        if self.spectrum_normalization == "none":
+            return np.asarray(mu, dtype=float)
+        raise RuntimeError("unreachable spectrum normalization mode")
+
     # ------------------------------------------------------------------
     # PyG boilerplate
     # ------------------------------------------------------------------
     @property
     def processed_file_names(self):
-        return [f"data_rmax{self.r_max}_e{self.num_energy_points}.pt"]
+        return [
+            f"{_xanes_cache_stem(self.r_max, self.emin, self.emax, self.num_energy_points, self.spectrum_normalization)}.pt"
+        ]
 
     # ------------------------------------------------------------------
     # Processing the database and turning it into a graph
@@ -212,11 +333,18 @@ class XANESDataset(InMemoryDataset):
                 raw_e = raw_spectrum[sort_idx, 0]
                 raw_y = raw_spectrum[sort_idx, 1]
                 
-                # Apply the proper physical normalization before interpolation since the 
-                # energy range of the raw data is larger than or equal to `uniform_energy_grid`
+                if raw_e.min() > self.emin or raw_e.max() < self.emax:
+                    print(
+                        f"Skipping row id={row.id}: spectrum range "
+                        f"[{raw_e.min():.3f}, {raw_e.max():.3f}] does not cover "
+                        f"training grid [{self.emin:.3f}, {self.emax:.3f}]"
+                    )
+                    continue
+
+                # Normalize before interpolation. Edge-step normalization is best
+                # for wide FDMNES spectra; robust_local is intended for short MP windows.
                 try:
-                    norm_xas, _ = self.normalize_xanes(E=raw_e, mu=raw_y)
-                    norm_y = norm_xas[:, 1]
+                    norm_y = self._normalize_spectrum(E=raw_e, mu=raw_y)
                 except Exception as e:
                     print(f"Skipping row id={row.id}: Normalization failed - {e}")
                     continue
@@ -253,8 +381,197 @@ class XANESDataset(InMemoryDataset):
                     continue
 
         if len(data_list) > 0:
-            print(f"Processed {len(data_list)} graphs from {self.db_path} with proper physical edge-step normalization.")
+            print(
+                f"Processed {len(data_list)} graphs from {self.db_path} "
+                f"with {self.spectrum_normalization} spectrum normalization."
+            )
         self.save(data_list, self.processed_paths[0])
+
+
+class XANESOnDiskDataset(OnDiskDataset):
+    """
+    On-disk dataset for large XANES graph collections.
+
+    This class stores each processed PyG ``Data`` graph as one row in a PyG
+    ``OnDiskDataset`` database, so distributed training workers do not each load
+    a full CPU copy of the graph dataset.
+    """
+
+    normalize_xanes = staticmethod(XANESDataset.normalize_xanes)
+    normalize_xanes_robust_local = staticmethod(XANESDataset.normalize_xanes_robust_local)
+    _validate_spectrum_normalization = XANESDataset._validate_spectrum_normalization
+    _normalize_spectrum = XANESDataset._normalize_spectrum
+
+    def __init__(
+        self,
+        root: str,
+        db_path: str | None = None,
+        r_max: float = 5.0,
+        emin: float = -30.0,
+        emax: float = 100.0,
+        num_energy_points: int = 150,
+        preprocess: bool = False,
+        filter_multiple_absorbers: bool = False,
+        e0_filter_range: tuple[float, float] | None = None,
+        spectrum_normalization: str = "edge_step",
+        normalize_e0: bool = True,
+        backend: str = "sqlite",
+        transform=None,
+    ):
+        self.db_path = db_path
+        self.r_max = r_max
+        self.emin = emin
+        self.emax = emax
+        self.num_energy_points = num_energy_points
+        self.target_energy_grid = torch.linspace(emin, emax, num_energy_points)
+        self.filter_multiple_absorbers = filter_multiple_absorbers
+        self.e0_filter_range = e0_filter_range
+        self.spectrum_normalization = spectrum_normalization
+        self.normalize_e0 = normalize_e0
+        self._validate_spectrum_normalization()
+
+        processed_file = self.processed_file_names
+        full_cache_path = os.path.join(root, "processed", processed_file)
+        if preprocess:
+            for path in (full_cache_path, f"{full_cache_path}-wal", f"{full_cache_path}-shm"):
+                if os.path.exists(path):
+                    print(f"Preprocess=True: Deleting cache to force rebuild: {os.path.basename(path)}")
+                    os.remove(path)
+
+        super().__init__(
+            root=root,
+            transform=transform,
+            backend=backend,
+            schema=XANES_ON_DISK_SCHEMA,
+        )
+
+        if self.normalize_e0:
+            _attach_e0_normalization(self)
+
+    @property
+    def processed_file_names(self):
+        return (
+            f"{_xanes_cache_stem(self.r_max, self.emin, self.emax, self.num_energy_points, self.spectrum_normalization)}.db"
+        )
+
+    def serialize(self, data: Data):
+        return data.to_dict()
+
+    def deserialize(self, data):
+        return Data.from_dict(data)
+
+    def process(self):
+        if self.db_path is None:
+            raise RuntimeError(
+                "PyG is attempting to process the on-disk dataset (because the "
+                "processed cache was not found), but `db_path` is None. Please "
+                "provide `data.db_path` during preprocessing, or point `data.root` "
+                "at an existing processed on-disk dataset."
+            )
+
+        batch = []
+        processed_count = 0
+        batch_size = 1000
+        uniform_energy_grid = self.target_energy_grid.numpy()
+
+        with connect(self.db_path) as db:
+            n_rows = db.count()
+            for row in tqdm(db.select(), total=n_rows, desc="Processing DB"):
+                atoms = row.toatoms()
+
+                raw_spectrum = np.array(row.data.get("xanes"))
+                if raw_spectrum is None or raw_spectrum.ndim != 2:
+                    print(f"Skipping row id={row.id}: missing / invalid spectrum")
+                    continue
+
+                sort_idx = np.argsort(raw_spectrum[:, 0])
+                raw_e = raw_spectrum[sort_idx, 0]
+                raw_y = raw_spectrum[sort_idx, 1]
+
+                if raw_e.min() > self.emin or raw_e.max() < self.emax:
+                    print(
+                        f"Skipping row id={row.id}: spectrum range "
+                        f"[{raw_e.min():.3f}, {raw_e.max():.3f}] does not cover "
+                        f"training grid [{self.emin:.3f}, {self.emax:.3f}]"
+                    )
+                    continue
+
+                try:
+                    norm_y = self._normalize_spectrum(E=raw_e, mu=raw_y)
+                except Exception as e:
+                    print(f"Skipping row id={row.id}: Normalization failed - {e}")
+                    continue
+
+                interp_y = np.interp(uniform_energy_grid, raw_e, norm_y)
+                y = torch.tensor(interp_y, dtype=torch.float).unsqueeze(0)
+
+                try:
+                    e0_val = float(row.get("E0", 0.0))
+
+                    if self.e0_filter_range is not None:
+                        e_min, e_max = self.e0_filter_range
+                        if not (e_min <= e0_val <= e_max):
+                            continue
+
+                    data = atoms_to_graph(atoms, r_max=self.r_max)
+                    data.y = y
+                    data.E0 = torch.tensor([e0_val], dtype=torch.float)
+
+                    if self.filter_multiple_absorbers and data.absorber_mask.sum() != 1:
+                        continue
+
+                    batch.append(data)
+                    if len(batch) >= batch_size:
+                        self.extend(batch)
+                        processed_count += len(batch)
+                        batch = []
+                except ValueError as e:
+                    print(f"Skipping row id={row.id}: {e}")
+                    continue
+
+        if batch:
+            self.extend(batch)
+            processed_count += len(batch)
+
+        print(
+            f"Processed {processed_count} graphs from {self.db_path} "
+            f"with {self.spectrum_normalization} spectrum normalization."
+        )
+
+
+def build_xanes_dataset(
+    *,
+    dataset_backend: str = "on_disk",
+    on_disk_backend: str = "sqlite",
+    **kwargs,
+):
+    """
+    Build the requested XANES dataset backend.
+
+    ``on_disk`` is intended for the full MP dataset and distributed training.
+    ``in_memory`` keeps compatibility with existing small ``.pt`` graph caches.
+    """
+    if dataset_backend == "on_disk":
+        processed_path = kwargs.pop("processed_path", None)
+        kwargs.pop("mmap", None)
+        if processed_path is not None:
+            raise ValueError(
+                "`processed_path` points to an in-memory .pt cache and is not "
+                "supported with dataset_backend='on_disk'. Set data.root to the "
+                "on-disk dataset root instead."
+            )
+        return XANESOnDiskDataset(
+            backend=on_disk_backend,
+            **kwargs,
+        )
+
+    if dataset_backend == "in_memory":
+        return XANESDataset(**kwargs)
+
+    raise ValueError(
+        "dataset_backend must be either 'on_disk' or 'in_memory', "
+        f"got {dataset_backend!r}"
+    )
 
 
 def atoms_to_graph(atoms, r_max=6.0):
@@ -271,7 +588,7 @@ def atoms_to_graph(atoms, r_max=6.0):
     # 1. Structural tensors
     z = torch.tensor(atoms.get_atomic_numbers(), dtype=torch.long) # (N,)
     pos = torch.tensor(atoms.get_positions(), dtype=torch.float) # (N, 3)
-    cell = torch.tensor(atoms.get_cell(), dtype=torch.float) # (3, 3)
+    cell = torch.tensor(np.asarray(atoms.get_cell(), dtype=float), dtype=torch.float) # (3, 3)
 
     # 2. PBC-aware neighbour list
     idx_i, idx_j, S = neighbor_list("ijS", atoms, cutoff=r_max) # [(E,), (E,), (E, 3)]

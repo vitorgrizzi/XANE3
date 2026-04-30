@@ -7,7 +7,7 @@ import os
 
 from torch_geometric.data import DataLoader
 from src.inference import load_model
-from src.data.dataset import XANESDataset
+from src.data.dataset import build_xanes_dataset
 from src.visualization import generate_validation_plots
 
 def main():
@@ -26,20 +26,31 @@ def main():
     # 2. Setup Dataset
     root_path = data_config.get('root', '.')
     db_path = args.db if args.db else data_config.get('db_path')
+    processed_path = data_config.get('processed_path')
+    dataset_backend = data_config.get('dataset_backend')
+    if dataset_backend is None:
+        dataset_backend = 'in_memory' if processed_path else 'on_disk'
     
     if db_path is None:
          db_path = "xanes_dataset.db"
          print(f"Warning: db_path not found in config. Defaulting to {db_path}")
 
     print(f"Loading dataset from {db_path}...")
-    dataset = XANESDataset(
+    dataset = build_xanes_dataset(
+        dataset_backend=dataset_backend,
+        on_disk_backend=data_config.get('on_disk_backend', 'sqlite'),
         root=root_path,
         db_path=db_path,
+        processed_path=processed_path,
         r_max=data_config['r_max'],
         emin=model_config['emin'],
         emax=model_config['emax'],
         num_energy_points=model_config['num_energy_points'],
-        preprocess=False
+        preprocess=False,
+        filter_multiple_absorbers=data_config.get('filter_multiple_absorbers', False),
+        e0_filter_range=data_config.get('e0_filter_range', None),
+        spectrum_normalization=data_config.get('spectrum_normalization', 'edge_step'),
+        normalize_e0=model_config.get('pred_E0', False),
     )
     
     g = torch.Generator().manual_seed(42)

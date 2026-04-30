@@ -1,3 +1,3 @@
-from .dataset import XANESDataset, atoms_to_graph
+from .dataset import XANESDataset, XANESOnDiskDataset, atoms_to_graph, build_xanes_dataset
 
-__all__ = ["XANESDataset", "atoms_to_graph"]
+__all__ = ["XANESDataset", "XANESOnDiskDataset", "atoms_to_graph", "build_xanes_dataset"]

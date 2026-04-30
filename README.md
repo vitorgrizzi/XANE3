@@ -66,7 +66,13 @@ Training data is an ASE SQLite database. Each database row should contain:
 - An unnormalized XANES array stored in `row.data["xanes"]` with shape `(N, 2)`, where column 0 is energy and column 1 is intensity.
 - Searchable metadata such as `source`, `absorber_z`, `n_atoms`, and `E0`.
 
-`XANESDataset` normalizes the spectrum during graph processing, interpolates it onto the configured relative-energy grid, and converts each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `y`, and `E0`.
+`XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing, interpolate it onto the configured relative-energy grid, and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `y`, and `E0`. Rows that do not cover the requested training grid are skipped instead of being silently extrapolated.
+
+Spectrum normalization is configurable:
+
+- `edge_step` uses pre-edge subtraction and post-edge scaling. This is best for wide FDMNES spectra with enough range before and after the edge.
+- `robust_local` subtracts a local baseline and scales by the mean of the highest 10% of corrected intensities. This is the default MP-friendly choice for short XANES windows.
+- `none` uses stored intensities directly.
 
 Multi-absorber rows are supported: if more than one atom is tagged, the model sees a multi-atom `absorber_mask` and learns the row-level target spectrum. This is the expected representation for averaged spectra.
 
@@ -107,17 +113,17 @@ Useful options:
 - `--chunk_size 1000` controls MP API pagination size.
 - If `absorbing_index` is absent in the MP record, all atoms with the absorbing element are tagged. This keeps averaged MP spectra as multi-absorber training examples.
 
-The MP script uses `xraydb` tabulated edge energies for `E0`. The saved spectrum axis is edge-referenced, while `E0` preserves the absolute edge energy for plotting or reconstruction.
+MP spectra are treated as absolute-energy FEFF spectra. The MP script uses `xraydb` tabulated edge energies for `E0`, requires that `E0` falls inside the raw MP energy range, and then saves an edge-referenced spectrum axis in the ASE DB. Spectra that do not contain the tabulated edge are skipped during assembly.
 
 ## Preprocess Graphs
 
-Training can build the PyG cache automatically, but explicit preprocessing is useful before large runs:
+Training can build the PyG cache automatically, but explicit preprocessing is recommended before large distributed runs. The default backend is PyG `OnDiskDataset`, which stores the processed graphs in a SQLite cache instead of loading the whole graph dataset into CPU memory:
 
 ```bash
-python src/data/preprocess.py --db_path /path/to/xanes_data_test.db --root processed --rmax 5.0 --emin -30.0 --emax 100.0 --num_energy_points 150 --preprocess
+python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root processed --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 150 --spectrum_normalization robust_local --preprocess
 ```
 
-The cache file is written under `<root>/processed/` and can later be loaded directly with `data.processed_path`.
+The cache is written under `<root>/processed/`. For `dataset_backend: "on_disk"`, point training at the same `data.root`; `data.processed_path` is only for legacy in-memory `.pt` caches.
 
 ## Train
 
@@ -126,10 +132,22 @@ Edit `configs/config.yaml` so the data block points to either a database or a pr
 ```yaml
 data:
   root: "processed"
-  db_path: "/path/to/xanes_data_test.db"
+  db_path: null
+  dataset_backend: "on_disk"
+  on_disk_backend: "sqlite"
   processed_path: null
   r_max: 5.0
+  spectrum_normalization: "robust_local"
+  e0_filter_range: null
   preprocess: false
+```
+
+After the on-disk cache exists, training only needs `data.root` plus the same graph parameters (`r_max`, energy grid, and normalization). Keep `db_path: null` for distributed training unless you intentionally want training startup to build a missing cache.
+
+For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and choose a wider energy grid such as `[-30, 100]`. For MP data, inspect coverage first:
+
+```bash
+python tests/test_mp_db_normalization.py --db /path/to/mp_xanes_data.db --max_rows 1000
 ```
 
 The default model does not train an E0 prediction head:
@@ -160,6 +178,7 @@ Notes:
 - `training.num_val_samples` controls the validation plot generated after training.
 - W&B is disabled by default with `wandb.mode: "disabled"`.
 - `Accelerator` handles device placement, distributed data loading, gradient synchronization, metric reduction, and main-process checkpoint/plot writing.
+- For full MP-scale training, use `dataset_backend: "on_disk"` and preprocess once before launching multiple GPU processes. Use `dataset_backend: "in_memory"` only for small datasets or existing `.pt` graph caches.
 
 ## Inference And Plot Axes
 
@@ -172,6 +191,8 @@ inference:
 ```
 
 The default is to train and evaluate spectra on the relative-energy grid, then plot or save inference outputs on an absolute-energy axis by adding tabulated `E0`. If `energy_axis: "relative"`, outputs stay on the model grid. If `e0_source: "predicted"` is requested but `model.pred_E0` is false, the code leaves the axis relative because no predicted E0 exists.
+
+The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. Database inference uses that value when normalizing target spectra for comparison plots, so a model trained with `edge_step` is compared against edge-step-normalized targets and a model trained with `robust_local` is compared against robust-local-normalized targets.
 
 Single structure prediction:
 

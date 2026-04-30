@@ -19,9 +19,6 @@ XAS_FIELDS = [
     "spectrum",
 ]
 
-EDGE_REFERENCE_WINDOW = (-20.0, 50.0)
-
-
 def get_value(obj, key, default=None):
     """Read either raw MP dicts or MP document objects."""
     if obj is None:
@@ -123,21 +120,14 @@ def tabulated_edge_energy(absorbing_element, edge):
 
 def edge_reference_spectrum(x_arr, y_arr, absorbing_element, edge):
     e0_val = tabulated_edge_energy(absorbing_element, edge)
-    lo, hi = EDGE_REFERENCE_WINDOW
-    overlaps_absolute_edge = (x_arr.max() >= e0_val + lo) and (x_arr.min() <= e0_val + hi)
-    overlaps_relative_edge = (x_arr.max() >= lo) and (x_arr.min() <= hi)
-
-    if overlaps_absolute_edge:
-        rel_x = x_arr - e0_val
-    elif overlaps_relative_edge:
-        rel_x = x_arr
-    else:
+    if not (x_arr.min() <= e0_val <= x_arr.max()):
         raise ValueError(
-            "spectrum energy range does not overlap the tabulated edge as either "
-            f"absolute or relative energies; x_range=({x_arr.min():.3f}, "
+            "tabulated edge is outside the MP absolute spectrum energy range; "
+            f"x_range=({x_arr.min():.3f}, "
             f"{x_arr.max():.3f}), E0={e0_val:.3f}"
         )
 
+    rel_x = x_arr - e0_val
     return np.column_stack([rel_x, y_arr]), e0_val
 
 

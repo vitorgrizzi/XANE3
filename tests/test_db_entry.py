@@ -4,6 +4,42 @@ import numpy as np
 import matplotlib.pyplot as plt
 from ase.db import connect
 
+
+def infer_energy_axis(energies, e0=None, source=None, edge_window=(-20.0, 50.0)):
+    """Infer whether a stored spectrum axis is relative or absolute."""
+    energies = np.asarray(energies, dtype=float)
+    energies = energies[np.isfinite(energies)]
+    if energies.size == 0:
+        return "unknown"
+
+    e_min = float(np.nanmin(energies))
+    e_max = float(np.nanmax(energies))
+    lo, hi = edge_window
+    includes_zero = e_min <= 0.0 <= e_max
+
+    overlaps_relative_edge = (e_max >= lo) and (e_min <= hi)
+    overlaps_absolute_edge = False
+    if isinstance(e0, (float, int)):
+        overlaps_absolute_edge = (e_max >= e0 + lo) and (e_min <= e0 + hi)
+        if not includes_zero and e_min <= e0 <= e_max:
+            return "absolute"
+
+    if overlaps_relative_edge and not overlaps_absolute_edge:
+        return "relative"
+    if overlaps_absolute_edge and not overlaps_relative_edge:
+        return "absolute"
+    if overlaps_relative_edge and overlaps_absolute_edge:
+        # Light-element edges can make relative and absolute windows overlap.
+        # MP rows produced by assemble_mp_dataset.py are always edge-referenced.
+        if isinstance(source, str) and source.startswith("MP_"):
+            return "relative"
+        if includes_zero:
+            return "relative"
+        return "ambiguous"
+
+    return "unknown"
+
+
 def inspect_and_plot(db_path, index=0):
     if not os.path.exists(db_path):
         print(f"Error: Database file not found at {db_path}")
@@ -66,9 +102,15 @@ def inspect_and_plot(db_path, index=0):
         # Plotting
         intensities = spectrum[:, 1]
         
-        # Detect if energies are relative (near 0) while E0 is absolute (e.g. > 100)
-        # If so, shift the energies for the plot so they align with the absolute E0 line.
-        is_relative = (np.nanmax(energies) < 200) and (isinstance(e0, (float, int)) and e0 > 200)
+        energy_axis = infer_energy_axis(
+            energies, e0=e0, source=kv_pairs.get('source')
+        )
+        if energy_axis == "ambiguous":
+            print(
+                "Warning: energy axis is ambiguous from range alone; "
+                "leaving it unshifted for plotting."
+            )
+        is_relative = energy_axis == "relative"
         plot_energies = energies + e0 if is_relative else energies
         
         plt.figure(figsize=(8, 5))
