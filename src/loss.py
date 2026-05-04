@@ -32,7 +32,10 @@ class SpectrumLoss(nn.Module):
         # I check here to avoid computing derivatives during warmup 
         # or when they are not needed
         if self.lambda_grad > 0 or self.lambda_lap > 0:
-            dE = energy_grid[1:] - energy_grid[:-1]
+            if energy_grid is None:
+                raise ValueError("energy_grid is required for derivative losses")
+
+            dE = energy_grid[..., 1:] - energy_grid[..., :-1]
             diff_pred = (pred_y[:, 1:] - pred_y[:, :-1]) / dE
             diff_true = (true_y[:, 1:] - true_y[:, :-1]) / dE
             
@@ -42,7 +45,7 @@ class SpectrumLoss(nn.Module):
 
             # Compute Laplacian loss if needed
             if self.lambda_lap > 0:
-                dE_lap = 0.5 * (dE[1:] + dE[:-1]) # [N_E - 2]
+                dE_lap = 0.5 * (dE[..., 1:] + dE[..., :-1]) # [..., N_E - 2]
                 lap_pred = (diff_pred[:, 1:] - diff_pred[:, :-1]) / dE_lap
                 lap_true = (diff_true[:, 1:] - diff_true[:, :-1]) / dE_lap
                 loss_2 = self.mse(lap_pred, lap_true)

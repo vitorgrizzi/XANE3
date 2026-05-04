@@ -21,6 +21,15 @@ def get_gpu_memory():
         return torch.cuda.max_memory_allocated() / 1024**3
     return 0
 
+
+def resolve_batch_energy_grid(data, fallback_energy_grid):
+    """Use native per-graph energy grids when the dataset provides them."""
+    energy = getattr(data, "energy", None)
+    if energy is not None:
+        return energy
+    return fallback_energy_grid
+
+
 def validate(model, loader, criterion, device, energy_grid, accelerator):
     model.eval()
     total_loss = 0.0
@@ -33,8 +42,9 @@ def validate(model, loader, criterion, device, energy_grid, accelerator):
     with torch.no_grad():
         for data in loader:
             data = data.to(device)
-            spectra_pred, e0_pred = model.predict_spectra(data, energy_grid)
-            loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, energy_grid, e0_pred, data.E0.view(-1, 1))
+            batch_energy_grid = resolve_batch_energy_grid(data, energy_grid)
+            spectra_pred, e0_pred = model.predict_spectra(data, batch_energy_grid)
+            loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, batch_energy_grid, e0_pred, data.E0.view(-1, 1))
             n_graphs = data.num_graphs
             total_loss += loss.item() * n_graphs
             total_mse += mse.item() * n_graphs
@@ -67,9 +77,10 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, accele
     for batch_data in tqdm(loader, desc="Training", leave=False, disable=not accelerator.is_main_process):
         batch_data = batch_data.to(device)
         optimizer.zero_grad() # erases gradients from previous step (pytorch accumulates gradients by default)
-        
-        spectra_pred, e0_pred = model.predict_spectra(batch_data, energy_grid)
-        loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, energy_grid, e0_pred, batch_data.E0.view(-1, 1))
+
+        batch_energy_grid = resolve_batch_energy_grid(batch_data, energy_grid)
+        spectra_pred, e0_pred = model.predict_spectra(batch_data, batch_energy_grid)
+        loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, batch_energy_grid, e0_pred, batch_data.E0.view(-1, 1))
         
         # Backpropagate loss through computational graph to fill .grad attribute of model parameter tensors
         accelerator.backward(loss) 
@@ -328,6 +339,7 @@ def main(cfg: DictConfig):
         emin=cfg.model.emin,
         emax=cfg.model.emax,
         num_energy_points=cfg.model.num_energy_points,
+        energy_grid_mode=cfg.data.get('energy_grid_mode', 'fixed'),
         preprocess=cfg.data.get('preprocess', False),
         filter_multiple_absorbers=cfg.data.get('filter_multiple_absorbers', False),
         e0_filter_range=cfg.data.get('e0_filter_range', None),

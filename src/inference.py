@@ -134,7 +134,7 @@ def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMAL
     return norm_xas
 
 
-def predict(model, atoms, r_max, device, num_energy_points=100):
+def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None):
     """Predicts the spectrum for an ASE Atoms object."""
     # Convert Atoms to PyG Data
     data = atoms_to_graph(atoms, r_max=r_max)
@@ -144,13 +144,16 @@ def predict(model, atoms, r_max, device, num_energy_points=100):
     data = data.to(device)
     
     with torch.no_grad():
-        # We use the energy grid parameters from the model's basis settings
-        energy_grid = torch.linspace(
-            model.basis.emin, 
-            model.basis.emax, 
-            num_energy_points,
-            device=device
-        ) 
+        if energy_grid is None:
+            # We use the energy grid parameters from the model's basis settings
+            energy_grid = torch.linspace(
+                model.basis.emin,
+                model.basis.emax,
+                num_energy_points,
+                device=device
+            )
+        else:
+            energy_grid = torch.as_tensor(energy_grid, dtype=torch.float, device=device)
         
         spectrum, e0 = model.predict_spectra(data, energy_grid)
         
@@ -266,8 +269,17 @@ def main():
                         'id': row.id,
                         'source': row.get('source', 'unknown')
                     }
-                    
-                    energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
+
+                    target = row.data.get('xanes', None)
+                    prediction_grid = None
+                    if data_config.get("energy_grid_mode") == "native" and target is not None:
+                        target_arr = np.asarray(target)
+                        if target_arr.ndim == 2 and target_arr.shape[1] >= 2:
+                            prediction_grid = target_arr[np.argsort(target_arr[:, 0]), 0]
+
+                    energies, intensities, e0_pred = predict(
+                        model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
+                    )
                     row_e0 = row.get('E0', None)
                     energies_plot, e0_plot = resolve_energy_axis(
                         energies, inference_config, row_e0=row_e0, predicted_e0=e0_pred
@@ -285,7 +297,6 @@ def main():
                     results.append(res_dict)
                     
                     if args.plot_db:
-                        target = row.data.get('xanes', None)
                         if target is not None:
                             try:
                                 target = np.asarray(target)

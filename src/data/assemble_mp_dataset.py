@@ -66,17 +66,17 @@ def clean_spectrum_arrays(x_values, y_values):
     if x_arr.shape != y_arr.shape:
         raise ValueError("spectrum x/y arrays have different lengths")
 
+    # Remove NaN values
     finite_mask = np.isfinite(x_arr) & np.isfinite(y_arr)
     x_arr = x_arr[finite_mask]
     y_arr = y_arr[finite_mask]
 
-    if x_arr.size < 3:
-        raise ValueError("spectrum has fewer than 3 finite points")
-
+    # Sort spectrm by energy if not already sorted
     order = np.argsort(x_arr)
     x_arr = x_arr[order]
     y_arr = y_arr[order]
 
+    # Check for duplicate energies and average their corresponding y-values if duplicates exist
     unique_x, inverse, counts = np.unique(
         x_arr, return_inverse=True, return_counts=True
     )
@@ -119,6 +119,7 @@ def tabulated_edge_energy(absorbing_element, edge):
 
 
 def edge_reference_spectrum(x_arr, y_arr, absorbing_element, edge):
+    """Shift the spectrum so that the edge energy is at 0"""
     e0_val = tabulated_edge_energy(absorbing_element, edge)
     if not (x_arr.min() <= e0_val <= x_arr.max()):
         raise ValueError(

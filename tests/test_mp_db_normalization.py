@@ -329,8 +329,10 @@ def print_summary(summary, target_emin, target_emax, show_extremes=False):
             "with the current pre/post windows."
         )
     print(
-        "  Use the common overlap statistics to choose model.emin/emax, "
-        "and prefer robust local normalization for short MP XANES windows."
+        "  For fixed-grid training, use the common overlap statistics to choose "
+        "model.emin/emax. If all spectra have the same point count, native-grid "
+        "training can keep each row's stored energy grid. Prefer robust local "
+        "normalization for short MP XANES windows."
     )
 
     if show_extremes:

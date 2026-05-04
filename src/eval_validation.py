@@ -46,6 +46,7 @@ def main():
         emin=model_config['emin'],
         emax=model_config['emax'],
         num_energy_points=model_config['num_energy_points'],
+        energy_grid_mode=data_config.get('energy_grid_mode', 'fixed'),
         preprocess=False,
         filter_multiple_absorbers=data_config.get('filter_multiple_absorbers', False),
         e0_filter_range=data_config.get('e0_filter_range', None),

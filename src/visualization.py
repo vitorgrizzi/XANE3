@@ -107,18 +107,20 @@ def generate_validation_plots(
     else:
         axes = axes.flatten()
 
-    energies = energy_grid.cpu().numpy()
-
     for i in range(n):
         idx = indices[i]
         data = val_dataset[idx]
         data.batch = torch.zeros(data.num_nodes, dtype=torch.long)
         data = data.to(device)
+        sample_energy_grid = getattr(data, "energy", None)
+        if sample_energy_grid is None:
+            sample_energy_grid = energy_grid
         
         with torch.no_grad():
-            spectra_pred, e0_pred = model.predict_spectra(data, energy_grid)
+            spectra_pred, e0_pred = model.predict_spectra(data, sample_energy_grid)
             spectrum_pred = spectra_pred.cpu().squeeze().numpy()
             spectrum_true = data.y.cpu().squeeze().numpy()
+            energies = sample_energy_grid.cpu().squeeze().numpy()
 
         mse = np.mean((spectrum_true - spectrum_pred)**2)
         

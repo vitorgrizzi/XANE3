@@ -66,7 +66,7 @@ Training data is an ASE SQLite database. Each database row should contain:
 - An unnormalized XANES array stored in `row.data["xanes"]` with shape `(N, 2)`, where column 0 is energy and column 1 is intensity.
 - Searchable metadata such as `source`, `absorber_z`, `n_atoms`, and `E0`.
 
-`XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing, interpolate it onto the configured relative-energy grid, and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `y`, and `E0`. Rows that do not cover the requested training grid are skipped instead of being silently extrapolated.
+`XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `y`, and `E0`. With `energy_grid_mode: "fixed"`, spectra are interpolated onto the configured relative-energy grid and rows that do not cover that grid are skipped. With `energy_grid_mode: "native"`, each row keeps its stored energy axis as `data.energy`, so all spectra must have the configured `num_energy_points` length but do not need to share the same min/max energy.
 
 Spectrum normalization is configurable:
 
@@ -120,10 +120,10 @@ MP spectra are treated as absolute-energy FEFF spectra. The MP script uses `xray
 Training can build the PyG cache automatically, but explicit preprocessing is recommended before large distributed runs. The default backend is PyG `OnDiskDataset`, which stores the processed graphs in a SQLite cache instead of loading the whole graph dataset into CPU memory:
 
 ```bash
-python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root processed --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 150 --spectrum_normalization robust_local --preprocess
+python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root processed --dataset_backend on_disk --rmax 5.0 --emin -22.0 --emax 56.0 --num_energy_points 100 --energy_grid_mode native --spectrum_normalization robust_local --preprocess
 ```
 
-The cache is written under `<root>/processed/`. For `dataset_backend: "on_disk"`, point training at the same `data.root`; `data.processed_path` is only for legacy in-memory `.pt` caches.
+The cache is written under `<root>/processed/`. For `dataset_backend: "on_disk"`, point training at the same `data.root`; `data.processed_path` is only for legacy in-memory `.pt` caches. In native-grid mode, `emin` and `emax` are still used by the model to initialize the Gaussian basis range, but they are not used to filter or interpolate the dataset.
 
 ## Train
 
@@ -137,12 +137,13 @@ data:
   on_disk_backend: "sqlite"
   processed_path: null
   r_max: 5.0
+  energy_grid_mode: "native"
   spectrum_normalization: "robust_local"
   e0_filter_range: null
   preprocess: false
 ```
 
-After the on-disk cache exists, training only needs `data.root` plus the same graph parameters (`r_max`, energy grid, and normalization). Keep `db_path: null` for distributed training unless you intentionally want training startup to build a missing cache.
+After the on-disk cache exists, training only needs `data.root` plus the same graph parameters (`r_max`, energy grid mode, expected point count, and normalization). Keep `db_path: null` for distributed training unless you intentionally want training startup to build a missing cache.
 
 For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and choose a wider energy grid such as `[-30, 100]`. For MP data, inspect coverage first:
 
@@ -172,7 +173,8 @@ accelerate launch src/train.py --config configs/config.yaml
 Notes:
 
 - `src/train.py` currently accepts a config file path through `--config`; ordinary Hydra CLI overrides are not wired through this wrapper.
-- `model.emin`, `model.emax`, and `model.num_energy_points` define the relative-energy grid used for training.
+- With `data.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared relative-energy grid used for training.
+- With `data.energy_grid_mode: "native"`, `model.num_energy_points` defines the expected row length, while `model.emin` and `model.emax` define the Gaussian basis initialization/readout range.
 - `training.save_path` defaults to `best_model.pt`.
 - `training.log_path` defaults to `training.log`.
 - `training.num_val_samples` controls the validation plot generated after training.
