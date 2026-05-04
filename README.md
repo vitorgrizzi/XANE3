@@ -106,6 +106,12 @@ The MP assembly script queries the Materials Project XAS endpoint and writes the
 python src/data/assemble_mp_dataset.py --api_key YOUR_MP_API_KEY --output_path /path/to/output_dir --db_name mp_xanes_data.db --edge K --spectrum_type XANES
 ```
 
+For the full Figshare archive from the MP paper, read the local JSON/TGZ directly instead of using the API. This is the preferred path for the published database because the JSON already contains `mp_id`, `xas_id`, `structure`, `edge`, `absorbing_atom`, and the full `(100, 6)` spectrum table. The script stores column 1 as the native relative-energy grid, column 3 as the absorption target, and `E0 = median(absolute_energy - relative_energy)` with `e0_source="mp_feff_fermi"`. The ASE DB row also stores `edge`, `absorbing_element`, `absorbing_atom`, and atom tags marking the absorber site or sites:
+
+```bash
+python src/data/assemble_mp_dataset.py --input_json /path/to/xas.json.tgz --output_path /path/to/output_dir --db_name mp_xanes_data.db --edge K --spectrum_type XANES
+```
+
 Useful options:
 
 - `--elements Fe Cr Ni` restricts the absorbing elements queried.
@@ -113,7 +119,7 @@ Useful options:
 - `--chunk_size 1000` controls MP API pagination size.
 - If `absorbing_index` is absent in the MP record, all atoms with the absorbing element are tagged. This keeps averaged MP spectra as multi-absorber training examples.
 
-MP spectra are treated as absolute-energy FEFF spectra. The MP script uses `xraydb` tabulated edge energies for `E0`, requires that `E0` falls inside the raw MP energy range, and then saves an edge-referenced spectrum axis in the ASE DB. Spectra that do not contain the tabulated edge are skipped during assembly.
+For local Figshare records, the native relative-energy column is used directly. For API-style records that only provide `x`/`y` arrays, the MP script falls back to `xraydb` tabulated edge energies for `E0`, requires that `E0` falls inside the raw MP energy range, and saves an edge-referenced spectrum axis in the ASE DB. Spectra that do not contain the tabulated edge are skipped during assembly.
 
 ## Preprocess Graphs
 
