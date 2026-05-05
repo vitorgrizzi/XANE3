@@ -1,6 +1,10 @@
 import numpy as np
 
-from src.inference import resolve_energy_axis
+from src.inference import (
+    build_explicit_energy_grid,
+    prediction_grid_for_sample,
+    resolve_energy_axis,
+)
 
 
 def _assert_raises_contains(fn, expected_text):
@@ -62,8 +66,60 @@ def test_resolve_energy_axis_rejects_unknown_e0_source():
     )
 
 
+def test_native_prediction_grid_uses_stored_target_grid():
+    target = np.array([[2.0, 0.2], [0.0, 0.0], [1.0, 0.1]])
+
+    grid = prediction_grid_for_sample(
+        {"energy_grid_mode": "native"},
+        target=target,
+        explicit_energy_grid=np.array([-5.0, 5.0]),
+    )
+
+    assert np.allclose(grid, np.array([0.0, 1.0, 2.0]))
+
+
+def test_native_prediction_grid_requires_explicit_grid_without_target():
+    _assert_raises_contains(
+        lambda: prediction_grid_for_sample(
+            {"energy_grid_mode": "native"},
+            target=None,
+            explicit_energy_grid=None,
+            sample_label="standalone structure",
+            allowed_bounds=(-30.0, 62.0),
+        ),
+        "[-30.000, 62.000] eV",
+    )
+
+
+def test_native_prediction_grid_accepts_explicit_grid_without_target():
+    explicit = build_explicit_energy_grid(-5.0, 35.0, 5)
+
+    grid = prediction_grid_for_sample(
+        {"energy_grid_mode": "native"},
+        explicit_energy_grid=explicit,
+    )
+
+    assert np.allclose(grid, np.linspace(-5.0, 35.0, 5))
+
+
+def test_explicit_grid_must_stay_within_checkpoint_bounds():
+    _assert_raises_contains(
+        lambda: build_explicit_energy_grid(
+            -35.0,
+            40.0,
+            100,
+            allowed_bounds=(-30.0, 62.0),
+        ),
+        "must fall within the checkpoint energy span",
+    )
+
+
 if __name__ == "__main__":
     test_resolve_energy_axis_predicted_e0()
     test_resolve_energy_axis_stored_e0()
     test_resolve_energy_axis_stored_requires_row_e0()
     test_resolve_energy_axis_rejects_unknown_e0_source()
+    test_native_prediction_grid_uses_stored_target_grid()
+    test_native_prediction_grid_requires_explicit_grid_without_target()
+    test_native_prediction_grid_accepts_explicit_grid_without_target()
+    test_explicit_grid_must_stay_within_checkpoint_bounds()

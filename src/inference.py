@@ -4,17 +4,14 @@ Inference script for predicting XANES spectra from structure files.
 Usage:
     python src/inference.py --checkpoint best_model.pt --structure structure.cif
 
-OBS1: If trained with a "native" energy axis the model tries to predict the XANES in the 
-      given input data energy grid. If there is no energy grid attached to the input 
-      (e.g. if it is just an atomic structure), we use the default energy grid defined in
-      the config file (data.emin/data.emax/data.num_energy_points). However, the model 
-      may not have seen the whole energy grid for that specific structure during training. 
-      For example, the model was trained using a [-30, 50] grid, but the dataset only 
-      contained samples of that specific materials in a [-5, 30] grid, then from [-30,-5] 
-      and [30, 50] the model is extrapolating. Thus, the XANES in that region is not 
-      physical. This is why it is important to, whenever possible, use "fixed" energy 
-      grid or, if using "native", carefully choose `data.emin` and `data.emax` by 
-      running `test/audit.db`. 
+Native-grid checkpoints use each sample's stored energy grid when it is
+available. Standalone structure inference has no stored grid, so native-grid
+checkpoints require an explicit output grid via --emin and --emax relative to 
+the Fermi energy. However, in `data.native` mode, if the model didn't see data 
+for that particular structure in the requested energy range during training, it 
+will be forced to extrapolate. In `data.fixed` mode this is not a problem because 
+we have data for all samples in [model.emin, model.emax] range and inference 
+is always performed within that fixed grid, so extrapolation doesn't occur.
 """
 import argparse
 import os
@@ -175,6 +172,87 @@ def e0_label(inference_config):
     return inference_e0_source(inference_config)
 
 
+def _format_energy_bounds(bounds):
+    if bounds is None:
+        return None
+    return f"[{float(bounds[0]):.3f}, {float(bounds[1]):.3f}] eV"
+
+
+def build_explicit_energy_grid(
+    emin,
+    emax,
+    num_energy_points,
+    allowed_bounds=None,
+):
+    """Build a user-requested relative inference grid, or return None."""
+    if emin is None and emax is None:
+        return None
+    if emin is None or emax is None:
+        raise ValueError("Both --emin and --emax are required to define an inference grid.")
+    if num_energy_points < 2:
+        raise ValueError("--num_energy_points must be at least 2.")
+    emin = float(emin)
+    emax = float(emax)
+    if emin >= emax:
+        raise ValueError("--emin must be smaller than --emax.")
+    if allowed_bounds is not None:
+        allowed_emin, allowed_emax = map(float, allowed_bounds)
+        if emin < allowed_emin or emax > allowed_emax:
+            raise ValueError(
+                f"Requested inference grid [{emin:.3f}, {emax:.3f}] eV must "
+                f"fall within the checkpoint energy span "
+                f"{_format_energy_bounds((allowed_emin, allowed_emax))}. "
+                "Choose --emin and --emax inside the configured model.emin/model.emax range."
+            )
+    return np.linspace(emin, emax, int(num_energy_points), dtype=float)
+
+
+def stored_energy_grid_from_target(target):
+    """Read a sorted relative energy grid from row.data['xanes'] when available."""
+    if target is None:
+        return None
+
+    target_arr = np.asarray(target, dtype=float)
+    if target_arr.ndim != 2 or target_arr.shape[1] < 2:
+        return None
+
+    energy = target_arr[:, 0]
+    finite = np.isfinite(energy)
+    if finite.sum() < 2:
+        return None
+    return np.sort(energy[finite])
+
+
+def prediction_grid_for_sample(
+    data_config,
+    target=None,
+    explicit_energy_grid=None,
+    sample_label="sample",
+    allowed_bounds=None,
+):
+    """Resolve the relative grid used for prediction."""
+    energy_grid_mode = (data_config or {}).get("energy_grid_mode", "fixed")
+    if energy_grid_mode != "native":
+        return explicit_energy_grid
+
+    stored_grid = stored_energy_grid_from_target(target)
+    if stored_grid is not None:
+        return stored_grid
+    if explicit_energy_grid is not None:
+        return explicit_energy_grid
+
+    raise ValueError(
+        f"Checkpoint was trained with data.energy_grid_mode='native', but {sample_label} "
+        "does not carry a stored energy grid. Pass --emin and --emax "
+        "(optionally --num_energy_points) to choose the inference relative grid"
+        + (
+            f" within the checkpoint energy span {_format_energy_bounds(allowed_bounds)}."
+            if allowed_bounds is not None
+            else "."
+        )
+    )
+
+
 def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMALIZATION):
     if isinstance(spectrum_normalization, dict):
         mode = checkpoint_spectrum_normalization(spectrum_normalization)
@@ -270,6 +348,9 @@ def main():
     parser.add_argument("--output", type=str, default="prediction.png", help="Path to save the plot or NPZ results")
     parser.add_argument("--tag_absorbers", type=int, nargs='+', help="Specific indices of absorber atoms (set tag=1)")
     parser.add_argument("--absorber_z", type=int, help="Atomic number (Z) of absorbers to auto-tag")
+    parser.add_argument("--emin", type=float, help="Minimum relative energy for an explicit inference grid")
+    parser.add_argument("--emax", type=float, help="Maximum relative energy for an explicit inference grid")
+    parser.add_argument("--num_energy_points", type=int, help="Number of points for the inference grid")
     
     args = parser.parse_args()
     
@@ -284,7 +365,21 @@ def main():
     
     # Configuration aliases
     r_max = data_config['r_max']
-    num_e_points = model_config['num_energy_points']
+    num_e_points = (
+        args.num_energy_points
+        if args.num_energy_points is not None
+        else model_config['num_energy_points']
+    )
+    checkpoint_energy_bounds = (model_config['emin'], model_config['emax'])
+    try:
+        explicit_energy_grid = build_explicit_energy_grid(
+            args.emin,
+            args.emax,
+            num_e_points,
+            allowed_bounds=checkpoint_energy_bounds,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # CASE 1: Single structure file
     if args.structure:
@@ -294,7 +389,15 @@ def main():
         
         print("Running inference...")
         try:
-            energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
+            prediction_grid = prediction_grid_for_sample(
+                data_config,
+                explicit_energy_grid=explicit_energy_grid,
+                sample_label="standalone structure",
+                allowed_bounds=checkpoint_energy_bounds,
+            )
+            energies, intensities, e0_pred = predict(
+                model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
+            )
             energies_plot, e0_plot, e0_plot_source = resolve_structure_energy_axis(
                 energies,
                 inference_config,
@@ -308,7 +411,10 @@ def main():
             plot_spectrum(energies_plot, intensities, title, args.output)
             print(f"Prediction saved to {args.output}")
         except ValueError as e:
-            print(f"Error: {e}\nTip: Ensure absorber atoms are tagged (tag=1).")
+            tip = ""
+            if "absorber" in str(e).lower() or "tag" in str(e).lower():
+                tip = "\nTip: Ensure absorber atoms are tagged (tag=1)."
+            print(f"Error: {e}{tip}")
 
     # CASE 2: ASE Database batch inference
     elif args.db:
@@ -331,11 +437,13 @@ def main():
                     }
 
                     target = row.data.get('xanes', None)
-                    prediction_grid = None
-                    if data_config.get("energy_grid_mode") == "native" and target is not None:
-                        target_arr = np.asarray(target)
-                        if target_arr.ndim == 2 and target_arr.shape[1] >= 2:
-                            prediction_grid = target_arr[np.argsort(target_arr[:, 0]), 0]
+                    prediction_grid = prediction_grid_for_sample(
+                        data_config,
+                        target=target,
+                        explicit_energy_grid=explicit_energy_grid,
+                        sample_label=f"DB row {row.id}",
+                        allowed_bounds=checkpoint_energy_bounds,
+                    )
 
                     energies, intensities, e0_pred = predict(
                         model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid

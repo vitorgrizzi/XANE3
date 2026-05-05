@@ -203,7 +203,9 @@ inference:
 
 By default, absolute-axis inference uses the model-predicted `E0`. For DB inference, set `e0_source: "stored"` to use the attached row `E0`. The inference config accepts only `"predicted"` or `"stored"`. If `"stored"` is requested and the sample has no row `E0`, inference raises and asks you to use a checkpoint trained with `model.pred_E0: true` or switch to a relative energy axis.
 
-For standalone structure inference there is no stored row `E0`, so absolute-axis inference requires `model.pred_E0: true`. If the checkpoint does not provide predicted `E0`, inference raises instead of falling back to external edge references. If `energy_axis: "relative"`, outputs stay on the model grid.
+For standalone structure inference there is no stored row `E0`, so absolute-axis inference requires `model.pred_E0: true`. If the checkpoint does not provide predicted `E0`, inference raises instead of falling back to external edge references. If `energy_axis: "relative"`, outputs stay on the relative prediction grid.
+
+For checkpoints trained with `data.energy_grid_mode: "native"`, DB inference uses each row's stored `row.data["xanes"][:, 0]` grid. A standalone structure has no native grid attached, so you must pass an explicit output grid with `--emin` and `--emax`; otherwise inference raises instead of silently spreading `num_energy_points` across the full Gaussian basis span. The requested standalone range must fall inside the checkpoint's configured `model.emin`/`model.emax` span.
 
 The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. Database inference uses that value when normalizing target spectra for comparison plots, so a model trained with `edge_step` is compared against edge-step-normalized targets and a model trained with `robust_local` is compared against robust-local-normalized targets.
 
@@ -211,6 +213,12 @@ Single structure prediction:
 
 ```bash
 python src/inference.py --checkpoint best_model.pt --structure structure.cif --absorber_z 26 --output prediction.png
+```
+
+For a native-grid checkpoint, choose the standalone output range explicitly:
+
+```bash
+python src/inference.py --checkpoint best_model.pt --structure structure.cif --absorber_z 26 --emin -5.0 --emax 40.0 --num_energy_points 100 --output prediction.png
 ```
 
 Use `--absorber_z` to tag all atoms with a given atomic number, or `--tag_absorbers` to tag explicit zero-based atom indices:
