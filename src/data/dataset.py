@@ -63,16 +63,18 @@ def _xanes_cache_stem(
     num_energy_points,
     spectrum_normalization,
     energy_grid_mode="fixed",
+    require_e0_in_grid=True,
 ):
     _validate_energy_grid_mode(energy_grid_mode)
+    e0_suffix = "_e0in" if require_e0_in_grid else "_e0any"
     if energy_grid_mode == "native":
         return (
             f"data_rmax{r_max}_native_e{num_energy_points}"
-            f"_{spectrum_normalization}"
+            f"_{spectrum_normalization}{e0_suffix}"
         )
     return (
         f"data_rmax{r_max}_emin{emin}_emax{emax}"
-        f"_e{num_energy_points}_{spectrum_normalization}"
+        f"_e{num_energy_points}_{spectrum_normalization}{e0_suffix}"
     )
 
 
@@ -171,6 +173,7 @@ class XANESDataset(InMemoryDataset):
         preprocess: bool = False,
         filter_multiple_absorbers: bool = False,
         e0_filter_range: tuple[float, float] | None = None, # (min_e0, max_e0)
+        require_e0_in_grid: bool = True,
         energy_grid_mode: str = "fixed",
         spectrum_normalization: str = "edge_step",
         normalize_e0: bool = True,
@@ -183,14 +186,30 @@ class XANESDataset(InMemoryDataset):
             root: Root directory where processed PyG files are cached.
             db_path: Path to the ASE SQLite database file.
             processed_path: Optional direct path to a .pt file. Overrides root/db logic if provided.
-            r_max: Cutoff radius (Å) for graph connectivity.
-            emin / emax / num_energy_points: Target energy grid for spectrum interpolation.
-            energy_grid_mode: `fixed` to interpolate every spectrum onto a shared
-                              grid, or `native` to keep each row's stored grid.
+            r_max: Cutoff radius (Angstrom) for graph connectivity.
+            emin / emax: Define the relative-energy range over which the Gaussian centers are initially 
+                         distributed. In fixed-grid mode, they also define the shared interpolation grid.
+            num_energy_points: Number of points in the processed energy grid. If a sample has more or
+                               fewer points than `num_energy_points`, we interpolate to match it.
+            energy_grid_mode: `fixed` interpolate every spectrum onto a shared grid [emin, emax] with 
+                              `num_energy_points` points. Ideal when all samples have the same energy 
+                              grid or if they all cover the desired energy range.
+                              `native` uses each sample's native energy grid bounds. Now, E[0] and E[-1] 
+                              can be different for each sample. The number of points between [E[0], E[-1]] 
+                              are still forced to `num_energy_points` by interpolation (we need rectangular 
+                              energy grids for batching). Ideal when the samples have different energy grid 
+                              bounds (more general). 
+                              In `native`, because the energy grid is specific to each sample, we store it in
+                              the `energy` attribute of each graph as a tensor of shape `(1, num_energy_points)`. 
+                              In `fixed`, the energy grid is shared by all samples, so it is not stored on each 
+                              graph; training/evaluation constructs the shared grid from `emin`, `emax`, and 
+                              `num_energy_points`.
             preprocess: If True, forces reprocessing of the dataset even if processed files exist.
             filter_multiple_absorbers: If True, only keep graphs with exactly one absorber atom.
-            spectrum_normalization: `edge_step` for physical pre/post-edge normalization,
-                                    `robust_local` for short-window MP XANES,
+            require_e0_in_grid: If True, skip spectra whose relative-energy grid does not include 0 eV.
+            spectrum_normalization: `edge_step` for physical pre/post-edge normalization (requires 
+                                    adequate number of points in the pre-edge and post-edge regions),
+                                    `robust_local` for short-window XANES,
                                     `none` to use intensities as stored.
             normalize_e0: If True, z-score normalize E0 targets as a transform.
 
@@ -212,6 +231,7 @@ class XANESDataset(InMemoryDataset):
         )
         self.filter_multiple_absorbers = filter_multiple_absorbers
         self.e0_filter_range = e0_filter_range
+        self.require_e0_in_grid = require_e0_in_grid
         self.spectrum_normalization = spectrum_normalization
         self.normalize_e0 = normalize_e0
         self._validate_spectrum_normalization()
@@ -369,12 +389,27 @@ class XANESDataset(InMemoryDataset):
     # ------------------------------------------------------------------
     @property
     def processed_file_names(self):
+        stem = _xanes_cache_stem(
+            self.r_max,
+            self.emin,
+            self.emax,
+            self.num_energy_points,
+            self.spectrum_normalization,
+            self.energy_grid_mode,
+            self.require_e0_in_grid,
+        )
         return [
-            f"{_xanes_cache_stem(self.r_max, self.emin, self.emax, self.num_energy_points, self.spectrum_normalization, self.energy_grid_mode)}.pt"
+            f"{stem}.pt"
         ]
 
     def _spectrum_tensors(self, row):
         raw_e, raw_y = _clean_raw_spectrum(row.data.get("xanes"))
+
+        if self.require_e0_in_grid and not (raw_e.min() <= 0.0 <= raw_e.max()):
+            raise ValueError(
+                "E0 is outside the relative-energy grid; "
+                f"range=[{raw_e.min():.3f}, {raw_e.max():.3f}] eV"
+            )
 
         if self.energy_grid_mode == "fixed":
             if raw_e.min() > self.emin or raw_e.max() < self.emax:
@@ -390,13 +425,16 @@ class XANESDataset(InMemoryDataset):
             )
 
         if self.energy_grid_mode == "native":
-            if raw_e.shape[0] != self.num_energy_points:
-                raise ValueError(
-                    f"native spectrum has {raw_e.shape[0]} points, "
-                    f"expected {self.num_energy_points}"
+            if raw_e.shape[0] == self.num_energy_points:
+                native_e = raw_e
+                native_y = norm_y
+            else:
+                native_e = np.linspace(
+                    raw_e.min(), raw_e.max(), self.num_energy_points
                 )
-            y = torch.tensor(norm_y, dtype=torch.float).unsqueeze(0)
-            energy = torch.tensor(raw_e, dtype=torch.float).unsqueeze(0)
+                native_y = np.interp(native_e, raw_e, norm_y)
+            energy = torch.tensor(native_e, dtype=torch.float).unsqueeze(0)
+            y = torch.tensor(native_y, dtype=torch.float).unsqueeze(0)
             return y, energy
 
         uniform_energy_grid = self.target_energy_grid.numpy()
@@ -496,6 +534,7 @@ class XANESOnDiskDataset(OnDiskDataset):
         preprocess: bool = False,
         filter_multiple_absorbers: bool = False,
         e0_filter_range: tuple[float, float] | None = None,
+        require_e0_in_grid: bool = True,
         energy_grid_mode: str = "fixed",
         spectrum_normalization: str = "edge_step",
         normalize_e0: bool = True,
@@ -516,6 +555,7 @@ class XANESOnDiskDataset(OnDiskDataset):
         )
         self.filter_multiple_absorbers = filter_multiple_absorbers
         self.e0_filter_range = e0_filter_range
+        self.require_e0_in_grid = require_e0_in_grid
         self.spectrum_normalization = spectrum_normalization
         self.normalize_e0 = normalize_e0
         self._validate_spectrum_normalization()
@@ -540,8 +580,17 @@ class XANESOnDiskDataset(OnDiskDataset):
 
     @property
     def processed_file_names(self):
+        stem = _xanes_cache_stem(
+            self.r_max,
+            self.emin,
+            self.emax,
+            self.num_energy_points,
+            self.spectrum_normalization,
+            self.energy_grid_mode,
+            self.require_e0_in_grid,
+        )
         return (
-            f"{_xanes_cache_stem(self.r_max, self.emin, self.emax, self.num_energy_points, self.spectrum_normalization, self.energy_grid_mode)}.db"
+            f"{stem}.db"
         )
 
     def serialize(self, data: Data):
@@ -620,7 +669,7 @@ def build_xanes_dataset(
     Build the requested XANES dataset backend.
 
     ``on_disk`` is intended for the full MP dataset and distributed training.
-    ``in_memory`` keeps compatibility with existing small ``.pt`` graph caches.
+    ``in_memory`` is intended for small local graph caches.
     """
     if dataset_backend == "on_disk":
         processed_path = kwargs.pop("processed_path", None)

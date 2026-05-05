@@ -343,6 +343,7 @@ def main(cfg: DictConfig):
         preprocess=cfg.data.get('preprocess', False),
         filter_multiple_absorbers=cfg.data.get('filter_multiple_absorbers', False),
         e0_filter_range=cfg.data.get('e0_filter_range', None),
+        require_e0_in_grid=cfg.data.get('require_e0_in_grid', True),
         spectrum_normalization=cfg.data.get('spectrum_normalization', 'edge_step'),
         normalize_e0=cfg.model.get('pred_E0', False),
     )

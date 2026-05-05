@@ -67,7 +67,7 @@ def _make_test_db(db_path: str):
 
 
 def _make_native_grid_test_db(db_path: str):
-    """Create a tiny ASE DB whose spectra share length but not energy grids."""
+    """Create a tiny ASE DB whose spectra may differ in length and bounds."""
     with connect(db_path, append=False) as db:
         atoms = Atoms(
             "Fe4",
@@ -89,6 +89,18 @@ def _make_native_grid_test_db(db_path: str):
         e2 = np.linspace(-15.0, 45.0, 100)
         y2 = 0.2 + np.exp(-((e2 - 18.0) ** 2) / 60.0)
         db.write(atoms, data={"xanes": np.column_stack([e2, y2])})
+
+        e3 = np.linspace(-12.0, 38.0, 90)
+        y3 = 0.2 + np.exp(-((e3 - 12.0) ** 2) / 50.0)
+        db.write(atoms, data={"xanes": np.column_stack([e3, y3])})
+
+        e4 = np.linspace(-8.0, 42.0, 110)
+        y4 = 0.2 + np.exp(-((e4 - 22.0) ** 2) / 70.0)
+        db.write(atoms, data={"xanes": np.column_stack([e4, y4])})
+
+        e5 = np.linspace(5.0, 42.0, 100)
+        y5 = 0.2 + np.exp(-((e5 - 22.0) ** 2) / 70.0)
+        db.write(atoms, data={"xanes": np.column_stack([e5, y5])})
 
 
 def test_xanes_dataset():
@@ -244,18 +256,24 @@ def test_xanes_on_disk_dataset_native_energy_grid():
             preprocess=True,
         )
 
-        assert len(dataset) == 2, f"Expected 2, got {len(dataset)}"
+        assert len(dataset) == 4, f"Expected 4, got {len(dataset)}"
         data0 = dataset[0]
         data1 = dataset[1]
+        data2 = dataset[2]
+        data3 = dataset[3]
         assert hasattr(data0, "energy")
         assert data0.energy.shape == (1, 100)
         assert data0.y.shape == (1, 100)
         assert torch.allclose(data0.energy[0], torch.linspace(-5.0, 35.0, 100))
         assert torch.allclose(data1.energy[0], torch.linspace(-15.0, 45.0, 100))
+        assert torch.allclose(data2.energy[0], torch.linspace(-12.0, 38.0, 100))
+        assert torch.allclose(data3.energy[0], torch.linspace(-8.0, 42.0, 100))
+        assert data2.y.shape == (1, 100)
+        assert data3.y.shape == (1, 100)
 
-        batch = next(iter(DataLoader(dataset, batch_size=2)))
-        assert batch.energy.shape == (2, 100)
-        assert batch.y.shape == (2, 100)
+        batch = next(iter(DataLoader(dataset, batch_size=4)))
+        assert batch.energy.shape == (4, 100)
+        assert batch.y.shape == (4, 100)
 
     finally:
         if dataset is not None:

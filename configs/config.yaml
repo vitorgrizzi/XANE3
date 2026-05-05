@@ -13,13 +13,13 @@ model:
   global_bg: true # whether to use a global background for the edge step
   basis_scales: [0.1, 0.5, 1.0, 2.0, 4.0] # intial variances of readout Gaussian basis functions
   num_basis: 200  # number of readout Gaussians basis functions 
-  pred_E0: false # whether to predict absolute edge energy
+  pred_E0: true # whether to predict absolute edge energy
   emin: -5.0 # minimum relative energy, -30 for inhouse FDMNES data; MP XAS windows are often short
   emax: 45.0 # maximum relative energy, 100 for inhouse FDMNES data; choose from DB audit coverage
   num_energy_points: 100 # number of energy points, 150 for in-house FDMNES data
   dropout: 0.1 # dropout rate
   # In data.energy_grid_mode="fixed", emin/emax/num_energy_points define the interpolation grid.
-  # In data.energy_grid_mode="native", num_energy_points is the expected row length.
+  # In data.energy_grid_mode="native", num_energy_points is the per-row output length.
 
 training:
   lr: 1e-3 # learning rate
@@ -48,13 +48,14 @@ data:
   num_workers: 0 # number of workers for data loading
   r_max: 5.0 # maximum radius
   preprocess: false # whether to preprocess the data
-  energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" stores each row's energy grid
+  energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" keeps energy bounds and resamples length
   spectrum_normalization: "robust_local" # "edge_step", "robust_local", or "none"
   e0_filter_range: null # [min_e0, max_e0] range to filter the dataset (set `null` for all), e.g. [7050, 7150] for Fe K-edge
+  require_e0_in_grid: true # skip spectra whose relative-energy grid does not include 0 eV
 
 inference:
   energy_axis: "absolute" # "relative" or "absolute"
-  e0_source: "tabulated" # "tabulated" or "predicted"
+  e0_source: "predicted" # "predicted" by default; use "stored" for samples with trusted E0 values
 
 wandb:
   project: "xanes_e3gnn" # project name

@@ -39,8 +39,8 @@ def main():
         default="fixed",
         help=(
             "fixed interpolates spectra onto --emin/--emax; native keeps each "
-            "database row's stored energy grid and uses --num_energy_points as "
-            "the expected row length."
+            "database row's energy bounds and resamples to --num_energy_points "
+            "when needed."
         ),
     )
     parser.add_argument(
@@ -54,6 +54,14 @@ def main():
     parser.add_argument("--preprocess", action="store_true", help="Force reprocessing.")
     parser.add_argument("--filter_multiple_absorbers", action="store_true", help="Keep only records with one absorber site.")
     parser.add_argument("--e0_filter_range", type=float, nargs=2, help="E0 filter range [min, max]")
+    parser.add_argument(
+        "--allow_missing_e0_in_grid",
+        action="store_true",
+        help=(
+            "Do not skip spectra whose relative-energy grid does not include "
+            "0 eV. By default those rows are filtered during preprocessing."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -68,6 +76,7 @@ def main():
     print(f"Backend:      {args.dataset_backend}")
     print(f"R Max:        {args.rmax}")
     print(f"E0 Range:     {args.e0_filter_range}")
+    print(f"Require E0:   {not args.allow_missing_e0_in_grid}")
     print(f"Grid Mode:    {args.energy_grid_mode}")
     print(f"Energy Grid:  {args.emin} to {args.emax} ({args.num_energy_points} pts)")
     print(f"Normalization:{args.spectrum_normalization}")
@@ -87,6 +96,7 @@ def main():
         preprocess=args.preprocess,
         filter_multiple_absorbers=args.filter_multiple_absorbers,
         e0_filter_range=tuple(args.e0_filter_range) if args.e0_filter_range else None,
+        require_e0_in_grid=not args.allow_missing_e0_in_grid,
         spectrum_normalization=args.spectrum_normalization,
         normalize_e0=False,
     )

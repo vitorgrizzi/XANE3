@@ -3,6 +3,18 @@ Inference script for predicting XANES spectra from structure files.
 
 Usage:
     python src/inference.py --checkpoint best_model.pt --structure structure.cif
+
+OBS1: If trained with a "native" energy axis the model tries to predict the XANES in the 
+      given input data energy grid. If there is no energy grid attached to the input 
+      (e.g. if it is just an atomic structure), we use the default energy grid defined in
+      the config file (data.emin/data.emax/data.num_energy_points). However, the model 
+      may not have seen the whole energy grid for that specific structure during training. 
+      For example, the model was trained using a [-30, 50] grid, but the dataset only 
+      contained samples of that specific materials in a [-5, 30] grid, then from [-30,-5] 
+      and [30, 50] the model is extrapolating. Thus, the XANES in that region is not 
+      physical. This is why it is important to, whenever possible, use "fixed" energy 
+      grid or, if using "native", carefully choose `data.emin` and `data.emax` by 
+      running `test/audit.db`. 
 """
 import argparse
 import os
@@ -18,9 +30,21 @@ from src.data import XANESDataset, atoms_to_graph
 
 DEFAULT_INFERENCE_CONFIG = {
     "energy_axis": "absolute",
-    "e0_source": "tabulated",
+    "e0_source": "predicted",
 }
 DEFAULT_SPECTRUM_NORMALIZATION = "edge_step"
+VALID_E0_SOURCES = {"predicted", "stored"}
+
+
+def inference_e0_source(inference_config):
+    cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
+    e0_source = cfg.get("e0_source", "predicted")
+    if e0_source not in VALID_E0_SOURCES:
+        raise ValueError(
+            f"Unknown inference e0_source: {e0_source!r}. Expected one of "
+            "'predicted' or 'stored'."
+        )
+    return e0_source
 
 
 def checkpoint_spectrum_normalization(data_config, checkpoint=None):
@@ -94,27 +118,61 @@ def unnormalize_predicted_e0(model, e0_pred):
     return (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
 
 
-def resolve_energy_axis(energy_grid, inference_config, row_e0=None, predicted_e0=None):
+def resolve_energy_axis(
+    energy_grid,
+    inference_config,
+    row_e0=None,
+    predicted_e0=None,
+):
     """Return the requested plotting/saving energy axis and the E0 value used."""
     cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
+    e0_source = inference_e0_source(cfg)
     if cfg.get("energy_axis") != "absolute":
         return energy_grid, None
 
-    if cfg.get("e0_source") == "predicted":
+    if e0_source == "predicted":
         if predicted_e0 is not None:
             return energy_grid + predicted_e0, predicted_e0
-        return energy_grid, None
+        raise ValueError(
+            "inference requested e0_source='predicted', but the checkpoint does "
+            "not provide predicted E0. Train with model.pred_E0=true, use "
+            "energy_axis='relative', or use e0_source='stored' for DB rows that "
+            "carry trustworthy E0 metadata."
+        )
 
     if row_e0 is not None:
         row_e0 = float(row_e0)
         return energy_grid + row_e0, row_e0
 
-    return energy_grid, None
+    raise ValueError(
+        "inference requested e0_source='stored', but this sample does not carry "
+        "stored E0 metadata. Use e0_source='predicted' with a checkpoint trained "
+        "with model.pred_E0=true, or set energy_axis='relative'."
+    )
+
+
+def resolve_structure_energy_axis(
+    energy_grid,
+    inference_config,
+    predicted_e0=None,
+):
+    """
+    Resolve the energy axis for standalone structures that have no stored row E0.
+
+    Standalone structures do not carry stored E0 metadata, so absolute-axis
+    inference requires a checkpoint with a predicted E0 head.
+    """
+    energies, e0 = resolve_energy_axis(
+        energy_grid,
+        inference_config,
+        predicted_e0=predicted_e0,
+    )
+    source = "predicted" if e0 is not None else None
+    return energies, e0, source
 
 
 def e0_label(inference_config):
-    cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
-    return cfg.get("e0_source", "tabulated")
+    return inference_e0_source(inference_config)
 
 
 def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMALIZATION):
@@ -237,11 +295,13 @@ def main():
         print("Running inference...")
         try:
             energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
-            energies_plot, e0_plot = resolve_energy_axis(
-                energies, inference_config, predicted_e0=e0_pred
+            energies_plot, e0_plot, e0_plot_source = resolve_structure_energy_axis(
+                energies,
+                inference_config,
+                predicted_e0=e0_pred,
             )
             if e0_plot is not None:
-                title = f"Predicted XANES (E0 {e0_label(inference_config)}: {e0_plot:.2f} eV): {os.path.basename(args.structure)}"
+                title = f"Predicted XANES (E0 {e0_plot_source}: {e0_plot:.2f} eV): {os.path.basename(args.structure)}"
             else:
                 title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
                 
@@ -282,13 +342,18 @@ def main():
                     )
                     row_e0 = row.get('E0', None)
                     energies_plot, e0_plot = resolve_energy_axis(
-                        energies, inference_config, row_e0=row_e0, predicted_e0=e0_pred
+                        energies,
+                        inference_config,
+                        row_e0=row_e0,
+                        predicted_e0=e0_pred,
                     )
                     if e0_pred is not None:
                         res_dict['E0_pred'] = e0_pred
                     if e0_plot is not None:
-                        title = f"Predicted XANES (E0 {e0_label(inference_config)}: {e0_plot:.2f} eV): DB ID {row.id}"
+                        e0_plot_source = e0_label(inference_config)
+                        title = f"Predicted XANES (E0 {e0_plot_source}: {e0_plot:.2f} eV): DB ID {row.id}"
                         res_dict['E0'] = e0_plot
+                        res_dict['E0_source'] = e0_plot_source
                     else:
                         title = f"Predicted XANES Spectrum: DB ID {row.id}"
                         

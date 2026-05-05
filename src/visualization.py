@@ -7,8 +7,20 @@ import random
 
 DEFAULT_INFERENCE_CONFIG = {
     "energy_axis": "absolute",
-    "e0_source": "tabulated",
+    "e0_source": "predicted",
 }
+VALID_E0_SOURCES = {"predicted", "stored"}
+
+
+def _inference_e0_source(inference_config):
+    cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
+    source = cfg.get("e0_source", "predicted")
+    if source not in VALID_E0_SOURCES:
+        raise ValueError(
+            f"Unknown inference e0_source: {source!r}. Expected one of "
+            "'predicted' or 'stored'."
+        )
+    return source
 
 
 def _dataset_e0_stats(dataset):
@@ -35,19 +47,28 @@ def _unnormalize_e0(value, dataset=None, model=None):
 
 def _resolve_plot_e0(data, e0_pred, model, dataset, inference_config):
     cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
+    source = _inference_e0_source(cfg)
     if cfg.get("energy_axis", "relative") != "absolute":
         return None, cfg
 
-    source = cfg.get("e0_source", "tabulated")
     if source == "predicted":
         if e0_pred is not None:
             return _unnormalize_e0(e0_pred.item(), dataset=dataset, model=model), cfg
-        return None, cfg
+        raise ValueError(
+            "validation plotting requested e0_source='predicted', but the model "
+            "did not return E0. Train with model.pred_E0=true, use "
+            "inference.energy_axis='relative', or use e0_source='stored' for "
+            "datasets that carry E0 metadata."
+        )
 
     if hasattr(data, "E0"):
         return _unnormalize_e0(data.E0.item(), dataset=dataset, model=model), cfg
 
-    return None, cfg
+    raise ValueError(
+        "validation plotting requested e0_source='stored', but this sample does "
+        "not carry stored E0 metadata. Use e0_source='predicted' with "
+        "model.pred_E0=true, or set inference.energy_axis='relative'."
+    )
 
 
 def plot_spectra_comparison(
@@ -132,7 +153,7 @@ def generate_validation_plots(
         )
         energies_plot = energies + e0_plot if e0_plot is not None else energies
         if e0_plot is not None:
-            title += f"\nE0 ({axis_cfg.get('e0_source', 'tabulated')}): {e0_plot:.2f}"
+            title += f"\nE0 ({axis_cfg.get('e0_source', 'predicted')}): {e0_plot:.2f}"
         elif axis_cfg.get("energy_axis") == "absolute":
             title += "\nrelative axis (E0 unavailable)"
         

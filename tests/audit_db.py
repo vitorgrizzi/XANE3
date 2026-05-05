@@ -330,8 +330,8 @@ def print_summary(summary, target_emin, target_emax, show_extremes=False):
         )
     print(
         "  For fixed-grid training, use the common overlap statistics to choose "
-        "model.emin/emax. If all spectra have the same point count, native-grid "
-        "training can keep each row's stored energy grid. Prefer robust local "
+        "model.emin/emax. Native-grid training can keep each row's energy bounds "
+        "and resample rows to the configured point count. Prefer robust local "
         "normalization for short MP XANES windows."
     )
 

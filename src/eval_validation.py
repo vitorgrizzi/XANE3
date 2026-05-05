@@ -50,6 +50,7 @@ def main():
         preprocess=False,
         filter_multiple_absorbers=data_config.get('filter_multiple_absorbers', False),
         e0_filter_range=data_config.get('e0_filter_range', None),
+        require_e0_in_grid=data_config.get('require_e0_in_grid', True),
         spectrum_normalization=data_config.get('spectrum_normalization', 'edge_step'),
         normalize_e0=model_config.get('pred_E0', False),
     )

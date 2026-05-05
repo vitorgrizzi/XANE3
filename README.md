@@ -66,7 +66,9 @@ Training data is an ASE SQLite database. Each database row should contain:
 - An unnormalized XANES array stored in `row.data["xanes"]` with shape `(N, 2)`, where column 0 is energy and column 1 is intensity.
 - Searchable metadata such as `source`, `absorber_z`, `n_atoms`, and `E0`.
 
-`XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `y`, and `E0`. With `energy_grid_mode: "fixed"`, spectra are interpolated onto the configured relative-energy grid and rows that do not cover that grid are skipped. With `energy_grid_mode: "native"`, each row keeps its stored energy axis as `data.energy`, so all spectra must have the configured `num_energy_points` length but do not need to share the same min/max energy.
+`XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `y`, and `E0`. With `energy_grid_mode: "fixed"`, spectra are interpolated onto the configured relative-energy grid and rows that do not cover that grid are skipped. With `energy_grid_mode: "native"`, each row keeps its own min/max energy bounds as `data.energy`; rows that do not already have `num_energy_points` samples are resampled within their own bounds, so rows do not need to share the same min/max energy.
+
+By default preprocessing also skips rows whose relative-energy grid does not include `0 eV`, since those spectra do not contain the stored `E0` reference after shifting.
 
 Spectrum normalization is configurable:
 
@@ -100,13 +102,13 @@ The current script writes `xanes_data_test.db` inside `--output_path`.
 
 ## Build A Dataset From Materials Project XAS
 
-The MP assembly script queries the Materials Project XAS endpoint and writes the same ASE DB structure used by the FDMNES path. It stores the unnormalized spectrum in `row.data["xanes"]`, tags absorber atoms, and stores tabulated absolute edge energy in `E0`.
+The MP assembly script writes the same ASE DB structure used by the FDMNES path. It stores the unnormalized relative spectrum in `row.data["xanes"]`, tags absorber atoms, and stores the dataset-provided absolute reference in `E0`.
 
 ```bash
 python src/data/assemble_mp_dataset.py --api_key YOUR_MP_API_KEY --output_path /path/to/output_dir --db_name mp_xanes_data.db --edge K --spectrum_type XANES
 ```
 
-For the full Figshare archive from the MP paper, read the local JSON/TGZ directly instead of using the API. This is the preferred path for the published database because the JSON already contains `mp_id`, `xas_id`, `structure`, `edge`, `absorbing_atom`, and the full `(100, 6)` spectrum table. The script stores column 1 as the native relative-energy grid, column 3 as the absorption target, and `E0 = median(absolute_energy - relative_energy)` with `e0_source="mp_feff_fermi"`. The ASE DB row also stores `edge`, `absorbing_element`, `absorbing_atom`, and atom tags marking the absorber site or sites:
+For the full Figshare archive from the MP paper, read the local JSON/TGZ directly instead of using the API. This is the preferred path for the published database because the JSON already contains `mp_id`, `xas_id`, `structure`, `edge`, `absorbing_atom`, and the full `(100, 6)` spectrum table. The script stores column 1 as the native relative-energy grid, column 3 as the absorption target, and `E0 = median(absolute_energy - relative_energy)`. The ASE DB row also stores `edge`, `absorbing_element`, `absorbing_atom`, and atom tags marking the absorber site or sites:
 
 ```bash
 python src/data/assemble_mp_dataset.py --input_json /path/to/xas.json.tgz --output_path /path/to/output_dir --db_name mp_xanes_data.db --edge K --spectrum_type XANES
@@ -119,7 +121,7 @@ Useful options:
 - `--chunk_size 1000` controls MP API pagination size.
 - If `absorbing_index` is absent in the MP record, all atoms with the absorbing element are tagged. This keeps averaged MP spectra as multi-absorber training examples.
 
-For local Figshare records, the native relative-energy column is used directly. For API-style records that only provide `x`/`y` arrays, the MP script falls back to `xraydb` tabulated edge energies for `E0`, requires that `E0` falls inside the raw MP energy range, and saves an edge-referenced spectrum axis in the ASE DB. Spectra that do not contain the tabulated edge are skipped during assembly.
+For local Figshare records, the native relative-energy column is used directly. Records that only provide `x`/`y` arrays without an explicit relative-energy axis are skipped, because the code does not construct training grids from external edge references.
 
 ## Preprocess Graphs
 
@@ -129,7 +131,7 @@ Training can build the PyG cache automatically, but explicit preprocessing is re
 python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root processed --dataset_backend on_disk --rmax 5.0 --emin -22.0 --emax 56.0 --num_energy_points 100 --energy_grid_mode native --spectrum_normalization robust_local --preprocess
 ```
 
-The cache is written under `<root>/processed/`. For `dataset_backend: "on_disk"`, point training at the same `data.root`; `data.processed_path` is only for legacy in-memory `.pt` caches. In native-grid mode, `emin` and `emax` are still used by the model to initialize the Gaussian basis range, but they are not used to filter or interpolate the dataset.
+The cache is written under `<root>/processed/`. For `dataset_backend: "on_disk"`, point training at the same `data.root`; `data.processed_path` is only for legacy in-memory `.pt` caches. In native-grid mode, `emin` and `emax` are still used by the model to initialize the Gaussian basis range, but they are not used to filter the dataset or define a shared interpolation grid.
 
 ## Train
 
@@ -146,6 +148,7 @@ data:
   energy_grid_mode: "native"
   spectrum_normalization: "robust_local"
   e0_filter_range: null
+  require_e0_in_grid: true
   preprocess: false
 ```
 
@@ -157,11 +160,11 @@ For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and
 python tests/test_mp_db_normalization.py --db /path/to/mp_xanes_data.db --max_rows 1000
 ```
 
-The default model does not train an E0 prediction head:
+The default model trains an E0 prediction head:
 
 ```yaml
 model:
-  pred_E0: false
+  pred_E0: true
 ```
 
 Single-process training:
@@ -180,7 +183,7 @@ Notes:
 
 - `src/train.py` currently accepts a config file path through `--config`; ordinary Hydra CLI overrides are not wired through this wrapper.
 - With `data.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared relative-energy grid used for training.
-- With `data.energy_grid_mode: "native"`, `model.num_energy_points` defines the expected row length, while `model.emin` and `model.emax` define the Gaussian basis initialization/readout range.
+- With `data.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while `model.emin` and `model.emax` define the Gaussian basis initialization/readout range.
 - `training.save_path` defaults to `best_model.pt`.
 - `training.log_path` defaults to `training.log`.
 - `training.num_val_samples` controls the validation plot generated after training.
@@ -195,10 +198,12 @@ Inference behavior is controlled by the `inference` block saved in the checkpoin
 ```yaml
 inference:
   energy_axis: "absolute" # "relative" or "absolute"
-  e0_source: "tabulated"  # "tabulated" or "predicted"
+  e0_source: "predicted"  # "predicted" or "stored"
 ```
 
-The default is to train and evaluate spectra on the relative-energy grid, then plot or save inference outputs on an absolute-energy axis by adding tabulated `E0`. If `energy_axis: "relative"`, outputs stay on the model grid. If `e0_source: "predicted"` is requested but `model.pred_E0` is false, the code leaves the axis relative because no predicted E0 exists.
+By default, absolute-axis inference uses the model-predicted `E0`. For DB inference, set `e0_source: "stored"` to use the attached row `E0`. The inference config accepts only `"predicted"` or `"stored"`. If `"stored"` is requested and the sample has no row `E0`, inference raises and asks you to use a checkpoint trained with `model.pred_E0: true` or switch to a relative energy axis.
+
+For standalone structure inference there is no stored row `E0`, so absolute-axis inference requires `model.pred_E0: true`. If the checkpoint does not provide predicted `E0`, inference raises instead of falling back to external edge references. If `energy_axis: "relative"`, outputs stay on the model grid.
 
 The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. Database inference uses that value when normalizing target spectra for comparison plots, so a model trained with `edge_step` is compared against edge-step-normalized targets and a model trained with `robust_local` is compared against robust-local-normalized targets.
 
@@ -265,4 +270,4 @@ L = MSE(y_pred, y_true)
   + lambda_e0   * L1(E0_pred, E0_true)
 ```
 
-`pred_E0` is disabled by default. For the current MP/FDMNES workflow, `E0` is primarily metadata used to recover absolute plot axes from relative spectra.
+`pred_E0` is enabled by default so standalone structures can be placed on an absolute energy axis without using external edge references. DB inference can still use attached `E0` values by setting `inference.e0_source: "stored"`.

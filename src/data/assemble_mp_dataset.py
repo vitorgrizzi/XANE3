@@ -87,7 +87,6 @@ def save_to_database(dataset_items, db_path, db_name="mp_xanes_data.db"):
                     "absorber_z": z_abs,
                     "n_atoms": len(atoms),
                     "E0": e0_val,
-                    "e0_source": item.get("E0_source", "unknown"),
                 },
             )
             count += 1
@@ -134,46 +133,6 @@ def clean_spectrum_arrays(x_values, y_values):
     return x_arr, y_arr
 
 
-def normalize_edge_label(edge):
-    edge = str(edge).upper().replace("-", "").replace("_", "")
-    if edge in {"L23", "L2,3"}:
-        raise ValueError("L2,3 edge has no single tabulated edge energy")
-    return edge
-
-
-def tabulated_edge_energy(absorbing_element, edge):
-    try:
-        import xraydb
-    except ImportError as exc:
-        raise RuntimeError(
-            "xraydb is required for tabulated X-ray edge energies. "
-            "Install it with `pip install xraydb` or update requirements.txt."
-        ) from exc
-
-    edge_label = normalize_edge_label(edge)
-    edge_data = xraydb.xray_edge(absorbing_element, edge_label)
-    if edge_data is None:
-        raise ValueError(
-            f"no tabulated {edge_label} edge energy for {absorbing_element}"
-        )
-
-    return float(edge_data.energy)
-
-
-def edge_reference_spectrum(x_arr, y_arr, absorbing_element, edge):
-    """Shift the spectrum so that the edge energy is at 0"""
-    e0_val = tabulated_edge_energy(absorbing_element, edge)
-    if not (x_arr.min() <= e0_val <= x_arr.max()):
-        raise ValueError(
-            "tabulated edge is outside the MP absolute spectrum energy range; "
-            f"x_range=({x_arr.min():.3f}, "
-            f"{x_arr.max():.3f}), E0={e0_val:.3f}"
-        )
-
-    rel_x = x_arr - e0_val
-    return np.column_stack([rel_x, y_arr]), e0_val, "xraydb_tabulated"
-
-
 def extract_spectrum_table(table):
     arr = np.asarray(table, dtype=float)
     if arr.ndim != 2:
@@ -203,10 +162,10 @@ def extract_spectrum_table(table):
     e0_values = abs_e - rel_e
     e0_val = float(np.nanmedian(e0_values))
     x_arr, y_arr = clean_spectrum_arrays(rel_e, mu)
-    return np.column_stack([x_arr, y_arr]), e0_val, "mp_feff_fermi"
+    return np.column_stack([x_arr, y_arr]), e0_val
 
 
-def extract_spectrum(xas_doc, absorbing_element=None):
+def extract_spectrum(xas_doc):
     spectrum_doc = parse_json_like(get_value(xas_doc, "spectrum"), "spectrum")
     if isinstance(spectrum_doc, (list, tuple, np.ndarray)):
         return extract_spectrum_table(spectrum_doc)
@@ -217,17 +176,14 @@ def extract_spectrum(xas_doc, absorbing_element=None):
     if isinstance(table, (list, tuple, np.ndarray)):
         return extract_spectrum_table(table)
 
-    x_values = get_value(spectrum_doc, "x", get_value(xas_doc, "x"))
-    y_values = get_value(spectrum_doc, "y", get_value(xas_doc, "y"))
+    if get_value(spectrum_doc, "x", get_value(xas_doc, "x")) is not None:
+        raise ValueError(
+            "spectrum provides only x/y arrays; refusing to construct a relative "
+            "grid from external edge references. Provide the full MP (N, 6) table "
+            "or another spectrum format with explicit relative energies."
+        )
 
-    if x_values is None or y_values is None:
-        raise ValueError("missing spectrum x/y arrays")
-
-    x_arr, y_arr = clean_spectrum_arrays(x_values, y_values)
-    if absorbing_element is None:
-        absorbing_element = get_absorbing_element(xas_doc)
-    edge = get_edge(xas_doc)
-    return edge_reference_spectrum(x_arr, y_arr, absorbing_element, edge)
+    raise ValueError("missing full spectrum table with explicit relative energies")
 
 
 def get_absorbing_element(xas_doc, structure=None):
@@ -544,9 +500,7 @@ def iter_dataset_items(xas_docs, fallback_structures, edge=None, spectrum_type=N
                 continue
 
             doc_edge = get_edge(xas_doc)
-            spectrum, e0_val, e0_source = extract_spectrum(
-                xas_doc, absorbing_element=absorbing_element
-            )
+            spectrum, e0_val = extract_spectrum(xas_doc)
             absorbing_indices = get_absorbing_indices(xas_doc)
 
             atoms = AseAtomsAdaptor.get_atoms(structure)
@@ -558,7 +512,6 @@ def iter_dataset_items(xas_docs, fallback_structures, edge=None, spectrum_type=N
                 "spectrum": spectrum,
                 "source": spectrum_source_id(xas_doc),
                 "E0": e0_val,
-                "E0_source": e0_source,
                 "Z_abs": z_abs,
                 "edge": doc_edge,
                 "absorbing_element": absorbing_element,
