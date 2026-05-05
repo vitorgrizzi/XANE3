@@ -102,6 +102,32 @@ def test_native_prediction_grid_accepts_explicit_grid_without_target():
     assert np.allclose(grid, np.linspace(-5.0, 35.0, 5))
 
 
+def test_explicit_grid_can_use_energy_step():
+    grid = build_explicit_energy_grid(-5.0, 35.0, energy_step=10.0)
+
+    assert grid.shape == (5,)
+    assert np.allclose(grid, np.array([-5.0, 5.0, 15.0, 25.0, 35.0]))
+
+
+def test_explicit_grid_rejects_energy_step_without_bounds():
+    _assert_raises_contains(
+        lambda: build_explicit_energy_grid(None, None, energy_step=0.5),
+        "--de requires --emin and --emax",
+    )
+
+
+def test_explicit_grid_rejects_num_points_and_energy_step_together():
+    _assert_raises_contains(
+        lambda: build_explicit_energy_grid(
+            -5.0,
+            35.0,
+            num_energy_points=100,
+            energy_step=0.5,
+        ),
+        "Use either --num_energy_points or --de",
+    )
+
+
 def test_explicit_grid_must_stay_within_checkpoint_bounds():
     _assert_raises_contains(
         lambda: build_explicit_energy_grid(
@@ -122,4 +148,7 @@ if __name__ == "__main__":
     test_native_prediction_grid_uses_stored_target_grid()
     test_native_prediction_grid_requires_explicit_grid_without_target()
     test_native_prediction_grid_accepts_explicit_grid_without_target()
+    test_explicit_grid_can_use_energy_step()
+    test_explicit_grid_rejects_energy_step_without_bounds()
+    test_explicit_grid_rejects_num_points_and_energy_step_together()
     test_explicit_grid_must_stay_within_checkpoint_bounds()

@@ -181,16 +181,20 @@ def _format_energy_bounds(bounds):
 def build_explicit_energy_grid(
     emin,
     emax,
-    num_energy_points,
+    num_energy_points=None,
+    energy_step=None,
+    default_num_energy_points=None,
     allowed_bounds=None,
 ):
     """Build a user-requested relative inference grid, or return None."""
     if emin is None and emax is None:
+        if energy_step is not None:
+            raise ValueError("--de requires --emin and --emax to define the inference interval.")
         return None
     if emin is None or emax is None:
         raise ValueError("Both --emin and --emax are required to define an inference grid.")
-    if num_energy_points < 2:
-        raise ValueError("--num_energy_points must be at least 2.")
+    if num_energy_points is not None and energy_step is not None:
+        raise ValueError("Use either --num_energy_points or --de, not both.")
     emin = float(emin)
     emax = float(emax)
     if emin >= emax:
@@ -204,6 +208,19 @@ def build_explicit_energy_grid(
                 f"{_format_energy_bounds((allowed_emin, allowed_emax))}. "
                 "Choose --emin and --emax inside the configured model.emin/model.emax range."
             )
+    if energy_step is not None:
+        energy_step = float(energy_step)
+        if energy_step <= 0.0:
+            raise ValueError("--de must be positive.")
+        num_energy_points = int(round((emax - emin) / energy_step)) + 1
+    elif num_energy_points is None:
+        num_energy_points = default_num_energy_points
+
+    if num_energy_points is None:
+        raise ValueError("Either --num_energy_points, --de, or a checkpoint default point count is required.")
+    num_energy_points = int(num_energy_points)
+    if num_energy_points < 2:
+        raise ValueError("--num_energy_points must be at least 2.")
     return np.linspace(emin, emax, int(num_energy_points), dtype=float)
 
 
@@ -244,7 +261,7 @@ def prediction_grid_for_sample(
     raise ValueError(
         f"Checkpoint was trained with data.energy_grid_mode='native', but {sample_label} "
         "does not carry a stored energy grid. Pass --emin and --emax "
-        "(optionally --num_energy_points) to choose the inference relative grid"
+        "(optionally --de or --num_energy_points) to choose the inference relative grid"
         + (
             f" within the checkpoint energy span {_format_energy_bounds(allowed_bounds)}."
             if allowed_bounds is not None
@@ -351,6 +368,7 @@ def main():
     parser.add_argument("--emin", type=float, help="Minimum relative energy for an explicit inference grid")
     parser.add_argument("--emax", type=float, help="Maximum relative energy for an explicit inference grid")
     parser.add_argument("--num_energy_points", type=int, help="Number of points for the inference grid")
+    parser.add_argument("--de", "--dE", dest="energy_step", type=float, help="Approximate energy spacing in eV for the inference grid")
     
     args = parser.parse_args()
     
@@ -365,21 +383,28 @@ def main():
     
     # Configuration aliases
     r_max = data_config['r_max']
+    default_num_e_points = model_config['num_energy_points']
     num_e_points = (
         args.num_energy_points
         if args.num_energy_points is not None
-        else model_config['num_energy_points']
+        else default_num_e_points
     )
+    if num_e_points < 2:
+        parser.error("--num_energy_points must be at least 2.")
     checkpoint_energy_bounds = (model_config['emin'], model_config['emax'])
     try:
         explicit_energy_grid = build_explicit_energy_grid(
             args.emin,
             args.emax,
-            num_e_points,
+            num_energy_points=args.num_energy_points,
+            energy_step=args.energy_step,
+            default_num_energy_points=default_num_e_points,
             allowed_bounds=checkpoint_energy_bounds,
         )
     except ValueError as exc:
         parser.error(str(exc))
+    if explicit_energy_grid is not None:
+        num_e_points = len(explicit_energy_grid)
 
     # CASE 1: Single structure file
     if args.structure:
