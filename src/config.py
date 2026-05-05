@@ -33,6 +33,8 @@ class TrainingConfig:
     lambda_grad: float = 0.5
     patience: int = 15
     grad_clip: float = 5.0
+    mixed_precision: str = "bf16"
+    allow_tf32: bool = True
     save_path: Optional[str] = "best_model.pt"
     device: Optional[str] = None  # auto-detect if None
 
@@ -81,6 +83,8 @@ def build_from_configs(model_cfg: ModelConfig, train_cfg: TrainingConfig):
         'device': train_cfg.get_device(),
         'patience': train_cfg.patience,
         'grad_clip': train_cfg.grad_clip,
+        'mixed_precision': train_cfg.mixed_precision,
+        'allow_tf32': train_cfg.allow_tf32,
     }
 
     return model, criterion, config

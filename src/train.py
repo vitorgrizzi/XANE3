@@ -14,6 +14,31 @@ from src.data.dataset import build_xanes_dataset
 from src.visualization import generate_validation_plots
 
 
+def normalize_mixed_precision(value):
+    """Return an Accelerate-compatible mixed precision mode."""
+    if value is None:
+        return "no"
+
+    mode = str(value).lower()
+    aliases = {"none": "no", "false": "no", "off": "no", "0": "no"}
+    mode = aliases.get(mode, mode)
+    valid_modes = {"no", "fp16", "bf16"}
+    if mode not in valid_modes:
+        raise ValueError(
+            f"training.mixed_precision must be one of {sorted(valid_modes)}, got {value!r}"
+        )
+    return mode
+
+
+def configure_torch_backends(allow_tf32):
+    """Apply process-wide CUDA backend flags controlled by the training config."""
+    allow_tf32 = bool(allow_tf32)
+    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+        torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.allow_tf32 = allow_tf32
+    return allow_tf32
+
 
 def get_gpu_memory():
     if torch.cuda.is_available():
@@ -176,6 +201,8 @@ def run_training(model, train_loader, val_loader, config, accelerator, model_con
                 f.write(f"Learning Rate: {config['lr']}\n")
                 f.write(f"Max Epochs: {config['epochs']}\n")
                 f.write(f"Patience: {config['patience']}\n")
+                f.write(f"Mixed Precision: {config.get('mixed_precision', 'no')}\n")
+                f.write(f"Allow TF32: {config.get('allow_tf32', False)}\n")
                 f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
                 f.write("-" * 40 + "\n")
@@ -298,7 +325,9 @@ def run_training(model, train_loader, val_loader, config, accelerator, model_con
 
 
 def main(cfg: DictConfig):
-    accelerator = Accelerator()
+    mixed_precision = normalize_mixed_precision(cfg.training.get('mixed_precision', 'no'))
+    allow_tf32 = configure_torch_backends(cfg.training.get('allow_tf32', True))
+    accelerator = Accelerator(mixed_precision=mixed_precision)
     
     if accelerator.is_main_process:
         print(OmegaConf.to_yaml(cfg))
@@ -320,6 +349,8 @@ def main(cfg: DictConfig):
     device = accelerator.device
     if accelerator.is_main_process:
         print(f"Using device: {device}")
+        print(f"Mixed precision: {mixed_precision}")
+        print(f"Allow TF32: {allow_tf32}")
 
     # 3. Data Loading
     root_path = hydra.utils.to_absolute_path(cfg.data.root)
@@ -411,7 +442,9 @@ def main(cfg: DictConfig):
         'lambda_lap': cfg.training.get('lambda_lap', 0.0),
         'use_loss_annealing': cfg.training.get('use_loss_annealing', False),
         'warmup_epochs': cfg.training.get('warmup_epochs', 0),
-        'fade_epochs': cfg.training.get('fade_epochs', 1)
+        'fade_epochs': cfg.training.get('fade_epochs', 1),
+        'mixed_precision': mixed_precision,
+        'allow_tf32': allow_tf32,
     }
     
     # Run Training

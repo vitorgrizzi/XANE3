@@ -34,6 +34,8 @@ training:
   fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties
   patience: 15 # number of epochs to wait for improvement before stopping
   grad_clip: 5.0 # gradient clipping value
+  mixed_precision: "bf16" # Accelerate mixed precision mode: "no", "fp16", or "bf16"
+  allow_tf32: true # allow TensorFloat-32 CUDA matmul/cuDNN kernels for fp32 ops
   save_path: "best_model.pt" # path to save the best model
   load_path: null # path to load the model from
   log_path: "training.log" # path to save the training log

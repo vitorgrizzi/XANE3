@@ -167,6 +167,14 @@ model:
   pred_E0: true
 ```
 
+On A100-class GPUs, the default training config uses BF16 mixed precision and allows TF32 kernels for remaining fp32 CUDA matmul/cuDNN operations:
+
+```yaml
+training:
+  mixed_precision: "bf16" # use "no" for full fp32 or "fp16" for fp16 AMP
+  allow_tf32: true
+```
+
 Single-process training:
 
 ```bash
@@ -187,6 +195,7 @@ Notes:
 - `training.save_path` defaults to `best_model.pt`.
 - `training.log_path` defaults to `training.log`.
 - `training.num_val_samples` controls the validation plot generated after training.
+- `training.mixed_precision` is passed to Hugging Face Accelerate; `training.allow_tf32` sets PyTorch's process-wide CUDA TF32 backend flags.
 - W&B is disabled by default with `wandb.mode: "disabled"`.
 - `Accelerator` handles device placement, distributed data loading, gradient synchronization, metric reduction, and main-process checkpoint/plot writing.
 - For full MP-scale training, use `dataset_backend: "on_disk"` and preprocess once before launching multiple GPU processes. Use `dataset_backend: "in_memory"` only for small datasets or existing `.pt` graph caches.
