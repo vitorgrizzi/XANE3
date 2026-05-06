@@ -25,7 +25,7 @@ training:
   lr: 1e-3 # learning rate
   batch_size: 12 # batch size
   epochs: 200 # number of epochs, used when number_of_steps is null
-  number_of_steps: null # optional optimizer-step budget; when set, training stops by steps instead of epochs
+  number_of_steps: 50000 # optional optimizer-step budget; when set, training stops by steps instead of epochs
   weight_decay: 0.01 # weight decay
   lambda_grad: 11.0 # regularization factor for the gradient matching loss
   lambda_lap: 8.0 # regularization factor for the laplacian (2nd deriv) loss
@@ -33,8 +33,8 @@ training:
   use_loss_annealing: true # gradually turn on laplacian/derivative losses
   warmup_epochs: 20 # number of epochs to train with pure MSE loss when training by epochs
   fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties when training by epochs
-  warmup_steps: null # optional pure-MSE optimizer steps when number_of_steps is set; defaults to warmup_epochs * steps_per_epoch
-  fade_steps: null # optional ramp optimizer steps when number_of_steps is set; defaults to fade_epochs * steps_per_epoch
+  warmup_steps: 5000 # optional pure-MSE optimizer steps when number_of_steps is set; defaults to warmup_epochs * steps_per_epoch
+  fade_steps: 5000 # optional ramp optimizer steps when number_of_steps is set; defaults to fade_epochs * steps_per_epoch
   patience: 15 # number of validation rounds to wait for improvement before stopping
   grad_clip: 5.0 # gradient clipping value
   mixed_precision: "bf16" # Accelerate mixed precision mode: "no", "fp16", or "bf16"

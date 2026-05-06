@@ -123,13 +123,18 @@ class XANES_E3GNN(nn.Module):
             n_basis=num_basis, emin=emin, emax=emax, scales_ratios=basis_scales, global_bg=global_bg
         )
         
-    def forward(self, data):
+    def forward(self, data, energy_grid=None, return_spectra=False):
         """
         Args:
             data: PyG Data object with pos, z, edge_index, edge_shift,
                   batch, absorber_mask.  ``edge_shift`` carries the
                   Cartesian PBC displacement so that the true edge
                   vector is ``pos[dst] - pos[src] + edge_shift``.
+            energy_grid: Optional energy grid used when ``return_spectra`` is True.
+            return_spectra: If True, return reconstructed spectra instead of
+                  Gaussian basis coefficients. This keeps distributed training
+                  on the DDP ``forward`` path instead of calling custom methods
+                  on the wrapped module.
         """
         # Fallback for data.z vs data.x
         if hasattr(data, 'z') and data.z is not None:
@@ -224,11 +229,12 @@ class XANES_E3GNN(nn.Module):
             z_readout_e0 = z_readout.detach()
             e0 = self.e0_readout(z_readout_e0)
             
-        return coeffs, e0
-    
-    def predict_spectra(self, data, energy_grid=None):
-        coeffs, e0 = self.forward(data) # coeffs: [n_graphs_in_batch, n_basis], e0: [n_graphs_in_batch, 1]
+        if return_spectra:
+            return self._spectra_from_coeffs(coeffs, data, energy_grid), e0
 
+        return coeffs, e0
+
+    def _spectra_from_coeffs(self, coeffs, data, energy_grid=None):
         if energy_grid is None:
             energy_grid = getattr(data, "energy", None)
         if energy_grid is None:
@@ -252,5 +258,10 @@ class XANES_E3GNN(nn.Module):
             raise ValueError(
                 f"energy_grid must have shape [N_E] or [B, N_E], got {tuple(energy_grid.shape)}"
             )
-        
+
+        return spectra
+
+    def predict_spectra(self, data, energy_grid=None):
+        coeffs, e0 = self.forward(data) # coeffs: [n_graphs_in_batch, n_basis], e0: [n_graphs_in_batch, 1]
+        spectra = self._spectra_from_coeffs(coeffs, data, energy_grid)
         return spectra, e0

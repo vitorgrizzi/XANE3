@@ -184,7 +184,7 @@ def validate(model, loader, criterion, device, energy_grid, accelerator):
         for data in loader:
             data = data.to(device)
             batch_energy_grid = resolve_batch_energy_grid(data, energy_grid)
-            spectra_pred, e0_pred = model.predict_spectra(data, batch_energy_grid)
+            spectra_pred, e0_pred = model(data, batch_energy_grid, return_spectra=True)
             loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, batch_energy_grid, e0_pred, data.E0.view(-1, 1))
             n_graphs = data.num_graphs
             total_loss += loss.item() * n_graphs
@@ -330,7 +330,7 @@ def train_epoch(
         optimizer.zero_grad() # erases gradients from previous step (pytorch accumulates gradients by default)
 
         batch_energy_grid = resolve_batch_energy_grid(batch_data, energy_grid)
-        spectra_pred, e0_pred = model.predict_spectra(batch_data, batch_energy_grid)
+        spectra_pred, e0_pred = model(batch_data, batch_energy_grid, return_spectra=True)
         loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, batch_energy_grid, e0_pred, batch_data.E0.view(-1, 1))
         
         # Backpropagate loss through computational graph to fill .grad attribute of model parameter tensors
