@@ -1,9 +1,19 @@
 """
 Create fixed index splits for large XANES on-disk graph caches.
 
+The dataset is stratified by absorber element, number of atoms, and edge energy.
+If a group/stratum has fewer than ``min_stratum_size`` samples, it is merged with
+the next-larger stratum by Z absorber label only.
+
 The script writes text files containing one graph index per line. Training can
 reuse the full on-disk PyG cache while selecting small/medium train subsets and
 two fixed validation subsets through ``configs/config.yaml``.
+
+The splits are saved to the output directory as:
+- train_small.txt (default: 50k graphs)
+- train_medium.txt (default: 150k graphs)
+- val_tune.txt (default: 40k graphs)
+- val_final.txt (default: 40k graphs)
 """
 import argparse
 import os

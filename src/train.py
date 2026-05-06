@@ -1,5 +1,6 @@
 import os
 import time
+import math
 import hydra
 from omegaconf import DictConfig, OmegaConf
 import torch
@@ -10,7 +11,7 @@ import wandb
 from accelerate import Accelerator
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
-from src.data.dataset import build_xanes_dataset
+from src.data.dataset import build_xanes_dataset, xanes_processed_file_name
 from src.visualization import generate_validation_plots
 
 
@@ -133,6 +134,43 @@ def resolve_split_paths(data_config):
     return resolved
 
 
+def resolve_on_disk_graph_cache_path(graph_cache_path, root_path, db_path, cfg):
+    graph_cache_path = hydra.utils.to_absolute_path(graph_cache_path)
+    if db_path is not None:
+        raise ValueError(
+            "data.db_path is for the raw ASE database and must be null when "
+            "data.graph_cache_path points directly to a processed graph cache."
+        )
+    if not os.path.exists(graph_cache_path):
+        raise FileNotFoundError(f"Processed graph cache not found: {graph_cache_path}")
+
+    processed_dir = os.path.dirname(graph_cache_path)
+    if os.path.basename(processed_dir) != "processed":
+        raise ValueError(
+            "data.graph_cache_path must point to a file inside the dataset "
+            f"processed/ directory, got: {graph_cache_path}"
+        )
+
+    expected_name = xanes_processed_file_name(
+        dataset_backend="on_disk",
+        r_max=cfg.data.r_max,
+        emin=cfg.model.emin,
+        emax=cfg.model.emax,
+        num_energy_points=cfg.model.num_energy_points,
+        spectrum_normalization=cfg.data.get("spectrum_normalization", "edge_step"),
+        energy_grid_mode=cfg.data.get("energy_grid_mode", "fixed"),
+        require_e0_in_grid=cfg.data.get("require_e0_in_grid", True),
+    )
+    if os.path.basename(graph_cache_path) != expected_name:
+        raise ValueError(
+            "data.graph_cache_path does not match the configured graph-cache "
+            f"parameters. Expected a file named {expected_name!r}, got "
+            f"{os.path.basename(graph_cache_path)!r}."
+        )
+
+    return os.path.dirname(processed_dir), None
+
+
 def validate(model, loader, criterion, device, energy_grid, accelerator):
     model.eval()
     total_loss = 0.0
@@ -172,7 +210,95 @@ def format_metric_line(label, metrics):
     )
 
 
-def train_epoch(model, loader, optimizer, criterion, device, energy_grid, accelerator, grad_clip=None):
+def parse_optional_positive_int(value, name):
+    if value is None:
+        return None
+    value = int(value)
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer when set, got {value}")
+    return value
+
+
+def resolve_step_annealing_config(config, steps_per_epoch):
+    warmup_steps = config.get("warmup_steps")
+    fade_steps = config.get("fade_steps")
+    if warmup_steps is None:
+        warmup_steps = int(config.get("warmup_epochs", 0)) * steps_per_epoch
+    else:
+        warmup_steps = int(warmup_steps)
+    if fade_steps is None:
+        fade_steps = int(config.get("fade_epochs", 1)) * steps_per_epoch
+    else:
+        fade_steps = int(fade_steps)
+    if warmup_steps < 0:
+        raise ValueError(f"training.warmup_steps must be >= 0, got {warmup_steps}")
+    if fade_steps < 0:
+        raise ValueError(f"training.fade_steps must be >= 0, got {fade_steps}")
+    return warmup_steps, fade_steps
+
+
+def apply_loss_annealing(criterion, config, epoch, global_step, steps_per_epoch, step_based):
+    max_lambda_grad = config.get('lambda_grad', 0.0)
+    max_lambda_lap = config.get('lambda_lap', 0.0)
+    if not config.get('use_loss_annealing', False):
+        criterion.lambda_grad = max_lambda_grad
+        criterion.lambda_lap = max_lambda_lap
+        return False
+
+    if step_based:
+        warmup_steps, fade_steps = resolve_step_annealing_config(config, steps_per_epoch)
+        if global_step < warmup_steps:
+            criterion.lambda_grad = 0.0
+            criterion.lambda_lap = 0.0
+            return True
+        if fade_steps > 0 and global_step < warmup_steps + fade_steps:
+            fade_progress = (global_step - warmup_steps) / fade_steps
+            criterion.lambda_grad = max_lambda_grad * fade_progress
+            criterion.lambda_lap = max_lambda_lap * fade_progress
+            return True
+        criterion.lambda_grad = max_lambda_grad
+        criterion.lambda_lap = max_lambda_lap
+        return False
+
+    warmup_epochs = config.get('warmup_epochs', 0)
+    fade_epochs = config.get('fade_epochs', 1)
+    if epoch < warmup_epochs:
+        criterion.lambda_grad = 0.0
+        criterion.lambda_lap = 0.0
+        return True
+    if fade_epochs > 0 and epoch < warmup_epochs + fade_epochs:
+        fade_progress = (epoch - warmup_epochs) / fade_epochs
+        criterion.lambda_grad = max_lambda_grad * fade_progress
+        criterion.lambda_lap = max_lambda_lap * fade_progress
+        return True
+    criterion.lambda_grad = max_lambda_grad
+    criterion.lambda_lap = max_lambda_lap
+    return False
+
+
+def is_annealing_complete(config, epoch, global_step, steps_per_epoch, step_based):
+    if not config.get('use_loss_annealing', False):
+        return True
+    if step_based:
+        warmup_steps, fade_steps = resolve_step_annealing_config(config, steps_per_epoch)
+        return global_step >= warmup_steps + fade_steps
+    return epoch >= config.get('warmup_epochs', 0) + config.get('fade_epochs', 1)
+
+
+def train_epoch(
+    model,
+    loader,
+    optimizer,
+    criterion,
+    device,
+    energy_grid,
+    accelerator,
+    config,
+    epoch,
+    global_step,
+    steps_per_epoch,
+    max_steps=None,
+):
     model.train()
     total_loss = 0.0
     total_mse = 0.0
@@ -180,12 +306,26 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, accele
     total_lap = 0.0
     total_e0 = 0.0
     total_graphs = 0
+    steps_ran = 0
+    grad_clip = config.get('grad_clip')
     
     # Reset GPU memory stats to measure peak memory usage during current epoch only
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
         
     for batch_data in tqdm(loader, desc="Training", leave=False, disable=not accelerator.is_main_process):
+        if max_steps is not None and global_step >= max_steps:
+            break
+
+        apply_loss_annealing(
+            criterion,
+            config,
+            epoch=epoch,
+            global_step=global_step,
+            steps_per_epoch=steps_per_epoch,
+            step_based=max_steps is not None,
+        )
+
         batch_data = batch_data.to(device)
         optimizer.zero_grad() # erases gradients from previous step (pytorch accumulates gradients by default)
 
@@ -212,13 +352,23 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, accele
         total_lap += lap_loss.item() * n_graphs
         total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
         total_graphs += n_graphs
+        global_step += 1
+        steps_ran += 1
         
     metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_graphs], device=device)
     metrics = accelerator.reduce(metrics, reduction="sum")
     
     n = metrics[5].item()
     if n == 0: n = 1
-    return metrics[0].item() / n, metrics[1].item() / n, metrics[2].item() / n, metrics[3].item() / n, metrics[4].item() / n
+    return (
+        metrics[0].item() / n,
+        metrics[1].item() / n,
+        metrics[2].item() / n,
+        metrics[3].item() / n,
+        metrics[4].item() / n,
+        global_step,
+        steps_ran,
+    )
 
 
 def run_training(
@@ -239,7 +389,7 @@ def run_training(
         model: XANES_E3GNN model.
         train_loader: DataLoader for training set.
         val_loader: DataLoader for validation set.
-        config: Dictionary or OmegaConf containing lr, epochs, criterion, energy_grid, etc.
+        config: Dictionary or OmegaConf containing lr, epochs/steps, criterion, energy_grid, etc.
         accelerator: HuggingFace Accelerator instance.
         model_config: Dictionary containing model hyperparameters for self-contained checkpoints.
     """
@@ -261,6 +411,7 @@ def run_training(
     best_val_loss = float('inf')
     epochs_without_improvement = 0
     start_epoch = 0
+    global_step = 0
     save_path = config.get('save_path')
     log_path = config.get('log_path')
     load_path = config.get('load_path')
@@ -280,9 +431,10 @@ def run_training(
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch']
+        global_step = checkpoint.get('global_step', 0)
         best_val_loss = checkpoint.get('best_val_loss', float('inf'))
         if accelerator.is_main_process:
-            print(f"Resuming training from epoch {start_epoch + 1}")
+            print(f"Resuming training from epoch {start_epoch + 1}, step {global_step}")
 
     if final_val_loader is None:
         model, optimizer, train_loader, val_loader = accelerator.prepare(
@@ -293,6 +445,27 @@ def run_training(
             model, optimizer, train_loader, val_loader, final_val_loader
         )
 
+    steps_per_epoch = len(train_loader)
+    if steps_per_epoch <= 0:
+        raise ValueError("train_loader is empty")
+    max_steps = parse_optional_positive_int(
+        config.get('number_of_steps'), "training.number_of_steps"
+    )
+    step_based_training = max_steps is not None
+    if global_step == 0 and start_epoch > 0:
+        global_step = start_epoch * steps_per_epoch
+    if step_based_training:
+        remaining_steps = max(0, max_steps - global_step)
+        total_epochs = start_epoch + math.ceil(remaining_steps / steps_per_epoch)
+    else:
+        total_epochs = config['epochs']
+    resolved_warmup_steps = None
+    resolved_fade_steps = None
+    if step_based_training and config.get('use_loss_annealing', False):
+        resolved_warmup_steps, resolved_fade_steps = resolve_step_annealing_config(
+            config, steps_per_epoch
+        )
+
     # Initialize local text log file if starting fresh
     if accelerator.is_main_process:
         if log_path and start_epoch == 0:
@@ -301,6 +474,11 @@ def run_training(
                 f.write(f"Device: {device}\n")
                 f.write(f"Learning Rate: {config['lr']}\n")
                 f.write(f"Max Epochs: {config['epochs']}\n")
+                f.write(f"Max Steps: {max_steps if max_steps is not None else 'disabled'}\n")
+                f.write(f"Steps Per Epoch: {steps_per_epoch}\n")
+                if resolved_warmup_steps is not None:
+                    f.write(f"Warmup Steps: {resolved_warmup_steps}\n")
+                    f.write(f"Fade Steps: {resolved_fade_steps}\n")
                 f.write(f"Patience: {config['patience']}\n")
                 f.write(f"Mixed Precision: {config.get('mixed_precision', 'no')}\n")
                 f.write(f"Allow TF32: {config.get('allow_tf32', False)}\n")
@@ -310,62 +488,70 @@ def run_training(
                 f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
                 f.write("-" * 40 + "\n")
-                f.write(f"{'Epoch':<8} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0':<10} {'V E0':<10} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
-                f.write("-" * 170 + "\n")
+                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0':<10} {'V E0':<10} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+                f.write("-" * 182 + "\n")
         elif log_path and start_epoch > 0:
             with open(log_path, 'a') as f:
                 f.write(f"--- Resumed training from epoch {start_epoch + 1} ---\n")
 
-    # Get maximum configured penalty values
-    max_lambda_grad = config.get('lambda_grad', 0.0)
-    max_lambda_lap = config.get('lambda_lap', 0.0)
-    use_loss_annealing = config.get('use_loss_annealing', False)
-    warmup_epochs = config.get('warmup_epochs', 0)
-    fade_epochs = config.get('fade_epochs', 1)
+    annealing_complete_seen = is_annealing_complete(
+        config,
+        epoch=start_epoch,
+        global_step=global_step,
+        steps_per_epoch=steps_per_epoch,
+        step_based=step_based_training,
+    )
 
     # Training loop, each iteration is one epoch
-    for epoch in range(start_epoch, config['epochs']):
+    for epoch in range(start_epoch, total_epochs):
+        if max_steps is not None and global_step >= max_steps:
+            break
         epoch_start = time.time()
-        
-        # Loss Annealing Schedule
-        if use_loss_annealing:
-            if epoch < warmup_epochs:
-                # Force pure MSE during warmup
-                criterion.lambda_grad = 0.0
-                criterion.lambda_lap = 0.0
-            elif epoch < warmup_epochs + fade_epochs:
-                # Linearly ramp up penalties
-                fade_progress = (epoch - warmup_epochs) / fade_epochs
-                criterion.lambda_grad = max_lambda_grad * fade_progress
-                criterion.lambda_lap = max_lambda_lap * fade_progress
-            else:
-                # Target max penalties reached
-                criterion.lambda_grad = max_lambda_grad
-                criterion.lambda_lap = max_lambda_lap
-        else:
-             criterion.lambda_grad = max_lambda_grad
-             criterion.lambda_lap = max_lambda_lap
              
-        train_loss, train_mse, train_grad, train_lap, train_e0 = train_epoch(
-            model, train_loader, optimizer, criterion, device, energy_grid, accelerator, config.get('grad_clip')
+        train_loss, train_mse, train_grad, train_lap, train_e0, global_step, steps_ran = train_epoch(
+            model,
+            train_loader,
+            optimizer,
+            criterion,
+            device,
+            energy_grid,
+            accelerator,
+            config,
+            epoch=epoch,
+            global_step=global_step,
+            steps_per_epoch=steps_per_epoch,
+            max_steps=max_steps,
         ) 
+        if steps_ran == 0:
+            break
         val_loss, val_mse, val_grad, val_lap, val_e0 = validate(model, val_loader, criterion, device, energy_grid, accelerator)
         epoch_time_min = (time.time() - epoch_start) / 60
 
-        is_annealing_phase = use_loss_annealing and epoch < warmup_epochs + fade_epochs
-        
+        annealing_complete = is_annealing_complete(
+            config,
+            epoch=epoch,
+            global_step=global_step,
+            steps_per_epoch=steps_per_epoch,
+            step_based=step_based_training,
+        )
+        just_completed_annealing = (not annealing_complete_seen) and annealing_complete
+        if just_completed_annealing:
+            annealing_complete_seen = True
+
         # Reset best_val_loss at the first epoch of full integration 
         # so the shifted loss scale doesn't prevent future checkpointing
-        if use_loss_annealing and epoch == warmup_epochs + fade_epochs:
+        if just_completed_annealing:
             best_val_loss = float('inf')
+            epochs_without_improvement = 0
 
-        if not is_annealing_phase:
+        if annealing_complete:
             scheduler.step(val_loss) # Reduce LR if `val_loss` doesn't decrease
         current_lr = optimizer.param_groups[0]['lr']
         
         if accelerator.is_main_process:
+            step_text = f" | Step {global_step}/{max_steps}" if max_steps is not None else f" | Step {global_step}"
             print(
-                f"Epoch {epoch+1}/{config['epochs']} | "
+                f"Epoch {epoch+1}/{total_epochs}{step_text} | "
                 f"Train: {train_loss:.4f} | Val: {val_loss:.4f} | "
                 f"Time: {epoch_time_min:.2f}m | LR: {current_lr:.2e}"
             )
@@ -374,6 +560,8 @@ def run_training(
             if wandb.run is not None:
                 wandb.log({
                     "epoch": epoch,
+                    "global_step": global_step,
+                    "steps_ran": steps_ran,
                     "train_loss": train_loss,
                     "val_loss": val_loss,
                     "train_mse": train_mse,
@@ -396,7 +584,7 @@ def run_training(
                 gpu_mem = get_gpu_memory()
                 with open(log_path, 'a') as f:
                     f.write(
-                        f"{epoch+1:<8} {train_loss:<12.4f} {val_loss:<12.4f} "
+                        f"{epoch+1:<8} {global_step:<10} {train_loss:<12.4f} {val_loss:<12.4f} "
                         f"{train_mse:<12.4f} {val_mse:<12.4f} {train_grad:<12.4f} {val_grad:<12.4f} "
                         f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<10.4f} {val_e0:<10.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
                     )
@@ -410,6 +598,7 @@ def run_training(
                 state_dict = accelerator.get_state_dict(model)
                 torch.save({
                     'epoch': epoch + 1,
+                    'global_step': global_step,
                     'model_state_dict': state_dict,
                     'optimizer_state_dict': optimizer.state_dict(),
                     'scheduler_state_dict': scheduler.state_dict(),
@@ -420,7 +609,7 @@ def run_training(
                     'inference_config': inference_config,
                 }, save_path)
         else:
-            if not is_annealing_phase:
+            if annealing_complete:
                 epochs_without_improvement += 1
                 if epochs_without_improvement >= config['patience']:
                     if accelerator.is_main_process:
@@ -479,9 +668,16 @@ def main(cfg: DictConfig):
     root_path = hydra.utils.to_absolute_path(cfg.data.root)
     db_path = hydra.utils.to_absolute_path(cfg.data.get('db_path')) if cfg.data.get('db_path') else None
     proc_path = hydra.utils.to_absolute_path(cfg.data.get('processed_path')) if cfg.data.get('processed_path') else None
+    graph_cache_path = cfg.data.get('graph_cache_path')
     dataset_backend = cfg.data.get('dataset_backend', None)
     if dataset_backend is None:
-        dataset_backend = 'in_memory' if proc_path else 'on_disk'
+        dataset_backend = 'on_disk' if graph_cache_path else ('in_memory' if proc_path else 'on_disk')
+    if graph_cache_path:
+        if dataset_backend != 'on_disk':
+            raise ValueError("data.graph_cache_path is only supported with dataset_backend='on_disk'")
+        root_path, db_path = resolve_on_disk_graph_cache_path(
+            graph_cache_path, root_path, db_path, cfg
+        )
 
     dataset = build_xanes_dataset(
         dataset_backend=dataset_backend,
@@ -565,6 +761,7 @@ def main(cfg: DictConfig):
         'lr': cfg.training.lr,
         'batch_size': cfg.training.batch_size,
         'epochs': cfg.training.epochs,
+        'number_of_steps': cfg.training.get('number_of_steps'),
         'criterion': criterion,
         'energy_grid': energy_grid,
         'save_path': hydra.utils.to_absolute_path(cfg.training.save_path) if cfg.training.save_path else None,
@@ -579,6 +776,8 @@ def main(cfg: DictConfig):
         'use_loss_annealing': cfg.training.get('use_loss_annealing', False),
         'warmup_epochs': cfg.training.get('warmup_epochs', 0),
         'fade_epochs': cfg.training.get('fade_epochs', 1),
+        'warmup_steps': cfg.training.get('warmup_steps'),
+        'fade_steps': cfg.training.get('fade_steps'),
         'mixed_precision': mixed_precision,
         'allow_tf32': allow_tf32,
         'train_size': len(train_dataset),

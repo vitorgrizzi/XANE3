@@ -30,9 +30,12 @@ class TrainingConfig:
     lr: float = 1e-3
     batch_size: int = 4
     epochs: int = 100
+    number_of_steps: Optional[int] = None
     lambda_grad: float = 0.5
     patience: int = 15
     grad_clip: float = 5.0
+    warmup_steps: Optional[int] = None
+    fade_steps: Optional[int] = None
     mixed_precision: str = "bf16"
     allow_tf32: bool = True
     save_path: Optional[str] = "best_model.pt"
@@ -77,12 +80,15 @@ def build_from_configs(model_cfg: ModelConfig, train_cfg: TrainingConfig):
         'lr': train_cfg.lr,
         'batch_size': train_cfg.batch_size,
         'epochs': train_cfg.epochs,
+        'number_of_steps': train_cfg.number_of_steps,
         'criterion': criterion,
         'energy_grid': energy_grid,
         'save_path': train_cfg.save_path,
         'device': train_cfg.get_device(),
         'patience': train_cfg.patience,
         'grad_clip': train_cfg.grad_clip,
+        'warmup_steps': train_cfg.warmup_steps,
+        'fade_steps': train_cfg.fade_steps,
         'mixed_precision': train_cfg.mixed_precision,
         'allow_tf32': train_cfg.allow_tf32,
     }

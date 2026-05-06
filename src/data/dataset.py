@@ -78,6 +78,36 @@ def _xanes_cache_stem(
     )
 
 
+def xanes_processed_file_name(
+    *,
+    dataset_backend,
+    r_max,
+    emin,
+    emax,
+    num_energy_points,
+    spectrum_normalization,
+    energy_grid_mode="fixed",
+    require_e0_in_grid=True,
+):
+    stem = _xanes_cache_stem(
+        r_max,
+        emin,
+        emax,
+        num_energy_points,
+        spectrum_normalization,
+        energy_grid_mode,
+        require_e0_in_grid,
+    )
+    if dataset_backend == "on_disk":
+        return f"{stem}.db"
+    if dataset_backend == "in_memory":
+        return f"{stem}.pt"
+    raise ValueError(
+        "dataset_backend must be either 'on_disk' or 'in_memory', "
+        f"got {dataset_backend!r}"
+    )
+
+
 def _clean_raw_spectrum(raw_spectrum):
     arr = np.asarray(raw_spectrum, dtype=float)
     if arr.ndim != 2 or arr.shape[1] < 2:
@@ -389,17 +419,17 @@ class XANESDataset(InMemoryDataset):
     # ------------------------------------------------------------------
     @property
     def processed_file_names(self):
-        stem = _xanes_cache_stem(
-            self.r_max,
-            self.emin,
-            self.emax,
-            self.num_energy_points,
-            self.spectrum_normalization,
-            self.energy_grid_mode,
-            self.require_e0_in_grid,
-        )
         return [
-            f"{stem}.pt"
+            xanes_processed_file_name(
+                dataset_backend="in_memory",
+                r_max=self.r_max,
+                emin=self.emin,
+                emax=self.emax,
+                num_energy_points=self.num_energy_points,
+                spectrum_normalization=self.spectrum_normalization,
+                energy_grid_mode=self.energy_grid_mode,
+                require_e0_in_grid=self.require_e0_in_grid,
+            )
         ]
 
     def _spectrum_tensors(self, row):
@@ -580,17 +610,15 @@ class XANESOnDiskDataset(OnDiskDataset):
 
     @property
     def processed_file_names(self):
-        stem = _xanes_cache_stem(
-            self.r_max,
-            self.emin,
-            self.emax,
-            self.num_energy_points,
-            self.spectrum_normalization,
-            self.energy_grid_mode,
-            self.require_e0_in_grid,
-        )
-        return (
-            f"{stem}.db"
+        return xanes_processed_file_name(
+            dataset_backend="on_disk",
+            r_max=self.r_max,
+            emin=self.emin,
+            emax=self.emax,
+            num_energy_points=self.num_energy_points,
+            spectrum_normalization=self.spectrum_normalization,
+            energy_grid_mode=self.energy_grid_mode,
+            require_e0_in_grid=self.require_e0_in_grid,
         )
 
     def serialize(self, data: Data):

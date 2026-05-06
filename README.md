@@ -139,7 +139,8 @@ Edit `configs/config.yaml` so the data block points to either a database or a pr
 
 ```yaml
 data:
-  root: "processed"
+  root: "/path/to/graph_cache_root"
+  graph_cache_path: "/path/to/graph_cache_root/processed/data_rmax5.0_native_e180_robust_local_e0in.db"
   db_path: null
   dataset_backend: "on_disk"
   on_disk_backend: "sqlite"
@@ -152,7 +153,7 @@ data:
   preprocess: false
 ```
 
-After the on-disk cache exists, training only needs `data.root` plus the same graph parameters (`r_max`, energy grid mode, expected point count, and normalization). Keep `db_path: null` for distributed training unless you intentionally want training startup to build a missing cache.
+After the on-disk cache exists, training only needs `data.root` plus the same graph parameters (`r_max`, energy grid mode, expected point count, and normalization). You can also set `data.graph_cache_path` directly to the processed `.db`; the trainer infers `data.root` from that path and verifies that the filename matches the configured graph parameters. Keep `db_path: null` for distributed training unless you intentionally want training startup to build a missing cache from a raw ASE database.
 
 For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and choose a wider energy grid such as `[-30, 100]`. For MP data, inspect coverage first:
 
@@ -182,6 +183,8 @@ model:
   num_energy_points: 180
 
 data:
+  graph_cache_path: "/path/to/processed/data_rmax5.0_native_e180_robust_local_e0in.db"
+  db_path: null
   train_indices_path: "splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/train_small.txt"
   val_indices_path: "splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_tune.txt"
   final_val_indices_path: "splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_final.txt"
@@ -216,6 +219,7 @@ Notes:
 - `src/train.py` currently accepts a config file path through `--config`; ordinary Hydra CLI overrides are not wired through this wrapper.
 - With `data.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared relative-energy grid used for training.
 - With `data.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while `model.emin` and `model.emax` define the Gaussian basis initialization/readout range.
+- Set `training.number_of_steps` to stop by optimizer updates instead of full epochs. In step-based runs, loss annealing uses `training.warmup_steps` and `training.fade_steps` when set; otherwise it converts `warmup_epochs` and `fade_epochs` to steps using the prepared training loader length.
 - `training.save_path` defaults to `best_model.pt`.
 - `training.log_path` defaults to `training.log`.
 - `training.num_val_samples` controls the validation plot generated after training.

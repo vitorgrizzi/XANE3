@@ -24,15 +24,18 @@ model:
 training:
   lr: 1e-3 # learning rate
   batch_size: 12 # batch size
-  epochs: 200 # number of epochs
+  epochs: 200 # number of epochs, used when number_of_steps is null
+  number_of_steps: null # optional optimizer-step budget; when set, training stops by steps instead of epochs
   weight_decay: 0.01 # weight decay
   lambda_grad: 11.0 # regularization factor for the gradient matching loss
   lambda_lap: 8.0 # regularization factor for the laplacian (2nd deriv) loss
   lambda_e0: 0.01 # regularization factor for the E0 L1 loss
   use_loss_annealing: true # gradually turn on laplacian/derivative losses
-  warmup_epochs: 20 # number of epochs to train with pure MSE loss
-  fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties
-  patience: 15 # number of epochs to wait for improvement before stopping
+  warmup_epochs: 20 # number of epochs to train with pure MSE loss when training by epochs
+  fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties when training by epochs
+  warmup_steps: null # optional pure-MSE optimizer steps when number_of_steps is set; defaults to warmup_epochs * steps_per_epoch
+  fade_steps: null # optional ramp optimizer steps when number_of_steps is set; defaults to fade_epochs * steps_per_epoch
+  patience: 15 # number of validation rounds to wait for improvement before stopping
   grad_clip: 5.0 # gradient clipping value
   mixed_precision: "bf16" # Accelerate mixed precision mode: "no", "fp16", or "bf16"
   allow_tf32: true # allow TensorFloat-32 CUDA matmul/cuDNN kernels for fp32 ops
@@ -43,14 +46,15 @@ training:
 
 data:
   root: "/lcrc/globalscratch/vferreiragrizzi/gnn_xanes/" # root directory for the dataset
-  db_path: null # path to xanes_dataset.db (set via CLI or override)
+  db_path: null # raw ASE SQLite database used only to build a missing graph cache
+  graph_cache_path: null # optional direct path to processed/...db graph cache for on_disk training
   dataset_backend: "on_disk" # "on_disk" for large/distributed datasets, "in_memory" for small .pt caches
   on_disk_backend: "sqlite" # PyG OnDiskDataset backend
   processed_path: null # direct path to .pt file, only used with dataset_backend="in_memory"
   train_indices_path: null # optional text file with graph indices for the training subset
   val_indices_path: null # optional text file with graph indices evaluated after each epoch
   final_val_indices_path: null # optional text file evaluated once after training converges
-  num_workers: 0 # number of workers for data loading
+  num_workers: 1 # DataLoader worker processes per training process/GPU; 0 loads in the rank process
   split_seed: 42 # seed for fallback random train/validation split when no index files are given
   val_fraction: 0.2 # fallback validation fraction when no index files are given
   r_max: 5.0 # maximum radius
