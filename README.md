@@ -256,6 +256,27 @@ Single-process training:
 python src/train.py --config configs/config.yaml
 ```
 
+By default, each training launch creates a new run directory under the
+configured dataset root: `<data.root>/runs/run1/`, then `run2/`, `run3/`, and
+so on. If you prefer to create the run directory yourself, set it explicitly in
+the config:
+
+```yaml
+training:
+  run_dir: "/path/to/runs/run42"
+```
+
+Relative artifact paths in the `training` block are resolved inside the
+selected run directory, so the default outputs are:
+
+- `<run_dir>/best_model.pt`
+- `<run_dir>/training.log`
+- `<run_dir>/validation_plots/best_model_val_samples.png`
+- `<run_dir>/config.yaml`
+
+When W&B is enabled, its local files are also rooted in the current run
+directory.
+
 Multi-GPU training uses Accelerate:
 
 ```bash
@@ -272,6 +293,18 @@ The trainer reads `training.mixed_precision` and `training.allow_tf32` from the 
 
 On PBS, `select=1:ngpus=4` requests one node with four GPUs. In that case, use `--num_processes 4 --num_machines 1`. For two nodes with four GPUs per node, request `select=2:ngpus=4` and configure Accelerate for eight total processes across two machines.
 
+For PBS stdout/stderr, create the run directory before submission and either
+submit from that directory or pass it explicitly to PBS:
+
+```bash
+qsub -o /path/to/runs/run42/pbs.o -e /path/to/runs/run42/pbs.e train.pbs
+```
+
+The PBS path must be known before submission because `#PBS` directives are
+handled before the shell runs. Once `training.run_dir` points at the same
+folder, `best_model.pt`, `training.log`, validation plots, W&B local files, and
+the PBS logs all land together.
+
 Notes:
 
 - `src/train.py` currently accepts a config file path through `--config`; ordinary Hydra CLI overrides are not wired through this wrapper.
@@ -282,8 +315,8 @@ Notes:
 - With `data.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while `model.emin` and `model.emax` define the Gaussian basis initialization/readout range.
 - Set `training.number_of_steps` to stop by optimizer updates instead of full epochs.
 - `data.num_workers` is DataLoader workers per training process. With four GPU processes and `num_workers: 1`, the job creates four DataLoader workers. `num_workers: 0` loads inside each rank process with no background prefetch.
-- `training.save_path` defaults to `best_model.pt`.
-- `training.log_path` defaults to `training.log`.
+- `training.save_path` defaults to `best_model.pt`, resolved inside the current run directory unless an absolute path is provided.
+- `training.log_path` defaults to `training.log`, resolved inside the current run directory unless an absolute path is provided.
 - `training.num_val_samples` controls the validation plot generated after training.
 - `training.mixed_precision` is passed to Hugging Face Accelerate; `training.allow_tf32` sets PyTorch's process-wide CUDA TF32 backend flags.
 - W&B is disabled by default with `wandb.mode: "disabled"`.

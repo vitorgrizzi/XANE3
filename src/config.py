@@ -38,6 +38,7 @@ class TrainingConfig:
     fade_steps: Optional[int] = None
     mixed_precision: str = "bf16"
     allow_tf32: bool = True
+    run_dir: Optional[str] = None
     save_path: Optional[str] = "best_model.pt"
     device: Optional[str] = None  # auto-detect if None
 
@@ -83,6 +84,7 @@ def build_from_configs(model_cfg: ModelConfig, train_cfg: TrainingConfig):
         'number_of_steps': train_cfg.number_of_steps,
         'criterion': criterion,
         'energy_grid': energy_grid,
+        'run_dir': train_cfg.run_dir,
         'save_path': train_cfg.save_path,
         'device': train_cfg.get_device(),
         'patience': train_cfg.patience,

@@ -171,6 +171,78 @@ def resolve_on_disk_graph_cache_path(graph_cache_path, root_path, db_path, cfg):
     return os.path.dirname(processed_dir), None
 
 
+def create_next_run_dir(root_path):
+    runs_root = os.path.join(root_path, "runs")
+    os.makedirs(runs_root, exist_ok=True)
+
+    existing_run_numbers = []
+    for entry in os.scandir(runs_root):
+        suffix = entry.name[3:] if entry.is_dir() and entry.name.startswith("run") else ""
+        if suffix.isdigit():
+            existing_run_numbers.append(int(suffix))
+
+    run_number = max(existing_run_numbers, default=0) + 1
+    while True:
+        candidate = os.path.join(runs_root, f"run{run_number}")
+        try:
+            os.makedirs(candidate)
+            return os.path.abspath(candidate)
+        except FileExistsError:
+            run_number += 1
+
+
+def broadcast_object(value, accelerator):
+    if accelerator.num_processes <= 1:
+        return value
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        raise RuntimeError("Distributed training is active, but torch.distributed is not initialized.")
+
+    values = [value]
+    torch.distributed.broadcast_object_list(values, src=0)
+    return values[0]
+
+
+def prepare_run_dir(root_path, accelerator, configured_run_dir=None):
+    requested_run_dir = configured_run_dir or os.environ.get("E3GNN_RUN_DIR")
+    if accelerator.is_main_process:
+        if requested_run_dir:
+            run_dir = os.path.abspath(os.path.expanduser(requested_run_dir))
+            os.makedirs(run_dir, exist_ok=True)
+        else:
+            run_dir = create_next_run_dir(root_path)
+    else:
+        run_dir = None
+    run_dir = broadcast_object(run_dir, accelerator)
+    accelerator.wait_for_everyone()
+    return run_dir
+
+
+def resolve_run_artifact_path(path, run_dir):
+    if path is None:
+        return None
+    path = os.path.expanduser(str(path))
+    if os.path.isabs(path):
+        return path
+    return os.path.abspath(os.path.join(run_dir, path))
+
+
+def ensure_parent_dir(path):
+    if not path:
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
+def save_run_config_snapshot(cfg, run_dir):
+    resolved = OmegaConf.to_container(cfg, resolve=True)
+    resolved["runtime"] = {"run_dir": run_dir}
+    output_path = os.path.join(run_dir, "config.yaml")
+    with open(output_path, "w") as f:
+        f.write(OmegaConf.to_yaml(OmegaConf.create(resolved)))
+    return output_path
+
+
 def validate(model, loader, criterion, device, energy_grid, accelerator):
     model.eval()
     total_loss = 0.0
@@ -477,10 +549,16 @@ def run_training(
 
     # Initialize local text log file if starting fresh
     if accelerator.is_main_process:
+        ensure_parent_dir(save_path)
+        ensure_parent_dir(log_path)
         if log_path and start_epoch == 0:
             with open(log_path, 'w') as f:
                 f.write("=== XANES E3GNN Training Log ===\n")
+                f.write(f"Run Directory: {config.get('run_dir', 'unknown')}\n")
+                f.write(f"Checkpoint Path: {save_path if save_path else 'disabled'}\n")
+                f.write(f"Log Path: {log_path}\n")
                 f.write(f"Device: {device}\n")
+                f.write(f"Accelerate Processes: {accelerator.num_processes}\n")
                 f.write(f"Learning Rate: {config['lr']}\n")
                 f.write(f"Training Batch Size Per Process: {config['batch_size']}\n")
                 f.write(f"Validation Batch Size Per Process: {config.get('inference_batch_size', config['batch_size'])}\n")
@@ -620,6 +698,7 @@ def run_training(
                     'data_config': data_config,
                     'spectrum_normalization': (data_config or {}).get('spectrum_normalization', 'edge_step'),
                     'inference_config': inference_config,
+                    'run_dir': config.get('run_dir'),
                 }, save_path)
         else:
             if annealing_complete:
@@ -654,9 +733,17 @@ def main(cfg: DictConfig):
     mixed_precision = normalize_mixed_precision(cfg.training.get('mixed_precision', 'no'))
     allow_tf32 = configure_torch_backends(cfg.training.get('allow_tf32', True))
     accelerator = Accelerator(mixed_precision=mixed_precision)
+    root_path = hydra.utils.to_absolute_path(cfg.data.root)
+    configured_run_dir = cfg.training.get('run_dir')
+    if configured_run_dir:
+        configured_run_dir = hydra.utils.to_absolute_path(configured_run_dir)
+    run_dir = prepare_run_dir(root_path, accelerator, configured_run_dir)
     
     if accelerator.is_main_process:
         print(OmegaConf.to_yaml(cfg))
+        config_snapshot_path = save_run_config_snapshot(cfg, run_dir)
+        print(f"Run directory: {run_dir}")
+        print(f"Resolved config snapshot: {config_snapshot_path}")
     
     # Setup WandB
     if accelerator.is_main_process and cfg.wandb.mode != 'disabled':
@@ -668,18 +755,21 @@ def main(cfg: DictConfig):
             project=cfg.wandb.project,
             entity=cfg.wandb.entity,
             config=OmegaConf.to_container(cfg, resolve=True),
-            mode=cfg.wandb.mode
+            mode=cfg.wandb.mode,
+            dir=run_dir,
         )
 
     # Device
     device = accelerator.device
     if accelerator.is_main_process:
-        print(f"Using device: {device}")
+        if accelerator.num_processes == 1:
+            print(f"Using 1 device: {device}")
+        else:
+            print(f"Using {accelerator.num_processes} devices/processes; main process device: {device}")
         print(f"Mixed precision: {mixed_precision}")
         print(f"Allow TF32: {allow_tf32}")
 
     # 3. Data Loading
-    root_path = hydra.utils.to_absolute_path(cfg.data.root)
     db_path = hydra.utils.to_absolute_path(cfg.data.get('db_path')) if cfg.data.get('db_path') else None
     proc_path = hydra.utils.to_absolute_path(cfg.data.get('processed_path')) if cfg.data.get('processed_path') else None
     graph_cache_path = cfg.data.get('graph_cache_path')
@@ -797,9 +887,11 @@ def main(cfg: DictConfig):
         'number_of_steps': cfg.training.get('number_of_steps'),
         'criterion': criterion,
         'energy_grid': energy_grid,
-        'save_path': hydra.utils.to_absolute_path(cfg.training.save_path) if cfg.training.save_path else None,
+        'save_path': resolve_run_artifact_path(cfg.training.save_path, run_dir) if cfg.training.save_path else None,
         'load_path': hydra.utils.to_absolute_path(cfg.training.load_path) if cfg.training.get('load_path') else None,
-        'log_path': hydra.utils.to_absolute_path(cfg.training.log_path) if cfg.training.get('log_path') else None,
+        'log_path': resolve_run_artifact_path(cfg.training.log_path, run_dir) if cfg.training.get('log_path') else None,
+        'run_dir': run_dir,
+        'validation_plot_dir': os.path.join(run_dir, "validation_plots"),
         'patience': cfg.training.patience,
         'grad_clip': cfg.training.grad_clip,
         'weight_decay': cfg.training.get('weight_decay', 0.01),
@@ -837,7 +929,7 @@ def main(cfg: DictConfig):
             model.load_state_dict(checkpoint['model_state_dict'])
             best_model = model.to(device)
             
-            output_dir = "validation_plots"
+            output_dir = config['validation_plot_dir']
             os.makedirs(output_dir, exist_ok=True)
             output_path = os.path.join(output_dir, "best_model_val_samples.png")
             

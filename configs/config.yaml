@@ -39,6 +39,8 @@ training:
   grad_clip: 5.0 # gradient clipping value
   mixed_precision: "bf16" # Accelerate mixed precision mode: "no", "fp16", or "bf16"
   allow_tf32: false # allow TensorFloat-32 CUDA matmul/cuDNN kernels for fp32 ops
+  run_dir: null # optional output directory; null creates <data.root>/runs/runN
+  # Relative artifact paths are written inside the selected run directory.
   save_path: "best_model.pt" # path to save the best model
   load_path: null # path to load the model from
   log_path: "training.log" # path to save the training log
@@ -54,7 +56,7 @@ data:
   train_indices_path: null # optional text file with graph indices for the training subset
   val_indices_path: null # optional text file with graph indices evaluated after each epoch
   final_val_indices_path: null # optional text file evaluated once after training converges
-  num_workers: 1 # DataLoader worker processes per training process/GPU; 0 loads in the rank process
+  num_workers: 3 # DataLoader worker processes per training process/GPU; 0 loads in the rank process
   split_seed: 42 # seed for fallback random train/validation split when no index files are given
   val_fraction: 0.2 # fallback validation fraction when no index files are given
   r_max: 5.0 # maximum radius
@@ -67,8 +69,8 @@ data:
 inference:
   energy_axis: "absolute" # "relative" or "absolute"
   e0_source: "predicted" # "predicted" by default; use "stored" for samples with trusted E0 values
-  batch_size: null # validation batch size per process; null falls back to training.batch_size
-  num_workers: null # validation DataLoader workers per process; null falls back to data.num_workers
+  batch_size: 24 # validation batch size per process; null falls back to training.batch_size
+  num_workers: 4 # validation DataLoader workers per process; null falls back to data.num_workers
 
 wandb:
   project: "xanes_e3gnn" # project name
