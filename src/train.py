@@ -947,7 +947,6 @@ def main(cfg: DictConfig):
 
 if __name__ == "__main__":
     import argparse
-    from hydra import initialize_config_dir, compose
     
     parser = argparse.ArgumentParser(description="Train XANES E3GNN model.")
     parser.add_argument(
@@ -958,12 +957,13 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     
-    # Resolve paths
     config_path = os.path.abspath(args.config)
-    config_dir = os.path.dirname(config_path)
-    config_name = os.path.basename(config_path).replace(".yaml", "").replace(".yml", "")
-    
-    # Initialize Hydra from the directory of the provided config file
-    with initialize_config_dir(version_base=None, config_dir=config_dir):
-        cfg = compose(config_name=config_name)
-        main(cfg)
+    if not os.path.exists(config_path):
+        raise FileNotFoundError(
+            f"Config file not found: {config_path}. If you submit from a run "
+            "directory, either copy config.yaml there or pass an absolute "
+            "path to the repo config file."
+        )
+
+    cfg = OmegaConf.load(config_path)
+    main(cfg)

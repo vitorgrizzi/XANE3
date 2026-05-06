@@ -305,6 +305,11 @@ handled before the shell runs. Once `training.run_dir` points at the same
 folder, `best_model.pt`, `training.log`, validation plots, W&B local files, and
 the PBS logs all land together.
 
+If you submit from the run directory and use `training.run_dir: "./"`, either
+keep a `config.yaml` in that run directory and launch with
+`--config "$PBS_O_WORKDIR/config.yaml"`, or pass an absolute path to the repo
+config file.
+
 Notes:
 
 - `src/train.py` currently accepts a config file path through `--config`; ordinary Hydra CLI overrides are not wired through this wrapper.
