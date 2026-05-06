@@ -128,7 +128,7 @@ For local Figshare records, the native relative-energy column is used directly. 
 Training can build the PyG cache automatically, but explicit preprocessing is recommended before large distributed runs. The default backend is PyG `OnDiskDataset`, which stores the processed graphs in a SQLite cache instead of loading the whole graph dataset into CPU memory:
 
 ```bash
-python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root processed --dataset_backend on_disk --rmax 5.0 --emin -22.0 --emax 56.0 --num_energy_points 100 --energy_grid_mode native --spectrum_normalization robust_local --preprocess
+python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root processed --dataset_backend on_disk --rmax 5.0 --emin -22.0 --emax 56.0 --num_energy_points 180 --energy_grid_mode native --spectrum_normalization robust_local --preprocess
 ```
 
 The cache is written under `<root>/processed/`. For `dataset_backend: "on_disk"`, point training at the same `data.root`; `data.processed_path` is only for legacy in-memory `.pt` caches. In native-grid mode, `emin` and `emax` are still used by the model to initialize the Gaussian basis range, but they are not used to filter the dataset or define a shared interpolation grid.
@@ -166,6 +166,30 @@ The default model trains an E0 prediction head:
 model:
   pred_E0: true
 ```
+
+For large-dataset tuning, create fixed train/validation index splits from the
+processed on-disk cache instead of copying graph data:
+
+```bash
+python src/data/make_tuning_splits.py --cache-db /path/to/processed/data_rmax5.0_native_e180_robust_local_e0in.db --small-train-size 50000 --medium-train-size 150000 --val-tune-size 40000 --val-final-size 40000
+```
+
+Then point training at either the small or medium train file while keeping both
+validation files fixed:
+
+```yaml
+model:
+  num_energy_points: 180
+
+data:
+  train_indices_path: "splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/train_small.txt"
+  val_indices_path: "splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_tune.txt"
+  final_val_indices_path: "splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_final.txt"
+```
+
+`val_indices_path` is evaluated after every epoch and written to
+`training.log`. `final_val_indices_path` is evaluated once after training stops,
+using the best checkpoint when `training.save_path` exists.
 
 On A100-class GPUs, the default training config uses BF16 mixed precision and allows TF32 kernels for remaining fp32 CUDA matmul/cuDNN operations:
 

@@ -55,6 +55,84 @@ def resolve_batch_energy_grid(data, fallback_energy_grid):
     return fallback_energy_grid
 
 
+def load_index_file(path):
+    """Read one integer graph index per line, with blank/comment lines ignored."""
+    indices = []
+    seen = set()
+    with open(path, "r") as f:
+        for line_number, line in enumerate(f, start=1):
+            text = line.strip()
+            if not text or text.startswith("#"):
+                continue
+            try:
+                index = int(text)
+            except ValueError as exc:
+                raise ValueError(f"{path}:{line_number} is not an integer index: {text!r}") from exc
+            if index in seen:
+                raise ValueError(f"{path}:{line_number} repeats index {index}")
+            seen.add(index)
+            indices.append(index)
+    if not indices:
+        raise ValueError(f"{path} did not contain any graph indices")
+    return indices
+
+
+def subset_from_index_file(dataset, path, split_name):
+    indices = load_index_file(path)
+    n_dataset = len(dataset)
+    bad = [idx for idx in indices if idx < 0 or idx >= n_dataset]
+    if bad:
+        raise ValueError(
+            f"{split_name} index file {path} contains indices outside "
+            f"[0, {n_dataset - 1}], first bad index: {bad[0]}"
+        )
+    return torch.utils.data.Subset(dataset, indices)
+
+
+def build_train_validation_splits(dataset, data_config):
+    train_indices_path = data_config.get("train_indices_path")
+    val_indices_path = data_config.get("val_indices_path")
+    final_val_indices_path = data_config.get("final_val_indices_path")
+
+    if bool(train_indices_path) != bool(val_indices_path):
+        raise ValueError(
+            "Set both data.train_indices_path and data.val_indices_path, "
+            "or leave both null to use the fallback random split."
+        )
+
+    final_val_dataset = None
+    if train_indices_path and val_indices_path:
+        train_dataset = subset_from_index_file(dataset, train_indices_path, "train")
+        val_dataset = subset_from_index_file(dataset, val_indices_path, "validation")
+    else:
+        val_fraction = float(data_config.get("val_fraction", 0.2))
+        if not (0.0 < val_fraction < 1.0):
+            raise ValueError(f"data.val_fraction must be between 0 and 1, got {val_fraction}")
+        n_total = len(dataset)
+        n_val = max(1, int(round(n_total * val_fraction)))
+        n_train = n_total - n_val
+        if n_train <= 0:
+            raise ValueError("dataset is too small for the requested validation fraction")
+        split_seed = int(data_config.get("split_seed", 42))
+        generator = torch.Generator().manual_seed(split_seed)
+        train_dataset, val_dataset = torch.utils.data.random_split(
+            dataset, [n_train, n_val], generator=generator
+        )
+
+    if final_val_indices_path:
+        final_val_dataset = subset_from_index_file(dataset, final_val_indices_path, "final validation")
+
+    return train_dataset, val_dataset, final_val_dataset
+
+
+def resolve_split_paths(data_config):
+    resolved = OmegaConf.to_container(data_config, resolve=True)
+    for key in ("train_indices_path", "val_indices_path", "final_val_indices_path"):
+        if resolved.get(key):
+            resolved[key] = hydra.utils.to_absolute_path(resolved[key])
+    return resolved
+
+
 def validate(model, loader, criterion, device, energy_grid, accelerator):
     model.eval()
     total_loss = 0.0
@@ -84,6 +162,14 @@ def validate(model, loader, criterion, device, energy_grid, accelerator):
     n = metrics[5].item()
     if n == 0: n = 1
     return metrics[0].item() / n, metrics[1].item() / n, metrics[2].item() / n, metrics[3].item() / n, metrics[4].item() / n
+
+
+def format_metric_line(label, metrics):
+    loss, mse, grad, lap, e0 = metrics
+    return (
+        f"{label}: loss={loss:.6f}, mse={mse:.6f}, "
+        f"grad={grad:.6f}, lap={lap:.6f}, e0={e0:.6f}"
+    )
 
 
 def train_epoch(model, loader, optimizer, criterion, device, energy_grid, accelerator, grad_clip=None):
@@ -135,7 +221,17 @@ def train_epoch(model, loader, optimizer, criterion, device, energy_grid, accele
     return metrics[0].item() / n, metrics[1].item() / n, metrics[2].item() / n, metrics[3].item() / n, metrics[4].item() / n
 
 
-def run_training(model, train_loader, val_loader, config, accelerator, model_config=None, data_config=None, inference_config=None):
+def run_training(
+    model,
+    train_loader,
+    val_loader,
+    config,
+    accelerator,
+    final_val_loader=None,
+    model_config=None,
+    data_config=None,
+    inference_config=None,
+):
     """
     Run the full training loop with given loaders and config.
     
@@ -188,9 +284,14 @@ def run_training(model, train_loader, val_loader, config, accelerator, model_con
         if accelerator.is_main_process:
             print(f"Resuming training from epoch {start_epoch + 1}")
 
-    model, optimizer, train_loader, val_loader = accelerator.prepare(
-        model, optimizer, train_loader, val_loader
-    )
+    if final_val_loader is None:
+        model, optimizer, train_loader, val_loader = accelerator.prepare(
+            model, optimizer, train_loader, val_loader
+        )
+    else:
+        model, optimizer, train_loader, val_loader, final_val_loader = accelerator.prepare(
+            model, optimizer, train_loader, val_loader, final_val_loader
+        )
 
     # Initialize local text log file if starting fresh
     if accelerator.is_main_process:
@@ -203,6 +304,9 @@ def run_training(model, train_loader, val_loader, config, accelerator, model_con
                 f.write(f"Patience: {config['patience']}\n")
                 f.write(f"Mixed Precision: {config.get('mixed_precision', 'no')}\n")
                 f.write(f"Allow TF32: {config.get('allow_tf32', False)}\n")
+                f.write(f"Train Graphs: {config.get('train_size', 'unknown')}\n")
+                f.write(f"Validation Graphs: {config.get('val_size', 'unknown')}\n")
+                f.write(f"Final Validation Graphs: {config.get('final_val_size', 0)}\n")
                 f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
                 f.write("-" * 40 + "\n")
@@ -323,6 +427,25 @@ def run_training(model, train_loader, val_loader, config, accelerator, model_con
                         print(f"Early stopping at epoch {epoch+1}")
                     break
 
+    if final_val_loader is not None:
+        accelerator.wait_for_everyone()
+        final_source = "current model"
+        if save_path and os.path.exists(save_path):
+            checkpoint = torch.load(save_path, map_location=device)
+            accelerator.unwrap_model(model).load_state_dict(checkpoint["model_state_dict"])
+            final_source = f"best checkpoint: {save_path}"
+        accelerator.wait_for_everyone()
+        final_metrics = validate(
+            model, final_val_loader, criterion, device, energy_grid, accelerator
+        )
+        if accelerator.is_main_process:
+            line = format_metric_line("Final validation", final_metrics)
+            print(f"{line} ({final_source})")
+            if log_path:
+                with open(log_path, "a") as f:
+                    f.write("-" * 170 + "\n")
+                    f.write(f"{line} | Source: {final_source}\n")
+
 
 def main(cfg: DictConfig):
     mixed_precision = normalize_mixed_precision(cfg.training.get('mixed_precision', 'no'))
@@ -379,9 +502,16 @@ def main(cfg: DictConfig):
         normalize_e0=cfg.model.get('pred_E0', False),
     )
     
-    # Split dataset into train and validation
-    g = torch.Generator().manual_seed(42)
-    train_dataset, val_dataset = torch.utils.data.random_split(dataset, [0.8, 0.2], generator=g)
+    # Split dataset into train, tuning validation, and optional final validation.
+    split_config = resolve_split_paths(cfg.data)
+    train_dataset, val_dataset, final_val_dataset = build_train_validation_splits(
+        dataset, split_config
+    )
+    if accelerator.is_main_process:
+        print(f"Train graphs: {len(train_dataset)}")
+        print(f"Validation graphs: {len(val_dataset)}")
+        if final_val_dataset is not None:
+            print(f"Final validation graphs: {len(final_val_dataset)}")
     
     train_loader = DataLoader(
         train_dataset, batch_size=cfg.training.batch_size,
@@ -391,6 +521,12 @@ def main(cfg: DictConfig):
         val_dataset, batch_size=cfg.training.batch_size,
         shuffle=False, num_workers=cfg.data.num_workers,
     )
+    final_val_loader = None
+    if final_val_dataset is not None:
+        final_val_loader = DataLoader(
+            final_val_dataset, batch_size=cfg.training.batch_size,
+            shuffle=False, num_workers=cfg.data.num_workers,
+        )
     
     # Instantiate Model
     model = XANES_E3GNN(
@@ -445,11 +581,15 @@ def main(cfg: DictConfig):
         'fade_epochs': cfg.training.get('fade_epochs', 1),
         'mixed_precision': mixed_precision,
         'allow_tf32': allow_tf32,
+        'train_size': len(train_dataset),
+        'val_size': len(val_dataset),
+        'final_val_size': len(final_val_dataset) if final_val_dataset is not None else 0,
     }
     
     # Run Training
     run_training(
         model, train_loader, val_loader, config, accelerator,
+        final_val_loader=final_val_loader,
         model_config=OmegaConf.to_container(cfg.model, resolve=True),
         data_config=OmegaConf.to_container(cfg.data, resolve=True),
         inference_config=OmegaConf.to_container(cfg.get('inference', {}), resolve=True),

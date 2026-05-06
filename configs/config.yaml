@@ -16,7 +16,7 @@ model:
   pred_E0: true # whether to predict absolute edge energy
   emin: -5.0 # minimum relative energy, -30 for inhouse FDMNES data; MP XAS windows are often short
   emax: 45.0 # maximum relative energy, 100 for inhouse FDMNES data; choose from DB audit coverage
-  num_energy_points: 100 # number of energy points, 150 for in-house FDMNES data
+  num_energy_points: 180 # number of energy points, must match the processed cache suffix (e.g. e180)
   dropout: 0.1 # dropout rate
   # In data.energy_grid_mode="fixed", emin/emax/num_energy_points define the interpolation grid.
   # In data.energy_grid_mode="native", num_energy_points is the per-row output length.
@@ -47,7 +47,12 @@ data:
   dataset_backend: "on_disk" # "on_disk" for large/distributed datasets, "in_memory" for small .pt caches
   on_disk_backend: "sqlite" # PyG OnDiskDataset backend
   processed_path: null # direct path to .pt file, only used with dataset_backend="in_memory"
+  train_indices_path: null # optional text file with graph indices for the training subset
+  val_indices_path: null # optional text file with graph indices evaluated after each epoch
+  final_val_indices_path: null # optional text file evaluated once after training converges
   num_workers: 0 # number of workers for data loading
+  split_seed: 42 # seed for fallback random train/validation split when no index files are given
+  val_fraction: 0.2 # fallback validation fraction when no index files are given
   r_max: 5.0 # maximum radius
   preprocess: false # whether to preprocess the data
   energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" keeps energy bounds and resamples length
