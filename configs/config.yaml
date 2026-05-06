@@ -2,7 +2,7 @@ defaults:
   - _self_
 
 model:
-  max_z: 92     # maximum atomic number the model can handle, sets the size of AtomicEmbedding lookup table
+  max_z: 100    # maximum atomic number the model can handle, sets the size of AtomicEmbedding lookup table
   num_layers: 4 # number of message passing layers
   lmax: 2       # maximum angular momentum
   mul_0: 32     # number of basis functions for l=0
@@ -38,7 +38,7 @@ training:
   patience: 15 # number of validation rounds to wait for improvement before stopping
   grad_clip: 5.0 # gradient clipping value
   mixed_precision: "bf16" # Accelerate mixed precision mode: "no", "fp16", or "bf16"
-  allow_tf32: true # allow TensorFloat-32 CUDA matmul/cuDNN kernels for fp32 ops
+  allow_tf32: false # allow TensorFloat-32 CUDA matmul/cuDNN kernels for fp32 ops
   save_path: "best_model.pt" # path to save the best model
   load_path: null # path to load the model from
   log_path: "training.log" # path to save the training log
@@ -67,6 +67,8 @@ data:
 inference:
   energy_axis: "absolute" # "relative" or "absolute"
   e0_source: "predicted" # "predicted" by default; use "stored" for samples with trusted E0 values
+  batch_size: null # validation batch size per process; null falls back to training.batch_size
+  num_workers: null # validation DataLoader workers per process; null falls back to data.num_workers
 
 wandb:
   project: "xanes_e3gnn" # project name

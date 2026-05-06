@@ -219,6 +219,15 @@ def parse_optional_positive_int(value, name):
     return value
 
 
+def parse_optional_nonnegative_int(value, name):
+    if value is None:
+        return None
+    value = int(value)
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0 when set, got {value}")
+    return value
+
+
 def resolve_step_annealing_config(config, steps_per_epoch):
     warmup_steps = config.get("warmup_steps")
     fade_steps = config.get("fade_steps")
@@ -327,7 +336,7 @@ def train_epoch(
         )
 
         batch_data = batch_data.to(device)
-        optimizer.zero_grad() # erases gradients from previous step (pytorch accumulates gradients by default)
+        optimizer.zero_grad(set_to_none=True) # erases gradients from previous step (pytorch accumulates gradients by default)
 
         batch_energy_grid = resolve_batch_energy_grid(batch_data, energy_grid)
         spectra_pred, e0_pred = model(batch_data, batch_energy_grid, return_spectra=True)
@@ -473,6 +482,9 @@ def run_training(
                 f.write("=== XANES E3GNN Training Log ===\n")
                 f.write(f"Device: {device}\n")
                 f.write(f"Learning Rate: {config['lr']}\n")
+                f.write(f"Training Batch Size Per Process: {config['batch_size']}\n")
+                f.write(f"Validation Batch Size Per Process: {config.get('inference_batch_size', config['batch_size'])}\n")
+                f.write(f"Validation DataLoader Workers Per Process: {config.get('inference_num_workers', 'training default')}\n")
                 f.write(f"Max Epochs: {config['epochs']}\n")
                 f.write(f"Max Steps: {max_steps if max_steps is not None else 'disabled'}\n")
                 f.write(f"Steps Per Epoch: {steps_per_epoch}\n")
@@ -524,6 +536,7 @@ def run_training(
         ) 
         if steps_ran == 0:
             break
+        optimizer.zero_grad(set_to_none=True)
         val_loss, val_mse, val_grad, val_lap, val_e0 = validate(model, val_loader, criterion, device, energy_grid, accelerator)
         epoch_time_min = (time.time() - epoch_start) / 60
 
@@ -624,6 +637,7 @@ def run_training(
             accelerator.unwrap_model(model).load_state_dict(checkpoint["model_state_dict"])
             final_source = f"best checkpoint: {save_path}"
         accelerator.wait_for_everyone()
+        optimizer.zero_grad(set_to_none=True)
         final_metrics = validate(
             model, final_val_loader, criterion, device, energy_grid, accelerator
         )
@@ -708,20 +722,37 @@ def main(cfg: DictConfig):
         print(f"Validation graphs: {len(val_dataset)}")
         if final_val_dataset is not None:
             print(f"Final validation graphs: {len(final_val_dataset)}")
+
+    inference_cfg = cfg.get('inference') or {}
+    inference_batch_size = parse_optional_positive_int(
+        inference_cfg.get('batch_size'), "inference.batch_size"
+    )
+    if inference_batch_size is None:
+        inference_batch_size = int(cfg.training.batch_size)
+    inference_num_workers = parse_optional_nonnegative_int(
+        inference_cfg.get('num_workers'), "inference.num_workers"
+    )
+    if inference_num_workers is None:
+        inference_num_workers = int(cfg.data.num_workers)
+    if accelerator.is_main_process:
+        print(f"Training batch size per process: {cfg.training.batch_size}")
+        print(f"Validation batch size per process: {inference_batch_size}")
+        print(f"Training DataLoader workers per process: {cfg.data.num_workers}")
+        print(f"Validation DataLoader workers per process: {inference_num_workers}")
     
     train_loader = DataLoader(
         train_dataset, batch_size=cfg.training.batch_size,
         shuffle=True, num_workers=cfg.data.num_workers,
     )
     val_loader = DataLoader(
-        val_dataset, batch_size=cfg.training.batch_size,
-        shuffle=False, num_workers=cfg.data.num_workers,
+        val_dataset, batch_size=inference_batch_size,
+        shuffle=False, num_workers=inference_num_workers,
     )
     final_val_loader = None
     if final_val_dataset is not None:
         final_val_loader = DataLoader(
-            final_val_dataset, batch_size=cfg.training.batch_size,
-            shuffle=False, num_workers=cfg.data.num_workers,
+            final_val_dataset, batch_size=inference_batch_size,
+            shuffle=False, num_workers=inference_num_workers,
         )
     
     # Instantiate Model
@@ -760,6 +791,8 @@ def main(cfg: DictConfig):
     config = {
         'lr': cfg.training.lr,
         'batch_size': cfg.training.batch_size,
+        'inference_batch_size': inference_batch_size,
+        'inference_num_workers': inference_num_workers,
         'epochs': cfg.training.epochs,
         'number_of_steps': cfg.training.get('number_of_steps'),
         'criterion': criterion,
