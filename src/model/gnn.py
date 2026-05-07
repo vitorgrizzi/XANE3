@@ -20,10 +20,25 @@ class XANES_E3GNN(nn.Module):
                  radial_basis_type='bessel',
                  basis_scales=[0.1, 0.5, 1.0, 2.0, 4.0],
                  emin=-30, emax=100,
+                 num_energy_points=150,
                  dropout=0.1,
                  global_bg=True,
+                 spectrum_readout="gaussian",
                  pred_E0=False):
         super().__init__()
+        spectrum_readout = str(spectrum_readout).lower()
+        valid_readouts = {"gaussian", "direct"}
+        if spectrum_readout not in valid_readouts:
+            raise ValueError(
+                f"spectrum_readout must be one of {sorted(valid_readouts)}, got {spectrum_readout!r}"
+            )
+        if num_energy_points < 2:
+            raise ValueError("num_energy_points must be at least 2")
+        self.spectrum_readout = spectrum_readout
+        self.emin = emin
+        self.emax = emax
+        self.num_energy_points = num_energy_points
+        self.max_z = max_z
         
         # Store multiplicities for use in forward()
         self.mul_0 = mul_0
@@ -88,8 +103,12 @@ class XANES_E3GNN(nn.Module):
         if lmax >= 2 and mul_2 > 0:
             readout_dim += mul_2
         
-        # If we have a global background, the basis has size num_basis + 1
-        n_out = num_basis + 1 if global_bg else num_basis
+        # Gaussian mode predicts basis coefficients; direct mode predicts one
+        # intensity per processed relative-energy bin.
+        if self.spectrum_readout == "gaussian":
+            n_out = num_basis + 1 if global_bg else num_basis
+        else:
+            n_out = num_energy_points
         
         self.readout_mlp = nn.Sequential(
             nn.Linear(readout_dim, 256),
@@ -103,25 +122,28 @@ class XANES_E3GNN(nn.Module):
         
         self.pred_E0 = pred_E0
         if self.pred_E0:
+            e0_readout_dim = readout_dim + mul_0
             # Separate pooling for E0
             # self.pooling_e0 = AbsorberQueryAttention(
             #     irep_in=self.irreps_hidden,
             #     hidden_dim=mul_0
             # )
             self.e0_readout = nn.Sequential(
-                nn.Linear(readout_dim, readout_dim // 2),
+                nn.Linear(e0_readout_dim, e0_readout_dim // 2),
                 nn.SiLU(),
-                nn.Linear(readout_dim // 2, 1)
+                nn.Linear(e0_readout_dim // 2, 1)
             )
-            # Register buffers so the model nows how to reconstruct E0 from z-scores. 
-            # Standard values are just identity placeholders (updated in train.py)
-            self.register_buffer('e0_mean', torch.tensor(0.0))
-            self.register_buffer('e0_std', torch.tensor(1.0))
+            # Per-absorber statistics are updated in train.py and stored in checkpoints.
+            self.register_buffer('e0_mean_by_z', torch.zeros(max_z + 1))
+            self.register_buffer('e0_std_by_z', torch.ones(max_z + 1))
+            self.register_buffer('e0_count_by_z', torch.zeros(max_z + 1, dtype=torch.long))
 
         # Basis
-        self.basis = MultiScaleGaussianBasis(
-            n_basis=num_basis, emin=emin, emax=emax, scales_ratios=basis_scales, global_bg=global_bg
-        )
+        self.basis = None
+        if self.spectrum_readout == "gaussian":
+            self.basis = MultiScaleGaussianBasis(
+                n_basis=num_basis, emin=emin, emax=emax, scales_ratios=basis_scales, global_bg=global_bg
+            )
         
     def forward(self, data, energy_grid=None, return_spectra=False):
         """
@@ -132,9 +154,9 @@ class XANES_E3GNN(nn.Module):
                   vector is ``pos[dst] - pos[src] + edge_shift``.
             energy_grid: Optional energy grid used when ``return_spectra`` is True.
             return_spectra: If True, return reconstructed spectra instead of
-                  Gaussian basis coefficients. This keeps distributed training
-                  on the DDP ``forward`` path instead of calling custom methods
-                  on the wrapped module.
+                  the internal readout tensor. This keeps distributed training on
+                  the DDP ``forward`` path instead of calling custom methods on
+                  the wrapped module.
         """
         # Fallback for data.z vs data.x
         if hasattr(data, 'z') and data.z is not None:
@@ -148,6 +170,7 @@ class XANES_E3GNN(nn.Module):
         
         # Embed
         h = self.embedding(z) # (N, mul_0)
+        h0 = h # for later use in E0 prediction
         
         # Edge attributes  (PBC-aware)
         edge_src, edge_dst = edge_index # edge_src and edge_dst are of shape (N_edges,)
@@ -218,8 +241,8 @@ class XANES_E3GNN(nn.Module):
         # Concatenate absorber features with its context
         z_readout = torch.cat(readout_parts, dim=1) 
 
-        # Predict Gaussian basis coefficients
-        coeffs = self.readout_mlp(z_readout)
+        # Predict either Gaussian basis coefficients or direct per-bin intensities
+        readout = self.readout_mlp(z_readout)
         
         # Predict edge energy offset if requested
         e0 = None
@@ -227,12 +250,44 @@ class XANES_E3GNN(nn.Module):
             # Disconnects the E0 head from the rest of the network
             # z_readout already contains all the available invariant features
             z_readout_e0 = z_readout.detach()
+            # h0 adds a direct absorber-identity signal for the absolute E0 scale
+            z_abs0 = scatter_add(h0[mask], batch_abs, dim=0, dim_size=num_graphs) / n_abs
+            z_readout_e0 = torch.cat([z_readout_e0, z_abs0.detach()], dim=1)
             e0 = self.e0_readout(z_readout_e0)
             
         if return_spectra:
-            return self._spectra_from_coeffs(coeffs, data, energy_grid), e0
+            return self._spectra_from_readout(readout, data, energy_grid), e0
 
-        return coeffs, e0
+        return readout, e0
+
+    def _validate_direct_energy_grid(self, spectra, energy_grid):
+        if energy_grid is None:
+            return
+        energy_grid = energy_grid.to(spectra.device)
+        if energy_grid.dim() == 1:
+            n_energy = energy_grid.size(0)
+        elif energy_grid.dim() == 2:
+            n_energy = energy_grid.size(1)
+            if energy_grid.size(0) not in (1, spectra.size(0)):
+                raise ValueError(
+                    "batched energy grid first dimension must be 1 or match the "
+                    f"number of graphs ({energy_grid.size(0)} != {spectra.size(0)})"
+                )
+        else:
+            raise ValueError(
+                f"energy_grid must have shape [N_E] or [B, N_E], got {tuple(energy_grid.shape)}"
+            )
+        if n_energy != spectra.size(1):
+            raise ValueError(
+                "direct spectrum readout is tied to model.num_energy_points; "
+                f"got energy grid length {n_energy} but readout length is {spectra.size(1)}"
+            )
+
+    def _spectra_from_readout(self, readout, data, energy_grid=None):
+        if self.spectrum_readout == "direct":
+            self._validate_direct_energy_grid(readout, energy_grid)
+            return readout
+        return self._spectra_from_coeffs(readout, data, energy_grid)
 
     def _spectra_from_coeffs(self, coeffs, data, energy_grid=None):
         if energy_grid is None:
@@ -262,6 +317,6 @@ class XANES_E3GNN(nn.Module):
         return spectra
 
     def predict_spectra(self, data, energy_grid=None):
-        coeffs, e0 = self.forward(data) # coeffs: [n_graphs_in_batch, n_basis], e0: [n_graphs_in_batch, 1]
-        spectra = self._spectra_from_coeffs(coeffs, data, energy_grid)
+        readout, e0 = self.forward(data)
+        spectra = self._spectra_from_readout(readout, data, energy_grid)
         return spectra, e0

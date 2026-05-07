@@ -22,7 +22,7 @@ matplotlib.use('Agg') # Set non-interactive backend to prevent hanging on headle
 import matplotlib.pyplot as plt
 from ase.io import read
 from src.model import XANES_E3GNN
-from src.data import XANESDataset, atoms_to_graph
+from src.data import XANESDataset, absorber_z_tensor, atoms_to_graph
 
 
 DEFAULT_INFERENCE_CONFIG = {
@@ -111,8 +111,10 @@ def load_model(checkpoint_path, device):
         basis_scales=model_config['basis_scales'],
         emin=model_config['emin'],
         emax=model_config['emax'],
+        num_energy_points=model_config['num_energy_points'],
         dropout=model_config['dropout'],
         global_bg=model_config['global_bg'],
+        spectrum_readout=model_config.get('spectrum_readout', 'gaussian'),
         pred_E0=model_config.get('pred_E0', False)
     )
     
@@ -126,13 +128,23 @@ def load_model(checkpoint_path, device):
     return model, model_config, data_config, inference_config
 
 
-def unnormalize_predicted_e0(model, e0_pred):
+def unnormalize_predicted_e0(model, e0_pred, data):
     """Convert a normalized predicted E0 tensor to eV when the model predicts E0."""
     if e0_pred is None:
         return None
-    if not hasattr(model, "e0_mean") or not hasattr(model, "e0_std"):
+    if (
+        not hasattr(model, "e0_mean_by_z")
+        or not hasattr(model, "e0_std_by_z")
+        or not hasattr(model, "e0_count_by_z")
+    ):
         return float(e0_pred.item())
-    return (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
+
+    z_abs = int(absorber_z_tensor(data).item())
+    if z_abs >= model.e0_mean_by_z.numel() or model.e0_count_by_z[z_abs].item() == 0:
+        raise ValueError(f"missing E0 normalization statistics for absorber Z={z_abs}")
+    mean = model.e0_mean_by_z[z_abs].item()
+    std = model.e0_std_by_z[z_abs].item()
+    return (e0_pred.item() * std) + mean
 
 
 def resolve_energy_axis(
@@ -318,11 +330,15 @@ def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None
     
     with torch.no_grad():
         if energy_grid is None:
-            # We use the energy grid parameters from the model's basis settings
+            grid_points = (
+                model.num_energy_points
+                if model.spectrum_readout == "direct"
+                else num_energy_points
+            )
             energy_grid = torch.linspace(
-                model.basis.emin,
-                model.basis.emax,
-                num_energy_points,
+                model.emin,
+                model.emax,
+                grid_points,
                 device=device
             )
         else:
@@ -330,7 +346,7 @@ def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None
         
         spectrum, e0 = model.predict_spectra(data, energy_grid)
         
-        e0_val = unnormalize_predicted_e0(model, e0)
+        e0_val = unnormalize_predicted_e0(model, e0, data)
             
         return energy_grid.cpu().numpy(), spectrum.squeeze().cpu().numpy(), e0_val
 
@@ -425,6 +441,29 @@ def main():
         parser.error(str(exc))
     if explicit_energy_grid is not None:
         num_e_points = len(explicit_energy_grid)
+        if model_config.get("spectrum_readout", "gaussian") == "direct":
+            if num_e_points != int(default_num_e_points) or not np.allclose(
+                [explicit_energy_grid[0], explicit_energy_grid[-1]],
+                [model_config["emin"], model_config["emax"]],
+                rtol=0.0,
+                atol=1e-6,
+            ):
+                parser.error(
+                    "Direct spectrum readout is tied to the checkpoint's processed "
+                    "energy bins. Use the checkpoint grid "
+                    f"[{model_config['emin']}, {model_config['emax']}] with "
+                    f"{default_num_e_points} points."
+                )
+    elif (
+        model_config.get("spectrum_readout", "gaussian") == "direct"
+        and args.num_energy_points is not None
+        and int(args.num_energy_points) != int(default_num_e_points)
+    ):
+        parser.error(
+            "Direct spectrum readout is tied to the checkpoint's "
+            f"model.num_energy_points={default_num_e_points}; omit --num_energy_points "
+            "or pass --emin/--emax with the same point count."
+        )
 
     # CASE 1: Single structure file
     if args.structure:

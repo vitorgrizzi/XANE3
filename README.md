@@ -1,6 +1,6 @@
 # XANE(3)
 
-E3GNN-XANES is an E(3)-equivariant graph neural network for predicting X-ray Absorption Near Edge Structure (XANES) spectra from periodic atomistic structures. It builds PBC-aware PyTorch Geometric graphs from ASE structures, pools over tagged absorber atoms, and reconstructs spectra from learned coefficients over a multi-scale Gaussian basis.
+E3GNN-XANES is an E(3)-equivariant graph neural network for predicting X-ray Absorption Near Edge Structure (XANES) spectra from periodic atomistic structures. It builds PBC-aware PyTorch Geometric graphs from ASE structures, pools over tagged absorber atoms, and predicts spectra either from learned coefficients over a multi-scale Gaussian basis or directly over processed energy bins.
 
 ## What Is Implemented
 
@@ -72,7 +72,7 @@ Training data is an ASE SQLite database. Each database row should contain:
 
 `XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `y`, and `E0`. With `energy_grid_mode: "fixed"`, spectra are interpolated onto the configured relative-energy grid and rows that do not cover that grid are skipped. With `energy_grid_mode: "native"`, each row keeps its own min/max energy bounds as `data.energy`; rows that do not already have `num_energy_points` samples are resampled within their own bounds, so rows do not need to share the same min/max energy.
 
-`E0` is stored in raw absolute eV in the processed graph. When `model.pred_E0: true`, the dataset attaches an E0 normalization transform during training, the model learns the normalized target, and the checkpoint stores the E0 mean/std needed to convert predictions back to physical eV. When `model.pred_E0: false`, the dataset skips that E0-statistics scan.
+`E0` is stored in raw absolute eV in the processed graph. When `model.pred_E0: true`, the dataset attaches a per-absorber-element E0 normalization transform during training, the model learns the normalized target, and the checkpoint stores the per-Z E0 mean/std needed to convert predictions back to physical eV. When `model.pred_E0: false`, the dataset skips that E0-statistics scan.
 
 By default preprocessing also skips rows whose relative-energy grid does not include `0 eV`, since those spectra do not contain the stored `E0` reference after shifting.
 
@@ -138,7 +138,7 @@ python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root /path/t
 ```
 
 The cache is written under `<root>/processed/`. In native-grid mode, `emin` and
-`emax` are still used by the model to initialize the Gaussian basis range, but
+`emax` are still used by the Gaussian readout to initialize the basis range, but
 they are not used to filter the dataset or define a shared interpolation grid.
 
 ## Train
@@ -152,6 +152,7 @@ model:
   emin: -5.0
   emax: 45.0
   num_energy_points: 180
+  spectrum_readout: "gaussian" # or "direct"
 
 data:
   root: "/path/to/graph_cache_root"
@@ -341,7 +342,9 @@ Notes:
 - `inference.batch_size` controls the validation loaders used after each epoch and for the final validation set. It falls back to `training.batch_size` when null.
 - `inference.num_workers` controls validation DataLoader workers per process. It falls back to `data.num_workers` when null.
 - With `data.preprocessing.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared relative-energy grid used for training.
-- With `data.preprocessing.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while `model.emin` and `model.emax` define the Gaussian basis initialization/readout range.
+- With `data.preprocessing.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length. `model.emin` and `model.emax` define the Gaussian basis initialization range and the allowed standalone inference span.
+- `model.spectrum_readout: "gaussian"` predicts basis coefficients and evaluates them on the energy grid. `model.spectrum_readout: "direct"` predicts one intensity per processed energy bin; derivative losses still use the configured or stored energy grid.
+- Direct-readout checkpoints are tied to their processed bin count and configured relative-energy span for standalone inference.
 - Set `training.number_of_steps` to stop by optimizer updates instead of full epochs.
 - `data.num_workers` is DataLoader workers per training process. With four GPU processes and `num_workers: 1`, the job creates four DataLoader workers. `num_workers: 0` loads inside each rank process with no background prefetch.
 - `training.save_path` defaults to `best_model.pt`, resolved inside the current run directory unless an absolute path is provided.
@@ -427,13 +430,13 @@ Some helper scripts in `tests/` are exploratory checks rather than polished pyte
 
 ## Model Summary
 
-The model predicts spectral basis coefficients from absorber-centered invariant features:
+The default spectrum readout predicts spectral basis coefficients from absorber-centered invariant features:
 
 ```text
 spectrum(E) = sum_k coeff_k * basis_k(E)
 ```
 
-The basis is a set of fixed-width Gaussian groups with learnable centers, optionally augmented with a learnable sigmoid-like background term. The training objective is
+The basis is a set of fixed-width Gaussian groups with learnable centers, optionally augmented with a learnable sigmoid-like background term. Set `model.spectrum_readout: "direct"` to replace the basis with a head that predicts one intensity per processed relative-energy bin. The training objective is the same in both modes:
 
 ```text
 L = MSE(y_pred, y_true)

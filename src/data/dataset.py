@@ -15,17 +15,68 @@ from ase.neighborlist import neighbor_list
 from tqdm import tqdm
 
 
+def absorber_z_tensor(data):
+    """Return one absorber atomic number per graph in a Data or Batch object."""
+    if not hasattr(data, "absorber_mask") or data.absorber_mask is None:
+        raise ValueError("data is missing absorber_mask")
+    if not hasattr(data, "z") or data.z is None:
+        raise ValueError("data is missing atomic numbers in z")
+
+    mask = data.absorber_mask.bool()
+    if mask.sum().item() == 0:
+        raise ValueError("data has no absorber atoms")
+
+    z_abs = data.z[mask].long()
+    batch = getattr(data, "batch", None)
+    if batch is None:
+        unique_z = torch.unique(z_abs)
+        if unique_z.numel() != 1:
+            raise ValueError(
+                "absorber_mask spans multiple elements for one E0 target: "
+                f"{unique_z.detach().cpu().tolist()}"
+            )
+        return unique_z.reshape(1)
+
+    batch_abs = batch[mask].long()
+    num_graphs = getattr(data, "num_graphs", None)
+    if num_graphs is None:
+        num_graphs = int(batch.max().item()) + 1
+
+    out = torch.empty(int(num_graphs), dtype=torch.long, device=data.z.device)
+    for graph_idx in range(int(num_graphs)):
+        graph_z = z_abs[batch_abs == graph_idx]
+        if graph_z.numel() == 0:
+            raise ValueError(f"graph {graph_idx} has no absorber atoms")
+        unique_z = torch.unique(graph_z)
+        if unique_z.numel() != 1:
+            raise ValueError(
+                "absorber_mask spans multiple elements for one E0 target in "
+                f"graph {graph_idx}: {unique_z.detach().cpu().tolist()}"
+            )
+        out[graph_idx] = unique_z[0]
+    return out
+
+
 class E0Normalization:
-    """Standard PyG transform for Z-score normalization of E0 targets."""
-    def __init__(self, mean, std):
-        self.mean = mean
-        self.std = std
+    """Per-absorber-element z-score normalization of E0 targets."""
+    def __init__(self, mean_by_z, std_by_z, count_by_z):
+        self.mean_by_z = torch.as_tensor(mean_by_z, dtype=torch.float)
+        self.std_by_z = torch.as_tensor(std_by_z, dtype=torch.float)
+        self.count_by_z = torch.as_tensor(count_by_z, dtype=torch.long)
+
     def __call__(self, data):
         if hasattr(data, 'E0') and data.E0 is not None:
-             data.E0 = (data.E0 - self.mean) / self.std
+            z_abs = int(absorber_z_tensor(data).item())
+            if z_abs >= self.count_by_z.numel() or self.count_by_z[z_abs].item() == 0:
+                raise ValueError(f"missing E0 normalization statistics for absorber Z={z_abs}")
+            mean = self.mean_by_z[z_abs].to(device=data.E0.device, dtype=data.E0.dtype)
+            std = self.std_by_z[z_abs].to(device=data.E0.device, dtype=data.E0.dtype)
+            data.E0 = (data.E0 - mean) / std
         return data
+
     def __repr__(self) -> str:
-        return f'{self.__class__.__name__}(mean={self.mean}, std={self.std})'
+        z_values = torch.nonzero(self.count_by_z > 0, as_tuple=False).flatten().tolist()
+        return f'{self.__class__.__name__}(z_values={z_values})'
 
 
 XANES_ON_DISK_BASE_SCHEMA = {
@@ -156,15 +207,28 @@ def _attach_e0_normalization(dataset):
     if not hasattr(first, "E0") or first.E0 is None:
         return
 
-    e0_all = torch.cat([dataset.get(i).E0 for i in range(len(dataset))], dim=0)
-    dataset.e0_mean = float(e0_all.mean())
-    dataset.e0_std = float(e0_all.std())
-    if dataset.e0_std < 1e-6:
-        dataset.e0_std = 1.0
+    e0_by_z = {}
+    max_z = 0
+    for idx in range(len(dataset)):
+        data = dataset.get(idx)
+        z_abs = int(absorber_z_tensor(data).item())
+        e0 = float(data.E0.reshape(-1)[0])
+        e0_by_z.setdefault(z_abs, []).append(e0)
+        max_z = max(max_z, z_abs)
+
+    dataset.e0_mean_by_z = torch.zeros(max_z + 1, dtype=torch.float)
+    dataset.e0_std_by_z = torch.ones(max_z + 1, dtype=torch.float)
+    dataset.e0_count_by_z = torch.zeros(max_z + 1, dtype=torch.long)
+    for z_abs, values in e0_by_z.items():
+        values = torch.tensor(values, dtype=torch.float)
+        dataset.e0_mean_by_z[z_abs] = values.mean()
+        std = values.std(unbiased=False)
+        dataset.e0_std_by_z[z_abs] = std if std.item() >= 1e-6 else 1.0
+        dataset.e0_count_by_z[z_abs] = values.numel()
 
     dataset.transform = _compose_transform(
         dataset.transform,
-        E0Normalization(dataset.e0_mean, dataset.e0_std),
+        E0Normalization(dataset.e0_mean_by_z, dataset.e0_std_by_z, dataset.e0_count_by_z),
     )
 
 

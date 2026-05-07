@@ -11,7 +11,7 @@ import wandb
 from accelerate import Accelerator
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
-from src.data.dataset import build_xanes_dataset
+from src.data.dataset import absorber_z_tensor, build_xanes_dataset
 from src.visualization import generate_validation_plots
 
 def normalize_mixed_precision(value):
@@ -257,16 +257,31 @@ def save_run_config_snapshot(cfg, run_dir):
     return output_path
 
 
-def e0_mae_ev(model, pred_e0, true_e0, accelerator):
+def e0_mae_ev(model, pred_e0, true_e0, data, accelerator):
     if pred_e0 is None or true_e0 is None:
         return torch.zeros((), device=accelerator.device)
 
     unwrapped_model = accelerator.unwrap_model(model)
-    if not hasattr(unwrapped_model, "e0_mean") or not hasattr(unwrapped_model, "e0_std"):
+    if (
+        not hasattr(unwrapped_model, "e0_mean_by_z")
+        or not hasattr(unwrapped_model, "e0_std_by_z")
+        or not hasattr(unwrapped_model, "e0_count_by_z")
+    ):
         return torch.zeros((), device=pred_e0.device)
 
-    e0_mean = unwrapped_model.e0_mean.to(device=pred_e0.device, dtype=pred_e0.dtype)
-    e0_std = unwrapped_model.e0_std.to(device=pred_e0.device, dtype=pred_e0.dtype)
+    z_abs = absorber_z_tensor(data).to(device=pred_e0.device)
+    e0_mean_by_z = unwrapped_model.e0_mean_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
+    e0_std_by_z = unwrapped_model.e0_std_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
+    e0_count_by_z = unwrapped_model.e0_count_by_z.to(device=pred_e0.device)
+    if z_abs.max().item() >= e0_mean_by_z.numel():
+        missing = z_abs[z_abs >= e0_mean_by_z.numel()].detach().cpu().unique().tolist()
+        raise ValueError(f"missing E0 normalization statistics for absorber Z values: {missing}")
+    if torch.any(e0_count_by_z[z_abs] == 0):
+        missing = z_abs[e0_count_by_z[z_abs] == 0].detach().cpu().unique().tolist()
+        raise ValueError(f"missing E0 normalization statistics for absorber Z values: {missing}")
+
+    e0_mean = e0_mean_by_z[z_abs].view(-1, 1)
+    e0_std = e0_std_by_z[z_abs].view(-1, 1)
     pred_e0_ev = pred_e0 * e0_std + e0_mean
     true_e0_ev = true_e0 * e0_std + e0_mean
     return torch.mean(torch.abs(pred_e0_ev - true_e0_ev))
@@ -289,7 +304,7 @@ def validate(model, loader, criterion, device, energy_grid, accelerator):
             spectra_pred, e0_pred = model(data, batch_energy_grid, return_spectra=True)
             true_e0 = data.E0.view(-1, 1)
             loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, batch_energy_grid, e0_pred, true_e0)
-            e0_mae = e0_mae_ev(model, e0_pred, true_e0, accelerator)
+            e0_mae = e0_mae_ev(model, e0_pred, true_e0, data, accelerator)
             n_graphs = data.num_graphs
             total_loss += loss.item() * n_graphs
             total_mse += mse.item() * n_graphs
@@ -492,7 +507,7 @@ def train_epoch(
         true_e0 = batch_data.E0.view(-1, 1)
         loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, batch_energy_grid, e0_pred, true_e0)
         with torch.no_grad():
-            e0_mae = e0_mae_ev(model, e0_pred, true_e0, accelerator)
+            e0_mae = e0_mae_ev(model, e0_pred, true_e0, batch_data, accelerator)
         
         # Backpropagate loss through computational graph to fill .grad attribute of model parameter tensors
         accelerator.backward(loss) 
@@ -662,7 +677,7 @@ def run_training(
                 f.write(f"Final Validation Graphs: {config.get('final_val_size', 0)}\n")
                 f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
-                f.write("E0 Loss columns are lambda_e0-weighted normalized L1; E0 MAE eV columns are unnormalized absolute errors.\n")
+                f.write("E0 Loss columns are lambda_e0-weighted per-absorber normalized L1; E0 MAE eV columns are unnormalized absolute errors.\n")
                 f.write("-" * 40 + "\n")
                 f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0 Loss':<12} {'V E0 Loss':<12} {'T E0 MAE (eV)':<13} {'V E0 MAE (eV)':<13} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
                 f.write("-" * 214 + "\n")
@@ -961,15 +976,27 @@ def main(cfg: DictConfig):
         basis_scales=cfg.model.basis_scales,
         emin=cfg.model.emin,
         emax=cfg.model.emax,
+        num_energy_points=cfg.model.num_energy_points,
         dropout=cfg.model.get('dropout', 0.1),
         global_bg=cfg.model.get('global_bg', True),
+        spectrum_readout=cfg.model.get('spectrum_readout', 'gaussian'),
         pred_E0=cfg.model.get('pred_E0', False)
     ).to(device)
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
     
-    if cfg.model.get('pred_E0', False) and hasattr(dataset, 'e0_mean'):
-        model.e0_mean.fill_(dataset.e0_mean)
-        model.e0_std.fill_(dataset.e0_std)
+    if cfg.model.get('pred_E0', False) and hasattr(dataset, 'e0_mean_by_z'):
+        n_stats = dataset.e0_mean_by_z.numel()
+        if n_stats > model.e0_mean_by_z.numel():
+            raise ValueError(
+                "E0 normalization statistics contain absorber Z values above "
+                f"model.max_z={cfg.model.max_z}. Increase model.max_z."
+            )
+        model.e0_mean_by_z.zero_()
+        model.e0_std_by_z.fill_(1.0)
+        model.e0_count_by_z.zero_()
+        model.e0_mean_by_z[:n_stats].copy_(dataset.e0_mean_by_z)
+        model.e0_std_by_z[:n_stats].copy_(dataset.e0_std_by_z)
+        model.e0_count_by_z[:n_stats].copy_(dataset.e0_count_by_z)
 
     
     # Optimization & Criterion parameters
