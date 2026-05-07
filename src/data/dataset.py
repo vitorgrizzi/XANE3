@@ -196,6 +196,7 @@ class XANESDataset(InMemoryDataset):
         root: str,
         db_path: str | None = None,
         processed_path: str | None = None,
+        processed_file_name: str | None = None,
         r_max: float = 5.0,
         emin: float = -30.0,
         emax: float = 100.0,
@@ -248,6 +249,7 @@ class XANESDataset(InMemoryDataset):
               that tell us where each graph begins and ends. 
         """
         self.db_path = db_path
+        self._processed_file_name = processed_file_name
         self.r_max = r_max
         self.emin = emin
         self.emax = emax
@@ -419,6 +421,8 @@ class XANESDataset(InMemoryDataset):
     # ------------------------------------------------------------------
     @property
     def processed_file_names(self):
+        if self._processed_file_name is not None:
+            return [self._processed_file_name]
         return [
             xanes_processed_file_name(
                 dataset_backend="in_memory",

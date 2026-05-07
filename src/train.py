@@ -152,11 +152,17 @@ def resolve_processed_dataset_path(dataset_path, db_path, root_path):
 
     extension = os.path.splitext(dataset_path)[1].lower()
     if extension == ".pt":
+        processed_dir = os.path.dirname(dataset_path)
+        if os.path.basename(processed_dir) != "processed":
+            raise ValueError(
+                "In-memory data.dataset_path must point to a file inside the dataset "
+                f"processed/ directory, got: {dataset_path}"
+            )
         return {
             "dataset_backend": "in_memory",
             "processed_path": dataset_path,
-            "root": None,
-            "processed_file_name": None,
+            "root": os.path.dirname(processed_dir),
+            "processed_file_name": os.path.basename(dataset_path),
         }
     if extension != ".db":
         raise ValueError(

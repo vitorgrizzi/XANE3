@@ -18,8 +18,6 @@ model:
   emax: 45.0 # maximum relative energy, 100 for inhouse FDMNES data; choose from DB audit coverage
   num_energy_points: 180 # number of energy points, must match the processed cache suffix (e.g. e180)
   dropout: 0.1 # dropout rate
-  # In data.preprocessing.energy_grid_mode="fixed", emin/emax/num_energy_points define the interpolation grid.
-  # In data.preprocessing.energy_grid_mode="native", num_energy_points is the per-row output length.
 
 training:
   lr: 1e-3 # learning rate
@@ -39,8 +37,7 @@ training:
   grad_clip: 5.0 # gradient clipping value
   mixed_precision: "bf16" # Accelerate mixed precision mode: "no", "fp16", or "bf16"
   allow_tf32: false # allow TensorFloat-32 CUDA matmul/cuDNN kernels for fp32 ops
-  run_dir: null # optional output directory; null creates <data.root>/runs/runN
-  # Relative artifact paths are written inside the selected run directory.
+  run_dir: "./" # optional directory to save produced files (log, best model, plots); null creates <data.root>/runs/runN
   save_path: "best_model.pt" # path to save the best model
   load_path: null # path to load the model from
   log_path: "training.log" # path to save the training log
@@ -49,7 +46,7 @@ training:
 data:
   root: "/lcrc/globalscratch/vferreiragrizzi/gnn_xanes/" # base directory for relative dataset/split paths and default runs
   dataset_path: null # processed .pt or processed/...db graph cache
-  train_indices_path: null # optional training index file
+  train_indices_path: null # optional training index file; generate indices paths with `src/data/make_splits.py`
   val_indices_path: null # optional per-epoch validation index file
   final_val_indices_path: null # optional final validation index file
   num_workers: 3 # DataLoader worker processes per training process/GPU; 0 loads in the rank process
@@ -57,7 +54,7 @@ data:
   val_fraction: 0.2 # fallback validation fraction when no index files are given
   preprocessing:
     enabled: false # build/rebuild the processed cache from db_path if dataset_path is null
-    db_path: null # raw ASE SQLite database used only for preprocessing; relative paths are resolved under data.root
+    db_path: null # raw ASE SQLite database used only for preprocessing
     backend: "on_disk" # "on_disk" for large/distributed datasets, "in_memory" for small .pt caches
     on_disk_backend: "sqlite" # PyG OnDiskDataset backend
     r_max: 5.0 # maximum graph radius

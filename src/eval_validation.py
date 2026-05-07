@@ -38,6 +38,13 @@ def resolved_dataset_from_config(data_config, db_override=None):
         if extension == ".pt":
             dataset_backend = "in_memory"
             processed_path = dataset_path
+            processed_dir = os.path.dirname(dataset_path)
+            if os.path.basename(processed_dir) != "processed":
+                raise ValueError(
+                    "In-memory data.dataset_path must point to a file inside a processed/ directory"
+                )
+            root_path = os.path.dirname(processed_dir)
+            processed_file_name = os.path.basename(dataset_path)
         elif extension == ".db":
             dataset_backend = "on_disk"
             processed_dir = os.path.dirname(dataset_path)
