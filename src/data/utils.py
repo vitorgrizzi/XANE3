@@ -82,12 +82,11 @@ def smooth_signal(y_arr, window=5):
     return np.convolve(y_arr, kernel, mode="same")
 
 
-def estimate_local_edge_energy(x_arr, y_arr, e0_tabulated):
+def estimate_local_edge_energy(x_arr, y_arr, e0_reference):
     """
     We estimate the edge energy from the absolute spectrum using the following procedure:
 
-    1) Use the `xraydb` tabulated edge energy as the reference center for the absorbing
-       element and edge.
+    1) Use a trusted reference energy as the center for the local search.
     
     2) Define a local absolute-energy search interval around that reference using
       `EDGE_SEARCH_WINDOW`.
@@ -102,16 +101,16 @@ def estimate_local_edge_energy(x_arr, y_arr, e0_tabulated):
        be our estimated edge energy. 
     """
     lo, hi = EDGE_SEARCH_WINDOW
-    mask = (x_arr >= e0_tabulated + lo) & (x_arr <= e0_tabulated + hi)
+    mask = (x_arr >= e0_reference + lo) & (x_arr <= e0_reference + hi)
     if mask.sum() < 3:
         raise ValueError(
-            "not enough spectrum points near the tabulated edge to estimate E0_calc"
+            "not enough spectrum points near the reference edge to estimate E0_calc"
         )
 
     x_window = x_arr[mask]
 
     # Normalize spectrum for `EDGE_THRESHOLD` to have a physical meaning
-    rel_spectrum = np.column_stack([x_arr - e0_tabulated, y_arr])
+    rel_spectrum = np.column_stack([x_arr - e0_reference, y_arr])
     norm_xas, _ = normalize_spectrum(rel_spectrum, E0=0.0)
     y_onset = smooth_signal(norm_xas[:, 1][mask]) # smooth spectrum for reliable derivatives
 
@@ -119,7 +118,7 @@ def estimate_local_edge_energy(x_arr, y_arr, e0_tabulated):
     if crossings.size:
         center = float(x_window[crossings[0]])
     else:
-        center = e0_tabulated
+        center = e0_reference
 
     deriv_mask = (
         (x_window >= center - EDGE_DERIVATIVE_HALF_WIDTH)

@@ -123,13 +123,18 @@ class XANES_E3GNN(nn.Module):
             n_basis=num_basis, emin=emin, emax=emax, scales_ratios=basis_scales, global_bg=global_bg
         )
         
-    def forward(self, data):
+    def forward(self, data, energy_grid=None, return_spectra=False):
         """
         Args:
             data: PyG Data object with pos, z, edge_index, edge_shift,
                   batch, absorber_mask.  ``edge_shift`` carries the
                   Cartesian PBC displacement so that the true edge
                   vector is ``pos[dst] - pos[src] + edge_shift``.
+            energy_grid: Optional energy grid used when ``return_spectra`` is True.
+            return_spectra: If True, return reconstructed spectra instead of
+                  Gaussian basis coefficients. This keeps distributed training
+                  on the DDP ``forward`` path instead of calling custom methods
+                  on the wrapped module.
         """
         # Fallback for data.z vs data.x
         if hasattr(data, 'z') and data.z is not None:
@@ -224,14 +229,39 @@ class XANES_E3GNN(nn.Module):
             z_readout_e0 = z_readout.detach()
             e0 = self.e0_readout(z_readout_e0)
             
+        if return_spectra:
+            return self._spectra_from_coeffs(coeffs, data, energy_grid), e0
+
         return coeffs, e0
-    
-    def predict_spectra(self, data, energy_grid):
-        coeffs, e0 = self.forward(data) # coeffs: [n_graphs_in_batch, n_basis], e0: [n_graphs_in_batch, 1]
-            
+
+    def _spectra_from_coeffs(self, coeffs, data, energy_grid=None):
+        if energy_grid is None:
+            energy_grid = getattr(data, "energy", None)
+        if energy_grid is None:
+            raise ValueError("energy_grid must be provided unless data.energy is present")
+
         energy_grid = energy_grid.to(coeffs.device) # device guard
-        basis_matrix = self.basis(energy_grid) # [N_E, n_basis]
-        
-        spectra = torch.matmul(coeffs, basis_matrix.T) # [n_graphs_in_batch, N_E]
-        
+        basis_matrix = self.basis(energy_grid)
+
+        if basis_matrix.dim() == 2:
+            spectra = torch.matmul(coeffs, basis_matrix.T) # [n_graphs_in_batch, N_E]
+        elif basis_matrix.dim() == 3:
+            if basis_matrix.size(0) == 1 and coeffs.size(0) > 1:
+                basis_matrix = basis_matrix.expand(coeffs.size(0), -1, -1)
+            if basis_matrix.size(0) != coeffs.size(0):
+                raise ValueError(
+                    "batched energy grid first dimension must match the number "
+                    f"of graphs ({basis_matrix.size(0)} != {coeffs.size(0)})"
+                )
+            spectra = torch.einsum("bk,bek->be", coeffs, basis_matrix)
+        else:
+            raise ValueError(
+                f"energy_grid must have shape [N_E] or [B, N_E], got {tuple(energy_grid.shape)}"
+            )
+
+        return spectra
+
+    def predict_spectra(self, data, energy_grid=None):
+        coeffs, e0 = self.forward(data) # coeffs: [n_graphs_in_batch, n_basis], e0: [n_graphs_in_batch, 1]
+        spectra = self._spectra_from_coeffs(coeffs, data, energy_grid)
         return spectra, e0

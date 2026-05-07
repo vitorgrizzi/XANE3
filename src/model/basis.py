@@ -72,26 +72,27 @@ class MultiScaleGaussianBasis(nn.Module):
         Evaluate the basis functions on the provided energy grid.
         
         Args:
-            energy_grid (torch.Tensor): Shape [N_E], energy points.
+            energy_grid (torch.Tensor): Shape [N_E] for a shared grid or
+                                        [B, N_E] for per-graph native grids.
             
         Returns:
-            torch.Tensor: Basis matrix B of shape [N_E, n_basis].
-                          B[i, j] = exp(- (E_i - mu_j)^2 / (2*sigma_j^2))
+            torch.Tensor: Basis matrix with shape [N_E, n_basis] or
+                          [B, N_E, n_basis].
         """
-        # [N_E, 1] - [1, n_basis] -> [N_E, n_basis]
-        x_mu_diff = energy_grid.unsqueeze(1) - self.centers.unsqueeze(0)
+        # [..., N_E, 1] - [n_basis] -> [..., N_E, n_basis]
+        x_mu_diff = energy_grid.unsqueeze(-1) - self.centers
 
         # Avoid clamping sigmas as they are fixed, but applying clamping just in case
-        sigmas = self.sigmas.unsqueeze(0).clamp(min=1e-4) # [1, n_basis]
+        sigmas = self.sigmas.clamp(min=1e-4) # [n_basis]
 
-        B = torch.exp(-(x_mu_diff**2) / (2*sigmas**2)) # [N_E, n_basis]
+        B = torch.exp(-(x_mu_diff**2) / (2*sigmas**2))
         
         if self.global_bg:
             # Clamp width to prevent division by zero or overly sharp step that causes NaNs
             bg_width = self.bg_width.clamp(min=1e-3)
             # Sigmoid models the cumulative edge step background
-            bg = torch.sigmoid((energy_grid - self.bg_center) / bg_width) # [N_E]
-            B = torch.cat([B, bg.unsqueeze(1)], dim=1) # [N_E, n_basis + 1]
+            bg = torch.sigmoid((energy_grid - self.bg_center) / bg_width)
+            B = torch.cat([B, bg.unsqueeze(-1)], dim=-1)
             # sigmoid is f(x) = 1 / (1 + exp(-(x-x0)/w)). In the limit of bg_width -> 0, 
             # this becomes a step function. In the limit of bg_width -> inf, this becomes 
             # a constant y=0.5. Also, bg_center is the center of the sigmoid (when the 

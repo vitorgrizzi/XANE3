@@ -2,7 +2,7 @@ defaults:
   - _self_
 
 model:
-  max_z: 92     # maximum atomic number the model can handle, sets the size of AtomicEmbedding lookup table
+  max_z: 100    # maximum atomic number the model can handle, sets the size of AtomicEmbedding lookup table
   num_layers: 4 # number of message passing layers
   lmax: 2       # maximum angular momentum
   mul_0: 32     # number of basis functions for l=0
@@ -11,48 +11,63 @@ model:
   radial_basis_type: "bessel" # type of radial basis functions to use, can be "bessel" or "gaussian"
   num_radial: 16 # number of radial basis functions used to encode interatomic distances 
   global_bg: true # whether to use a global background for the edge step
-  basis_scales: [0.1, 0.5, 1.0, 2.0, 4.0] # intial variances of readout Gaussian basis functions [0.1, 0.3, 0.5, 0.75, 1.25, 2.0, 3.5]
+  basis_scales: [0.1, 0.5, 1.0, 2.0, 4.0] # intial variances of readout Gaussian basis functions
   num_basis: 200  # number of readout Gaussians basis functions 
-  pred_E0: false # whether to predict absolute edge energy
+  pred_E0: true # whether to predict absolute edge energy
   emin: -5.0 # minimum relative energy, -30 for inhouse FDMNES data; MP XAS windows are often short
   emax: 45.0 # maximum relative energy, 100 for inhouse FDMNES data; choose from DB audit coverage
-  num_energy_points: 150 # number of energy points
+  num_energy_points: 180 # number of energy points, must match the processed cache suffix (e.g. e180)
   dropout: 0.1 # dropout rate
-  # emin, emax, num_energy_points must match the values used in the dataset creation
 
 training:
   lr: 1e-3 # learning rate
   batch_size: 12 # batch size
-  epochs: 200 # number of epochs
+  epochs: 200 # number of epochs, used when number_of_steps is null
+  number_of_steps: 50000 # optional optimizer-step budget; when set, training stops by steps instead of epochs
   weight_decay: 0.01 # weight decay
-  lambda_grad: 11.0 # regularization factor for the gradient matching loss
-  lambda_lap: 8.0 # regularization factor for the laplacian (2nd deriv) loss
+  lambda_grad: 11.0 # gradient regularization strength
+  lambda_lap: 8.0 # laplacian (2nd derivative) regularization strength
   lambda_e0: 0.01 # regularization factor for the E0 L1 loss
   use_loss_annealing: true # gradually turn on laplacian/derivative losses
-  warmup_epochs: 20 # number of epochs to train with pure MSE loss
-  fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties
-  patience: 15 # number of epochs to wait for improvement before stopping
+  warmup_epochs: 20 # number of epochs to train with pure MSE loss when training by epochs
+  fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties when training by epochs
+  warmup_steps: 5000 # optional pure-MSE optimizer steps when number_of_steps is set; defaults to warmup_epochs * steps_per_epoch
+  fade_steps: 5000 # optional ramp optimizer steps when number_of_steps is set; defaults to fade_epochs * steps_per_epoch
+  patience: 15 # number of validation rounds to wait for improvement before stopping
   grad_clip: 5.0 # gradient clipping value
+  mixed_precision: "bf16" # Accelerate mixed precision mode: "no", "fp16", or "bf16"
+  allow_tf32: false # allow TensorFloat-32 CUDA matmul/cuDNN kernels for fp32 ops
+  run_dir: "./" # optional directory to save produced files (log, best model, plots); null creates <data.root>/runs/runN
   save_path: "best_model.pt" # path to save the best model
   load_path: null # path to load the model from
   log_path: "training.log" # path to save the training log
   num_val_samples: 6 # Number of validation plots to generate after training, set to 0 to disable
 
 data:
-  root: "/lcrc/globalscratch/vferreiragrizzi/gnn_xanes/" # root directory for the dataset
-  db_path: null # path to xanes_dataset.db (set via CLI or override)
-  dataset_backend: "on_disk" # "on_disk" for large/distributed datasets, "in_memory" for small .pt caches
-  on_disk_backend: "sqlite" # PyG OnDiskDataset backend
-  processed_path: null # direct path to .pt file, only used with dataset_backend="in_memory"
-  num_workers: 0 # number of workers for data loading
-  r_max: 5.0 # maximum radius
-  preprocess: false # whether to preprocess the data
-  spectrum_normalization: "robust_local" # "edge_step", "robust_local", or "none"
-  e0_filter_range: null # [min_e0, max_e0] range to filter the dataset (set `null` for all), e.g. [7050, 7150] for Fe K-edge
+  root: "/lcrc/globalscratch/vferreiragrizzi/gnn_xanes/" # base directory for relative dataset/split paths and default runs
+  dataset_path: null # processed .pt or processed/...db graph cache
+  train_indices_path: null # optional training index file; generate indices paths with `src/data/make_splits.py`
+  val_indices_path: null # optional per-epoch validation index file
+  final_val_indices_path: null # optional final validation index file
+  num_workers: 3 # DataLoader worker processes per training process/GPU; 0 loads in the rank process
+  split_seed: 42 # seed for fallback random train/validation split when no index files are given
+  val_fraction: 0.2 # fallback validation fraction when no index files are given
+  preprocessing:
+    enabled: false # build/rebuild the processed cache from db_path if dataset_path is null
+    db_path: null # raw ASE SQLite database used only for preprocessing
+    backend: "on_disk" # "on_disk" for large/distributed datasets, "in_memory" for small .pt caches
+    on_disk_backend: "sqlite" # PyG OnDiskDataset backend
+    r_max: 5.0 # maximum graph radius
+    energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" keeps energy bounds and resamples length
+    spectrum_normalization: "robust_local" # "edge_step", "robust_local", or "none"
+    e0_filter_range: null # [min_e0, max_e0] range to filter the dataset; null keeps all edges
+    require_e0_in_grid: true # skip spectra whose relative-energy grid does not include 0 eV
 
 inference:
   energy_axis: "absolute" # "relative" or "absolute"
-  e0_source: "tabulated" # "tabulated" or "predicted"
+  e0_source: "predicted" # "predicted" by default; use "stored" for samples with trusted E0 values
+  batch_size: 24 # validation batch size per process; null falls back to training.batch_size
+  num_workers: 4 # validation DataLoader workers per process; null falls back to data.num_workers
 
 wandb:
   project: "xanes_e3gnn" # project name

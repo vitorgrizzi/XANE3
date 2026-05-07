@@ -6,7 +6,6 @@ from typing import List, Optional
 
 import torch
 
-
 @dataclass
 class ModelConfig:
     """Configuration for XANES_E3GNN architecture."""
@@ -30,9 +29,19 @@ class TrainingConfig:
     lr: float = 1e-3
     batch_size: int = 4
     epochs: int = 100
-    lambda_grad: float = 0.5
+    number_of_steps: Optional[int] = None
+    lambda_grad: float = 11.0
+    lambda_lap: float = 8.0
+    lambda_e0: float = 1.0
+    normalize_derivative_losses: bool = True
+    derivative_reference_de: Optional[float] = (100.0 - (-30.0)) / (150 - 1)
     patience: int = 15
     grad_clip: float = 5.0
+    warmup_steps: Optional[int] = None
+    fade_steps: Optional[int] = None
+    mixed_precision: str = "bf16"
+    allow_tf32: bool = True
+    run_dir: Optional[str] = None
     save_path: Optional[str] = "best_model.pt"
     device: Optional[str] = None  # auto-detect if None
 
@@ -68,19 +77,36 @@ def build_from_configs(model_cfg: ModelConfig, train_cfg: TrainingConfig):
         emax=model_cfg.emax,
     )
 
-    criterion = SpectrumLoss(lambda_grad=train_cfg.lambda_grad)
+    criterion = SpectrumLoss(
+        lambda_grad=train_cfg.lambda_grad,
+        lambda_lap=train_cfg.lambda_lap,
+        lambda_e0=train_cfg.lambda_e0,
+        normalize_derivative_losses=train_cfg.normalize_derivative_losses,
+        derivative_reference_de=train_cfg.derivative_reference_de,
+    )
     energy_grid = torch.linspace(model_cfg.emin, model_cfg.emax, 100)
 
     config = {
         'lr': train_cfg.lr,
         'batch_size': train_cfg.batch_size,
         'epochs': train_cfg.epochs,
+        'number_of_steps': train_cfg.number_of_steps,
         'criterion': criterion,
         'energy_grid': energy_grid,
+        'lambda_grad': train_cfg.lambda_grad,
+        'lambda_lap': train_cfg.lambda_lap,
+        'lambda_e0': train_cfg.lambda_e0,
+        'normalize_derivative_losses': train_cfg.normalize_derivative_losses,
+        'derivative_reference_de': train_cfg.derivative_reference_de,
+        'run_dir': train_cfg.run_dir,
         'save_path': train_cfg.save_path,
         'device': train_cfg.get_device(),
         'patience': train_cfg.patience,
         'grad_clip': train_cfg.grad_clip,
+        'warmup_steps': train_cfg.warmup_steps,
+        'fade_steps': train_cfg.fade_steps,
+        'mixed_precision': train_cfg.mixed_precision,
+        'allow_tf32': train_cfg.allow_tf32,
     }
 
     return model, criterion, config

@@ -3,6 +3,15 @@ Inference script for predicting XANES spectra from structure files.
 
 Usage:
     python src/inference.py --checkpoint best_model.pt --structure structure.cif
+
+Native-grid checkpoints use each sample's stored energy grid when it is
+available. Standalone structure inference has no stored grid, so native-grid
+checkpoints require an explicit output grid via --emin and --emax relative to 
+the Fermi energy. However, in `data.native` mode, if the model didn't see data 
+for that particular structure in the requested energy range during training, it 
+will be forced to extrapolate. In `data.fixed` mode this is not a problem because 
+we have data for all samples in [model.emin, model.emax] range and inference 
+is always performed within that fixed grid, so extrapolation doesn't occur.
 """
 import argparse
 import os
@@ -18,17 +27,49 @@ from src.data import XANESDataset, atoms_to_graph
 
 DEFAULT_INFERENCE_CONFIG = {
     "energy_axis": "absolute",
-    "e0_source": "tabulated",
+    "e0_source": "predicted",
 }
 DEFAULT_SPECTRUM_NORMALIZATION = "edge_step"
+VALID_E0_SOURCES = {"predicted", "stored"}
+PREPROCESSING_DATA_KEYS = (
+    "r_max",
+    "energy_grid_mode",
+    "spectrum_normalization",
+    "filter_multiple_absorbers",
+    "e0_filter_range",
+    "require_e0_in_grid",
+)
+
+
+def inference_e0_source(inference_config):
+    cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
+    e0_source = cfg.get("e0_source", "predicted")
+    if e0_source not in VALID_E0_SOURCES:
+        raise ValueError(
+            f"Unknown inference e0_source: {e0_source!r}. Expected one of "
+            "'predicted' or 'stored'."
+        )
+    return e0_source
 
 
 def checkpoint_spectrum_normalization(data_config, checkpoint=None):
     if checkpoint is not None and checkpoint.get("spectrum_normalization") is not None:
         return checkpoint["spectrum_normalization"]
-    return (data_config or {}).get(
-        "spectrum_normalization", DEFAULT_SPECTRUM_NORMALIZATION
+    preprocess_config = ((data_config or {}).get("preprocessing") or {})
+    return preprocess_config.get(
+        "spectrum_normalization",
+        (data_config or {}).get("spectrum_normalization", DEFAULT_SPECTRUM_NORMALIZATION),
     )
+
+
+def flatten_checkpoint_data_config(data_config, spectrum_normalization):
+    flat_config = dict(data_config or {})
+    preprocess_config = flat_config.get("preprocessing") or {}
+    for key in PREPROCESSING_DATA_KEYS:
+        if key in preprocess_config and key not in flat_config:
+            flat_config[key] = preprocess_config[key]
+    flat_config["spectrum_normalization"] = spectrum_normalization
+    return flat_config
 
 
 def load_model(checkpoint_path, device):
@@ -46,7 +87,7 @@ def load_model(checkpoint_path, device):
         spectrum_normalization = checkpoint_spectrum_normalization(
             data_config, checkpoint
         )
-        data_config = {**(data_config or {}), "spectrum_normalization": spectrum_normalization}
+        data_config = flatten_checkpoint_data_config(data_config, spectrum_normalization)
         inference_config = {
             **DEFAULT_INFERENCE_CONFIG,
             **(checkpoint.get('inference_config') or {}),
@@ -94,27 +135,159 @@ def unnormalize_predicted_e0(model, e0_pred):
     return (e0_pred.item() * model.e0_std.item()) + model.e0_mean.item()
 
 
-def resolve_energy_axis(energy_grid, inference_config, row_e0=None, predicted_e0=None):
+def resolve_energy_axis(
+    energy_grid,
+    inference_config,
+    row_e0=None,
+    predicted_e0=None,
+):
     """Return the requested plotting/saving energy axis and the E0 value used."""
     cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
+    e0_source = inference_e0_source(cfg)
     if cfg.get("energy_axis") != "absolute":
         return energy_grid, None
 
-    if cfg.get("e0_source") == "predicted":
+    if e0_source == "predicted":
         if predicted_e0 is not None:
             return energy_grid + predicted_e0, predicted_e0
-        return energy_grid, None
+        raise ValueError(
+            "inference requested e0_source='predicted', but the checkpoint does "
+            "not provide predicted E0. Train with model.pred_E0=true, use "
+            "energy_axis='relative', or use e0_source='stored' for DB rows that "
+            "carry trustworthy E0 metadata."
+        )
 
     if row_e0 is not None:
         row_e0 = float(row_e0)
         return energy_grid + row_e0, row_e0
 
-    return energy_grid, None
+    raise ValueError(
+        "inference requested e0_source='stored', but this sample does not carry "
+        "stored E0 metadata. Use e0_source='predicted' with a checkpoint trained "
+        "with model.pred_E0=true, or set energy_axis='relative'."
+    )
+
+
+def resolve_structure_energy_axis(
+    energy_grid,
+    inference_config,
+    predicted_e0=None,
+):
+    """
+    Resolve the energy axis for standalone structures that have no stored row E0.
+
+    Standalone structures do not carry stored E0 metadata, so absolute-axis
+    inference requires a checkpoint with a predicted E0 head.
+    """
+    energies, e0 = resolve_energy_axis(
+        energy_grid,
+        inference_config,
+        predicted_e0=predicted_e0,
+    )
+    source = "predicted" if e0 is not None else None
+    return energies, e0, source
 
 
 def e0_label(inference_config):
-    cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
-    return cfg.get("e0_source", "tabulated")
+    return inference_e0_source(inference_config)
+
+
+def _format_energy_bounds(bounds):
+    if bounds is None:
+        return None
+    return f"[{float(bounds[0]):.3f}, {float(bounds[1]):.3f}] eV"
+
+
+def build_explicit_energy_grid(
+    emin,
+    emax,
+    num_energy_points=None,
+    energy_step=None,
+    default_num_energy_points=None,
+    allowed_bounds=None,
+):
+    """Build a user-requested relative inference grid, or return None."""
+    if emin is None and emax is None:
+        if energy_step is not None:
+            raise ValueError("--de requires --emin and --emax to define the inference interval.")
+        return None
+    if emin is None or emax is None:
+        raise ValueError("Both --emin and --emax are required to define an inference grid.")
+    if num_energy_points is not None and energy_step is not None:
+        raise ValueError("Use either --num_energy_points or --de, not both.")
+    emin = float(emin)
+    emax = float(emax)
+    if emin >= emax:
+        raise ValueError("--emin must be smaller than --emax.")
+    if allowed_bounds is not None:
+        allowed_emin, allowed_emax = map(float, allowed_bounds)
+        if emin < allowed_emin or emax > allowed_emax:
+            raise ValueError(
+                f"Requested inference grid [{emin:.3f}, {emax:.3f}] eV must "
+                f"fall within the checkpoint energy span "
+                f"{_format_energy_bounds((allowed_emin, allowed_emax))}. "
+                "Choose --emin and --emax inside the configured model.emin/model.emax range."
+            )
+    if energy_step is not None:
+        energy_step = float(energy_step)
+        if energy_step <= 0.0:
+            raise ValueError("--de must be positive.")
+        num_energy_points = int(round((emax - emin) / energy_step)) + 1
+    elif num_energy_points is None:
+        num_energy_points = default_num_energy_points
+
+    if num_energy_points is None:
+        raise ValueError("Either --num_energy_points, --de, or a checkpoint default point count is required.")
+    num_energy_points = int(num_energy_points)
+    if num_energy_points < 2:
+        raise ValueError("--num_energy_points must be at least 2.")
+    return np.linspace(emin, emax, int(num_energy_points), dtype=float)
+
+
+def stored_energy_grid_from_target(target):
+    """Read a sorted relative energy grid from row.data['xanes'] when available."""
+    if target is None:
+        return None
+
+    target_arr = np.asarray(target, dtype=float)
+    if target_arr.ndim != 2 or target_arr.shape[1] < 2:
+        return None
+
+    energy = target_arr[:, 0]
+    finite = np.isfinite(energy)
+    if finite.sum() < 2:
+        return None
+    return np.sort(energy[finite])
+
+
+def prediction_grid_for_sample(
+    data_config,
+    target=None,
+    explicit_energy_grid=None,
+    sample_label="sample",
+    allowed_bounds=None,
+):
+    """Resolve the relative grid used for prediction."""
+    energy_grid_mode = (data_config or {}).get("energy_grid_mode", "fixed")
+    if energy_grid_mode != "native":
+        return explicit_energy_grid
+
+    stored_grid = stored_energy_grid_from_target(target)
+    if stored_grid is not None:
+        return stored_grid
+    if explicit_energy_grid is not None:
+        return explicit_energy_grid
+
+    raise ValueError(
+        f"Checkpoint was trained with data.energy_grid_mode='native', but {sample_label} "
+        "does not carry a stored energy grid. Pass --emin and --emax "
+        "(optionally --de or --num_energy_points) to choose the inference relative grid"
+        + (
+            f" within the checkpoint energy span {_format_energy_bounds(allowed_bounds)}."
+            if allowed_bounds is not None
+            else "."
+        )
+    )
 
 
 def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMALIZATION):
@@ -134,7 +307,7 @@ def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMAL
     return norm_xas
 
 
-def predict(model, atoms, r_max, device, num_energy_points=100):
+def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None):
     """Predicts the spectrum for an ASE Atoms object."""
     # Convert Atoms to PyG Data
     data = atoms_to_graph(atoms, r_max=r_max)
@@ -144,13 +317,16 @@ def predict(model, atoms, r_max, device, num_energy_points=100):
     data = data.to(device)
     
     with torch.no_grad():
-        # We use the energy grid parameters from the model's basis settings
-        energy_grid = torch.linspace(
-            model.basis.emin, 
-            model.basis.emax, 
-            num_energy_points,
-            device=device
-        ) 
+        if energy_grid is None:
+            # We use the energy grid parameters from the model's basis settings
+            energy_grid = torch.linspace(
+                model.basis.emin,
+                model.basis.emax,
+                num_energy_points,
+                device=device
+            )
+        else:
+            energy_grid = torch.as_tensor(energy_grid, dtype=torch.float, device=device)
         
         spectrum, e0 = model.predict_spectra(data, energy_grid)
         
@@ -209,6 +385,10 @@ def main():
     parser.add_argument("--output", type=str, default="prediction.png", help="Path to save the plot or NPZ results")
     parser.add_argument("--tag_absorbers", type=int, nargs='+', help="Specific indices of absorber atoms (set tag=1)")
     parser.add_argument("--absorber_z", type=int, help="Atomic number (Z) of absorbers to auto-tag")
+    parser.add_argument("--emin", type=float, help="Minimum relative energy for an explicit inference grid")
+    parser.add_argument("--emax", type=float, help="Maximum relative energy for an explicit inference grid")
+    parser.add_argument("--num_energy_points", type=int, help="Number of points for the inference grid")
+    parser.add_argument("--de", "--dE", dest="energy_step", type=float, help="Approximate energy spacing in eV for the inference grid")
     
     args = parser.parse_args()
     
@@ -223,7 +403,28 @@ def main():
     
     # Configuration aliases
     r_max = data_config['r_max']
-    num_e_points = model_config['num_energy_points']
+    default_num_e_points = model_config['num_energy_points']
+    num_e_points = (
+        args.num_energy_points
+        if args.num_energy_points is not None
+        else default_num_e_points
+    )
+    if num_e_points < 2:
+        parser.error("--num_energy_points must be at least 2.")
+    checkpoint_energy_bounds = (model_config['emin'], model_config['emax'])
+    try:
+        explicit_energy_grid = build_explicit_energy_grid(
+            args.emin,
+            args.emax,
+            num_energy_points=args.num_energy_points,
+            energy_step=args.energy_step,
+            default_num_energy_points=default_num_e_points,
+            allowed_bounds=checkpoint_energy_bounds,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if explicit_energy_grid is not None:
+        num_e_points = len(explicit_energy_grid)
 
     # CASE 1: Single structure file
     if args.structure:
@@ -233,19 +434,32 @@ def main():
         
         print("Running inference...")
         try:
-            energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
-            energies_plot, e0_plot = resolve_energy_axis(
-                energies, inference_config, predicted_e0=e0_pred
+            prediction_grid = prediction_grid_for_sample(
+                data_config,
+                explicit_energy_grid=explicit_energy_grid,
+                sample_label="standalone structure",
+                allowed_bounds=checkpoint_energy_bounds,
+            )
+            energies, intensities, e0_pred = predict(
+                model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
+            )
+            energies_plot, e0_plot, e0_plot_source = resolve_structure_energy_axis(
+                energies,
+                inference_config,
+                predicted_e0=e0_pred,
             )
             if e0_plot is not None:
-                title = f"Predicted XANES (E0 {e0_label(inference_config)}: {e0_plot:.2f} eV): {os.path.basename(args.structure)}"
+                title = f"Predicted XANES (E0 {e0_plot_source}: {e0_plot:.2f} eV): {os.path.basename(args.structure)}"
             else:
                 title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
                 
             plot_spectrum(energies_plot, intensities, title, args.output)
             print(f"Prediction saved to {args.output}")
         except ValueError as e:
-            print(f"Error: {e}\nTip: Ensure absorber atoms are tagged (tag=1).")
+            tip = ""
+            if "absorber" in str(e).lower() or "tag" in str(e).lower():
+                tip = "\nTip: Ensure absorber atoms are tagged (tag=1)."
+            print(f"Error: {e}{tip}")
 
     # CASE 2: ASE Database batch inference
     elif args.db:
@@ -266,17 +480,33 @@ def main():
                         'id': row.id,
                         'source': row.get('source', 'unknown')
                     }
-                    
-                    energies, intensities, e0_pred = predict(model, atoms, r_max, device, num_e_points)
+
+                    target = row.data.get('xanes', None)
+                    prediction_grid = prediction_grid_for_sample(
+                        data_config,
+                        target=target,
+                        explicit_energy_grid=explicit_energy_grid,
+                        sample_label=f"DB row {row.id}",
+                        allowed_bounds=checkpoint_energy_bounds,
+                    )
+
+                    energies, intensities, e0_pred = predict(
+                        model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
+                    )
                     row_e0 = row.get('E0', None)
                     energies_plot, e0_plot = resolve_energy_axis(
-                        energies, inference_config, row_e0=row_e0, predicted_e0=e0_pred
+                        energies,
+                        inference_config,
+                        row_e0=row_e0,
+                        predicted_e0=e0_pred,
                     )
                     if e0_pred is not None:
                         res_dict['E0_pred'] = e0_pred
                     if e0_plot is not None:
-                        title = f"Predicted XANES (E0 {e0_label(inference_config)}: {e0_plot:.2f} eV): DB ID {row.id}"
+                        e0_plot_source = e0_label(inference_config)
+                        title = f"Predicted XANES (E0 {e0_plot_source}: {e0_plot:.2f} eV): DB ID {row.id}"
                         res_dict['E0'] = e0_plot
+                        res_dict['E0_source'] = e0_plot_source
                     else:
                         title = f"Predicted XANES Spectrum: DB ID {row.id}"
                         
@@ -285,7 +515,6 @@ def main():
                     results.append(res_dict)
                     
                     if args.plot_db:
-                        target = row.data.get('xanes', None)
                         if target is not None:
                             try:
                                 target = np.asarray(target)
