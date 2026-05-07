@@ -97,7 +97,7 @@ class XANES_E3GNN(nn.Module):
         
         # 4. Readout Head
         # Dynamically compute readout dimension based on active irreps
-        readout_dim = mul_0 + mul_0 # s_a + context
+        readout_dim = mul_0 + mul_0 + mul_0 # s_a + context + initial absorber embedding
         if lmax >= 1 and mul_1 > 0:
             readout_dim += mul_1
         if lmax >= 2 and mul_2 > 0:
@@ -122,7 +122,7 @@ class XANES_E3GNN(nn.Module):
         
         self.pred_E0 = pred_E0
         if self.pred_E0:
-            e0_readout_dim = readout_dim + mul_0
+            e0_readout_dim = readout_dim
             # Separate pooling for E0
             # self.pooling_e0 = AbsorberQueryAttention(
             #     irep_in=self.irreps_hidden,
@@ -221,6 +221,10 @@ class XANES_E3GNN(nn.Module):
         # Extracting scalar node features
         s_a = scatter_add(s_node, batch_abs, dim=0, dim_size=num_graphs) / n_abs
         readout_parts.append(s_a)
+
+        # Direct absorber-identity signal from the initial atomic embedding.
+        z_abs0 = scatter_add(h0[mask], batch_abs, dim=0, dim_size=num_graphs) / n_abs
+        readout_parts.append(z_abs0)
         
         # Finding absorbers context from attention pooling
         c = self.pooling(h, mask, batch) 
@@ -248,11 +252,9 @@ class XANES_E3GNN(nn.Module):
         e0 = None
         if self.pred_E0:
             # Disconnects the E0 head from the rest of the network
-            # z_readout already contains all the available invariant features
+            # z_readout already contains all the available invariant features,
+            # including the direct absorber-identity signal from h0.
             z_readout_e0 = z_readout.detach()
-            # h0 adds a direct absorber-identity signal for the absolute E0 scale
-            z_abs0 = scatter_add(h0[mask], batch_abs, dim=0, dim_size=num_graphs) / n_abs
-            z_readout_e0 = torch.cat([z_readout_e0, z_abs0.detach()], dim=1)
             e0 = self.e0_readout(z_readout_e0)
             
         if return_spectra:
