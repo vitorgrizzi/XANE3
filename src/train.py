@@ -664,7 +664,7 @@ def run_training(
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
                 f.write("E0 Loss columns are lambda_e0-weighted normalized L1; E0 MAE eV columns are unnormalized absolute errors.\n")
                 f.write("-" * 40 + "\n")
-                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0 Loss':<12} {'V E0 Loss':<12} {'T E0 MAE eV':<13} {'V E0 MAE eV':<13} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0 Loss':<12} {'V E0 Loss':<12} {'T E0 MAE (eV)':<13} {'V E0 MAE (eV)':<13} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
                 f.write("-" * 214 + "\n")
         elif log_path and start_epoch > 0:
             with open(log_path, 'a') as f:
