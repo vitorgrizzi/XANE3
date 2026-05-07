@@ -376,7 +376,7 @@ def resolve_derivative_reference_de(training_config):
     if all(value is None for value in values):
         emin = -30.0
         emax = 100.0
-        num_points = 180
+        num_points = 150
     else:
         emin = float(values[0])
         emax = float(values[1])

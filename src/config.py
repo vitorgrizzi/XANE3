@@ -34,7 +34,7 @@ class TrainingConfig:
     lambda_lap: float = 8.0
     lambda_e0: float = 1.0
     normalize_derivative_losses: bool = True
-    derivative_reference_de: Optional[float] = (100.0 - (-30.0)) / (180 - 1)
+    derivative_reference_de: Optional[float] = (100.0 - (-30.0)) / (150 - 1)
     patience: int = 15
     grad_clip: float = 5.0
     warmup_steps: Optional[int] = None

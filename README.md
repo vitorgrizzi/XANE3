@@ -247,7 +247,7 @@ training:
 ```
 
 By default, derivative losses are normalized against the `[-30, 100]` grid with
-180 points, so these values have the same strength as the old tuned setup on
+150 points, so these values have the same strength as the old tuned setup on
 that reference grid. On other grids, the gradient loss is scaled by
 `(dE / reference_dE)^2` and the
 Laplacian loss by `(dE / reference_dE)^4`.
