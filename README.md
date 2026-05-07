@@ -137,7 +137,9 @@ Training can build the PyG cache automatically, but explicit preprocessing is re
 python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root /path/to/graph_cache_root --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 180 --energy_grid_mode native --spectrum_normalization robust_local --preprocess
 ```
 
-The cache is written under `<root>/processed/`. For `dataset_backend: "on_disk"`, point training at the same `data.root`; `data.processed_path` is only for legacy in-memory `.pt` caches. In native-grid mode, `emin` and `emax` are still used by the model to initialize the Gaussian basis range, but they are not used to filter the dataset or define a shared interpolation grid.
+The cache is written under `<root>/processed/`. In native-grid mode, `emin` and
+`emax` are still used by the model to initialize the Gaussian basis range, but
+they are not used to filter the dataset or define a shared interpolation grid.
 
 ## Train
 
@@ -153,22 +155,29 @@ model:
 
 data:
   root: "/path/to/graph_cache_root"
-  graph_cache_path: "/path/to/graph_cache_root/processed/data_rmax5.0_native_e180_robust_local_e0in.db"
-  db_path: null
-  dataset_backend: "on_disk"
-  on_disk_backend: "sqlite"
-  processed_path: null
-  r_max: 5.0
-  energy_grid_mode: "native"
-  spectrum_normalization: "robust_local"
-  e0_filter_range: null
-  require_e0_in_grid: true
-  preprocess: false
+  dataset_path: "processed/data_rmax5.0_native_e180_robust_local_e0in.db"
+  preprocessing:
+    enabled: false
+    backend: "on_disk"
+    on_disk_backend: "sqlite"
+    r_max: 5.0
+    energy_grid_mode: "native"
+    spectrum_normalization: "robust_local"
+    e0_filter_range: null
+    require_e0_in_grid: true
 ```
 
 `model.max_z` must be at least the largest atomic number present in the graph cache. The current MP-scale config uses `100`, which covers the Z=93 and Z=94 rows present in the large cache. If `max_z` is too small, the atomic embedding lookup will fail on GPU with an index-out-of-bounds error.
 
-After the on-disk cache exists, training only needs `data.root` plus the same graph parameters (`r_max`, energy grid mode, expected point count, and normalization). You can also set `data.graph_cache_path` directly to the processed `.db`; the trainer infers `data.root` from that path and verifies that the filename matches the configured graph parameters. Keep `db_path: null` for distributed training unless you intentionally want training startup to build a missing cache from a raw ASE database.
+After a processed cache exists, set `data.dataset_path` to either a `.pt`
+in-memory cache or a `processed/...db` on-disk cache. Relative dataset and split
+paths are resolved under `data.root`; absolute paths still work. The trainer
+infers the dataset backend from the file extension. Keep raw database paths
+under `data.preprocessing.db_path`, and leave that null for distributed training
+unless you intentionally want training startup to build a missing cache from a
+raw ASE database. The `data.preprocessing` block records the graph-building
+settings used to create the cache and is also used when training must build a
+cache because `data.dataset_path` is null.
 
 For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and choose a wider energy grid such as `[-30, 100]`. For MP data, inspect coverage first:
 
@@ -204,11 +213,11 @@ model:
   num_energy_points: 180
 
 data:
-  graph_cache_path: "/path/to/processed/data_rmax5.0_native_e180_robust_local_e0in.db"
-  db_path: null
-  train_indices_path: "splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/train_small.txt"
-  val_indices_path: "splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_tune.txt"
-  final_val_indices_path: "splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_final.txt"
+  root: "/path/to/graph_cache_root"
+  dataset_path: "processed/data_rmax5.0_native_e180_robust_local_e0in.db"
+  train_indices_path: "processed/splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/train_small.txt"
+  val_indices_path: "processed/splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_tune.txt"
+  final_val_indices_path: "processed/splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_final.txt"
 ```
 
 `val_indices_path` is evaluated after every epoch and written to
@@ -227,6 +236,21 @@ training:
 Set `number_of_steps: null` to train by full epochs instead. When `number_of_steps`
 is set, loss annealing uses `warmup_steps` and `fade_steps`; when it is null,
 annealing uses `warmup_epochs` and `fade_epochs`.
+
+Derivative losses can be normalized to a reference energy spacing so the same
+regularization strengths remain comparable across grids:
+
+```yaml
+training:
+  lambda_grad: 11.0
+  lambda_lap: 8.0
+```
+
+By default, derivative losses are normalized against the `[-30, 100]` grid with
+180 points, so these values have the same strength as the old tuned setup on
+that reference grid. On other grids, the gradient loss is scaled by
+`(dE / reference_dE)^2` and the
+Laplacian loss by `(dE / reference_dE)^4`.
 
 On A100-class GPUs, the default training config uses BF16 mixed precision and allows TF32 kernels for remaining fp32 CUDA matmul/cuDNN operations:
 
@@ -316,8 +340,8 @@ Notes:
 - `training.batch_size` is per process/GPU. With four GPUs and `batch_size: 12`, each optimizer update sees a global batch of 48 graphs after all ranks finish their local batch.
 - `inference.batch_size` controls the validation loaders used after each epoch and for the final validation set. It falls back to `training.batch_size` when null.
 - `inference.num_workers` controls validation DataLoader workers per process. It falls back to `data.num_workers` when null.
-- With `data.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared relative-energy grid used for training.
-- With `data.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while `model.emin` and `model.emax` define the Gaussian basis initialization/readout range.
+- With `data.preprocessing.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared relative-energy grid used for training.
+- With `data.preprocessing.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while `model.emin` and `model.emax` define the Gaussian basis initialization/readout range.
 - Set `training.number_of_steps` to stop by optimizer updates instead of full epochs.
 - `data.num_workers` is DataLoader workers per training process. With four GPU processes and `num_workers: 1`, the job creates four DataLoader workers. `num_workers: 0` loads inside each rank process with no background prefetch.
 - `training.save_path` defaults to `best_model.pt`, resolved inside the current run directory unless an absolute path is provided.
@@ -326,7 +350,7 @@ Notes:
 - `training.mixed_precision` is passed to Hugging Face Accelerate; `training.allow_tf32` sets PyTorch's process-wide CUDA TF32 backend flags.
 - W&B is disabled by default with `wandb.mode: "disabled"`.
 - `Accelerator` handles device placement, distributed data loading, gradient synchronization, metric reduction, and main-process checkpoint/plot writing.
-- For full MP-scale training, use `dataset_backend: "on_disk"` and preprocess once before launching multiple GPU processes. Use `dataset_backend: "in_memory"` only for small datasets or existing `.pt` graph caches.
+- For full MP-scale training, point `data.dataset_path` at a processed `.db` cache and preprocess once before launching multiple GPU processes. Use `.pt` caches only for small in-memory datasets.
 - On shared HPC nodes, set CPU math-library thread counts low before a multi-GPU launch if you see `libgomp: Thread creation failed`, for example `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`, and `BLIS_NUM_THREADS=1`.
 
 ## Inference And Plot Axes
@@ -345,7 +369,7 @@ By default, absolute-axis inference uses the model-predicted `E0`. For DB infere
 
 For standalone structure inference there is no stored row `E0`, so absolute-axis inference requires `model.pred_E0: true`. If the checkpoint does not provide predicted `E0`, inference raises instead of falling back to external edge references. If `energy_axis: "relative"`, outputs stay on the relative prediction grid.
 
-For checkpoints trained with `data.energy_grid_mode: "native"`, DB inference uses each row's stored `row.data["xanes"][:, 0]` grid. A standalone structure has no native grid attached, so you must pass an explicit output grid with `--emin` and `--emax`; otherwise inference raises instead of silently spreading `num_energy_points` across the full Gaussian basis span. The requested standalone range must fall inside the checkpoint's configured `model.emin`/`model.emax` span. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length.
+For checkpoints trained with `data.preprocessing.energy_grid_mode: "native"`, DB inference uses each row's stored `row.data["xanes"][:, 0]` grid. A standalone structure has no native grid attached, so you must pass an explicit output grid with `--emin` and `--emax`; otherwise inference raises instead of silently spreading `num_energy_points` across the full Gaussian basis span. The requested standalone range must fall inside the checkpoint's configured `model.emin`/`model.emax` span. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length.
 
 The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. Database inference uses that value when normalizing target spectra for comparison plots, so a model trained with `edge_step` is compared against edge-step-normalized targets and a model trained with `robust_local` is compared against robust-local-normalized targets.
 

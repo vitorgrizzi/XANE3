@@ -11,9 +11,8 @@ import wandb
 from accelerate import Accelerator
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
-from src.data.dataset import build_xanes_dataset, xanes_processed_file_name
+from src.data.dataset import build_xanes_dataset
 from src.visualization import generate_validation_plots
-
 
 def normalize_mixed_precision(value):
     """Return an Accelerate-compatible mixed precision mode."""
@@ -127,48 +126,57 @@ def build_train_validation_splits(dataset, data_config):
 
 
 def resolve_split_paths(data_config):
+    root_path = hydra.utils.to_absolute_path(data_config.get("root", "."))
     resolved = OmegaConf.to_container(data_config, resolve=True)
     for key in ("train_indices_path", "val_indices_path", "final_val_indices_path"):
         if resolved.get(key):
-            resolved[key] = hydra.utils.to_absolute_path(resolved[key])
+            resolved[key] = resolve_data_path(resolved[key], root_path)
     return resolved
 
 
-def resolve_on_disk_graph_cache_path(graph_cache_path, root_path, db_path, cfg):
-    graph_cache_path = hydra.utils.to_absolute_path(graph_cache_path)
+def resolve_data_path(path, root_path):
+    if os.path.isabs(path):
+        return path
+    return os.path.normpath(os.path.join(root_path, path))
+
+
+def resolve_processed_dataset_path(dataset_path, db_path, root_path):
+    dataset_path = resolve_data_path(dataset_path, root_path)
     if db_path is not None:
         raise ValueError(
-            "data.db_path is for the raw ASE database and must be null when "
-            "data.graph_cache_path points directly to a processed graph cache."
+            "data.preprocessing.db_path is for the raw ASE database and must be null when "
+            "data.dataset_path points directly to a processed graph cache."
         )
-    if not os.path.exists(graph_cache_path):
-        raise FileNotFoundError(f"Processed graph cache not found: {graph_cache_path}")
+    if not os.path.exists(dataset_path):
+        raise FileNotFoundError(f"Processed graph cache not found: {dataset_path}")
 
-    processed_dir = os.path.dirname(graph_cache_path)
+    extension = os.path.splitext(dataset_path)[1].lower()
+    if extension == ".pt":
+        return {
+            "dataset_backend": "in_memory",
+            "processed_path": dataset_path,
+            "root": None,
+            "processed_file_name": None,
+        }
+    if extension != ".db":
+        raise ValueError(
+            "data.dataset_path must point to either an in-memory .pt cache "
+            f"or an on-disk .db cache, got: {dataset_path}"
+        )
+
+    processed_dir = os.path.dirname(dataset_path)
     if os.path.basename(processed_dir) != "processed":
         raise ValueError(
-            "data.graph_cache_path must point to a file inside the dataset "
-            f"processed/ directory, got: {graph_cache_path}"
+            "On-disk data.dataset_path must point to a file inside the dataset "
+            f"processed/ directory, got: {dataset_path}"
         )
 
-    expected_name = xanes_processed_file_name(
-        dataset_backend="on_disk",
-        r_max=cfg.data.r_max,
-        emin=cfg.model.emin,
-        emax=cfg.model.emax,
-        num_energy_points=cfg.model.num_energy_points,
-        spectrum_normalization=cfg.data.get("spectrum_normalization", "edge_step"),
-        energy_grid_mode=cfg.data.get("energy_grid_mode", "fixed"),
-        require_e0_in_grid=cfg.data.get("require_e0_in_grid", True),
-    )
-    if os.path.basename(graph_cache_path) != expected_name:
-        raise ValueError(
-            "data.graph_cache_path does not match the configured graph-cache "
-            f"parameters. Expected a file named {expected_name!r}, got "
-            f"{os.path.basename(graph_cache_path)!r}."
-        )
-
-    return os.path.dirname(processed_dir), None
+    return {
+        "dataset_backend": "on_disk",
+        "processed_path": None,
+        "root": os.path.dirname(processed_dir),
+        "processed_file_name": os.path.basename(dataset_path),
+    }
 
 
 def create_next_run_dir(root_path):
@@ -243,6 +251,21 @@ def save_run_config_snapshot(cfg, run_dir):
     return output_path
 
 
+def e0_mae_ev(model, pred_e0, true_e0, accelerator):
+    if pred_e0 is None or true_e0 is None:
+        return torch.zeros((), device=accelerator.device)
+
+    unwrapped_model = accelerator.unwrap_model(model)
+    if not hasattr(unwrapped_model, "e0_mean") or not hasattr(unwrapped_model, "e0_std"):
+        return torch.zeros((), device=pred_e0.device)
+
+    e0_mean = unwrapped_model.e0_mean.to(device=pred_e0.device, dtype=pred_e0.dtype)
+    e0_std = unwrapped_model.e0_std.to(device=pred_e0.device, dtype=pred_e0.dtype)
+    pred_e0_ev = pred_e0 * e0_std + e0_mean
+    true_e0_ev = true_e0 * e0_std + e0_mean
+    return torch.mean(torch.abs(pred_e0_ev - true_e0_ev))
+
+
 def validate(model, loader, criterion, device, energy_grid, accelerator):
     model.eval()
     total_loss = 0.0
@@ -250,6 +273,7 @@ def validate(model, loader, criterion, device, energy_grid, accelerator):
     total_grad = 0.0
     total_lap = 0.0
     total_e0 = 0.0
+    total_e0_mae_ev = 0.0
     total_graphs = 0
     # No need to compute gradients for validation
     with torch.no_grad():
@@ -257,28 +281,32 @@ def validate(model, loader, criterion, device, energy_grid, accelerator):
             data = data.to(device)
             batch_energy_grid = resolve_batch_energy_grid(data, energy_grid)
             spectra_pred, e0_pred = model(data, batch_energy_grid, return_spectra=True)
-            loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, batch_energy_grid, e0_pred, data.E0.view(-1, 1))
+            true_e0 = data.E0.view(-1, 1)
+            loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, batch_energy_grid, e0_pred, true_e0)
+            e0_mae = e0_mae_ev(model, e0_pred, true_e0, accelerator)
             n_graphs = data.num_graphs
             total_loss += loss.item() * n_graphs
             total_mse += mse.item() * n_graphs
             total_grad += grad_loss.item() * n_graphs
             total_lap += lap_loss.item() * n_graphs
             total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
+            total_e0_mae_ev += e0_mae.item() * n_graphs
             total_graphs += n_graphs
 
-    metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_graphs], device=device)
+    metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_e0_mae_ev, total_graphs], device=device)
     metrics = accelerator.reduce(metrics, reduction="sum")
     
-    n = metrics[5].item()
+    n = metrics[6].item()
     if n == 0: n = 1
-    return metrics[0].item() / n, metrics[1].item() / n, metrics[2].item() / n, metrics[3].item() / n, metrics[4].item() / n
+    return metrics[0].item() / n, metrics[1].item() / n, metrics[2].item() / n, metrics[3].item() / n, metrics[4].item() / n, metrics[5].item() / n
 
 
 def format_metric_line(label, metrics):
-    loss, mse, grad, lap, e0 = metrics
+    loss, mse, grad, lap, e0, e0_mae_ev_value = metrics
     return (
         f"{label}: loss={loss:.6f}, mse={mse:.6f}, "
-        f"grad={grad:.6f}, lap={lap:.6f}, e0={e0:.6f}"
+        f"grad={grad:.6f}, lap={lap:.6f}, e0_loss={e0:.6f}, "
+        f"e0_mae_ev={e0_mae_ev_value:.4f}"
     )
 
 
@@ -318,9 +346,51 @@ def resolve_step_annealing_config(config, steps_per_epoch):
     return warmup_steps, fade_steps
 
 
+def resolve_derivative_reference_de(training_config):
+    reference_de = training_config.get("derivative_reference_de")
+    if reference_de is not None:
+        reference_de = float(reference_de)
+        if reference_de <= 0:
+            raise ValueError(f"training.derivative_reference_de must be > 0, got {reference_de}")
+        return reference_de
+
+    keys = (
+        "derivative_reference_emin",
+        "derivative_reference_emax",
+        "derivative_reference_num_points",
+    )
+    values = [training_config.get(key) for key in keys]
+    if any(value is not None for value in values) and any(value is None for value in values):
+        raise ValueError(
+            "Set all of training.derivative_reference_emin, "
+            "training.derivative_reference_emax, and "
+            "training.derivative_reference_num_points, or set none of them."
+        )
+
+    if all(value is None for value in values):
+        emin = -30.0
+        emax = 100.0
+        num_points = 180
+    else:
+        emin = float(values[0])
+        emax = float(values[1])
+        num_points = int(values[2])
+    if num_points <= 1:
+        raise ValueError(
+            "training.derivative_reference_num_points must be > 1, "
+            f"got {num_points}"
+        )
+    if emax <= emin:
+        raise ValueError(
+            "training.derivative_reference_emax must be greater than "
+            f"training.derivative_reference_emin, got {emin} to {emax}"
+        )
+    return (emax - emin) / (num_points - 1)
+
+
 def apply_loss_annealing(criterion, config, epoch, global_step, steps_per_epoch, step_based):
-    max_lambda_grad = config.get('lambda_grad', 0.0)
-    max_lambda_lap = config.get('lambda_lap', 0.0)
+    max_lambda_grad = config.get('lambda_grad', 11.0)
+    max_lambda_lap = config.get('lambda_lap', 8.0)
     if not config.get('use_loss_annealing', False):
         criterion.lambda_grad = max_lambda_grad
         criterion.lambda_lap = max_lambda_lap
@@ -386,6 +456,7 @@ def train_epoch(
     total_grad = 0.0
     total_lap = 0.0
     total_e0 = 0.0
+    total_e0_mae_ev = 0.0
     total_graphs = 0
     steps_ran = 0
     grad_clip = config.get('grad_clip')
@@ -412,7 +483,10 @@ def train_epoch(
 
         batch_energy_grid = resolve_batch_energy_grid(batch_data, energy_grid)
         spectra_pred, e0_pred = model(batch_data, batch_energy_grid, return_spectra=True)
-        loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, batch_energy_grid, e0_pred, batch_data.E0.view(-1, 1))
+        true_e0 = batch_data.E0.view(-1, 1)
+        loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, batch_energy_grid, e0_pred, true_e0)
+        with torch.no_grad():
+            e0_mae = e0_mae_ev(model, e0_pred, true_e0, accelerator)
         
         # Backpropagate loss through computational graph to fill .grad attribute of model parameter tensors
         accelerator.backward(loss) 
@@ -432,14 +506,15 @@ def train_epoch(
         total_grad += grad_loss.item() * n_graphs
         total_lap += lap_loss.item() * n_graphs
         total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
+        total_e0_mae_ev += e0_mae.item() * n_graphs
         total_graphs += n_graphs
         global_step += 1
         steps_ran += 1
         
-    metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_graphs], device=device)
+    metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_e0_mae_ev, total_graphs], device=device)
     metrics = accelerator.reduce(metrics, reduction="sum")
     
-    n = metrics[5].item()
+    n = metrics[6].item()
     if n == 0: n = 1
     return (
         metrics[0].item() / n,
@@ -447,6 +522,7 @@ def train_epoch(
         metrics[2].item() / n,
         metrics[3].item() / n,
         metrics[4].item() / n,
+        metrics[5].item() / n,
         global_step,
         steps_ran,
     )
@@ -572,14 +648,18 @@ def run_training(
                 f.write(f"Patience: {config['patience']}\n")
                 f.write(f"Mixed Precision: {config.get('mixed_precision', 'no')}\n")
                 f.write(f"Allow TF32: {config.get('allow_tf32', False)}\n")
+                f.write(f"Normalize Derivative Losses: {config.get('normalize_derivative_losses', False)}\n")
+                if config.get('derivative_reference_de') is not None:
+                    f.write(f"Derivative Reference dE: {config['derivative_reference_de']:.8f} eV\n")
                 f.write(f"Train Graphs: {config.get('train_size', 'unknown')}\n")
                 f.write(f"Validation Graphs: {config.get('val_size', 'unknown')}\n")
                 f.write(f"Final Validation Graphs: {config.get('final_val_size', 0)}\n")
                 f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
+                f.write("E0 Loss columns are lambda_e0-weighted normalized L1; E0 MAE eV columns are unnormalized absolute errors.\n")
                 f.write("-" * 40 + "\n")
-                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0':<10} {'V E0':<10} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
-                f.write("-" * 182 + "\n")
+                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0 Loss':<12} {'V E0 Loss':<12} {'T E0 MAE eV':<13} {'V E0 MAE eV':<13} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+                f.write("-" * 214 + "\n")
         elif log_path and start_epoch > 0:
             with open(log_path, 'a') as f:
                 f.write(f"--- Resumed training from epoch {start_epoch + 1} ---\n")
@@ -598,7 +678,7 @@ def run_training(
             break
         epoch_start = time.time()
              
-        train_loss, train_mse, train_grad, train_lap, train_e0, global_step, steps_ran = train_epoch(
+        train_loss, train_mse, train_grad, train_lap, train_e0, train_e0_mae_ev, global_step, steps_ran = train_epoch(
             model,
             train_loader,
             optimizer,
@@ -615,7 +695,7 @@ def run_training(
         if steps_ran == 0:
             break
         optimizer.zero_grad(set_to_none=True)
-        val_loss, val_mse, val_grad, val_lap, val_e0 = validate(model, val_loader, criterion, device, energy_grid, accelerator)
+        val_loss, val_mse, val_grad, val_lap, val_e0, val_e0_mae_ev = validate(model, val_loader, criterion, device, energy_grid, accelerator)
         epoch_time_min = (time.time() - epoch_start) / 60
 
         annealing_complete = is_annealing_complete(
@@ -663,6 +743,8 @@ def run_training(
                     "val_lap": val_lap,
                     "train_e0": train_e0,
                     "val_e0": val_e0,
+                    "train_e0_mae_ev": train_e0_mae_ev,
+                    "val_e0_mae_ev": val_e0_mae_ev,
                     "lambda_grad": criterion.lambda_grad,
                     "lambda_lap": criterion.lambda_lap,
                     "lr": current_lr,
@@ -677,7 +759,8 @@ def run_training(
                     f.write(
                         f"{epoch+1:<8} {global_step:<10} {train_loss:<12.4f} {val_loss:<12.4f} "
                         f"{train_mse:<12.4f} {val_mse:<12.4f} {train_grad:<12.4f} {val_grad:<12.4f} "
-                        f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<10.4f} {val_e0:<10.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
+                        f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<12.4f} {val_e0:<12.4f} "
+                        f"{train_e0_mae_ev:<13.4f} {val_e0_mae_ev:<13.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
                     )
             
         # Checkpointing
@@ -696,7 +779,10 @@ def run_training(
                     'best_val_loss': best_val_loss,
                     'model_config': model_config,
                     'data_config': data_config,
-                    'spectrum_normalization': (data_config or {}).get('spectrum_normalization', 'edge_step'),
+                    'spectrum_normalization': (
+                        ((data_config or {}).get('preprocessing') or {})
+                        .get('spectrum_normalization', 'edge_step')
+                    ),
                     'inference_config': inference_config,
                     'run_dir': config.get('run_dir'),
                 }, save_path)
@@ -725,7 +811,7 @@ def run_training(
             print(f"{line} ({final_source})")
             if log_path:
                 with open(log_path, "a") as f:
-                    f.write("-" * 170 + "\n")
+                    f.write("-" * 214 + "\n")
                     f.write(f"{line} | Source: {final_source}\n")
 
 
@@ -733,7 +819,7 @@ def main(cfg: DictConfig):
     mixed_precision = normalize_mixed_precision(cfg.training.get('mixed_precision', 'no'))
     allow_tf32 = configure_torch_backends(cfg.training.get('allow_tf32', True))
     accelerator = Accelerator(mixed_precision=mixed_precision)
-    root_path = hydra.utils.to_absolute_path(cfg.data.root)
+    root_path = hydra.utils.to_absolute_path(cfg.data.get('root', '.'))
     configured_run_dir = cfg.training.get('run_dir')
     if configured_run_dir:
         configured_run_dir = hydra.utils.to_absolute_path(configured_run_dir)
@@ -770,37 +856,46 @@ def main(cfg: DictConfig):
         print(f"Allow TF32: {allow_tf32}")
 
     # 3. Data Loading
-    db_path = hydra.utils.to_absolute_path(cfg.data.get('db_path')) if cfg.data.get('db_path') else None
-    proc_path = hydra.utils.to_absolute_path(cfg.data.get('processed_path')) if cfg.data.get('processed_path') else None
-    graph_cache_path = cfg.data.get('graph_cache_path')
-    dataset_backend = cfg.data.get('dataset_backend', None)
-    if dataset_backend is None:
-        dataset_backend = 'on_disk' if graph_cache_path else ('in_memory' if proc_path else 'on_disk')
-    if graph_cache_path:
-        if dataset_backend != 'on_disk':
-            raise ValueError("data.graph_cache_path is only supported with dataset_backend='on_disk'")
-        root_path, db_path = resolve_on_disk_graph_cache_path(
-            graph_cache_path, root_path, db_path, cfg
-        )
-
-    dataset = build_xanes_dataset(
-        dataset_backend=dataset_backend,
-        on_disk_backend=cfg.data.get('on_disk_backend', 'sqlite'),
-        root=root_path,
-        db_path=db_path,
-        processed_path=proc_path,
-        r_max=cfg.data.r_max,
-        emin=cfg.model.emin,
-        emax=cfg.model.emax,
-        num_energy_points=cfg.model.num_energy_points,
-        energy_grid_mode=cfg.data.get('energy_grid_mode', 'fixed'),
-        preprocess=cfg.data.get('preprocess', False),
-        filter_multiple_absorbers=cfg.data.get('filter_multiple_absorbers', False),
-        e0_filter_range=cfg.data.get('e0_filter_range', None),
-        require_e0_in_grid=cfg.data.get('require_e0_in_grid', True),
-        spectrum_normalization=cfg.data.get('spectrum_normalization', 'edge_step'),
-        normalize_e0=cfg.model.get('pred_E0', False),
+    preprocess_cfg = cfg.data.get('preprocessing', {})
+    db_path = (
+        resolve_data_path(preprocess_cfg.get('db_path'), root_path)
+        if preprocess_cfg.get('db_path')
+        else None
     )
+    dataset_path = cfg.data.get('dataset_path')
+    dataset_backend = preprocess_cfg.get('backend', 'on_disk')
+    dataset_root_path = root_path
+    proc_path = None
+    processed_file_name = None
+    if dataset_path:
+        dataset_info = resolve_processed_dataset_path(dataset_path, db_path, root_path)
+        dataset_backend = dataset_info["dataset_backend"]
+        proc_path = dataset_info["processed_path"]
+        processed_file_name = dataset_info["processed_file_name"]
+        dataset_root_path = dataset_info["root"] or dataset_root_path
+        db_path = None
+
+    dataset_kwargs = {
+        "dataset_backend": dataset_backend,
+        "on_disk_backend": preprocess_cfg.get('on_disk_backend', 'sqlite'),
+        "root": dataset_root_path,
+        "db_path": db_path,
+        "processed_path": proc_path,
+        "r_max": preprocess_cfg.get('r_max', 5.0),
+        "emin": cfg.model.emin,
+        "emax": cfg.model.emax,
+        "num_energy_points": cfg.model.num_energy_points,
+        "energy_grid_mode": preprocess_cfg.get('energy_grid_mode', 'fixed'),
+        "preprocess": preprocess_cfg.get('enabled', False),
+        "filter_multiple_absorbers": preprocess_cfg.get('filter_multiple_absorbers', False),
+        "e0_filter_range": preprocess_cfg.get('e0_filter_range', None),
+        "require_e0_in_grid": preprocess_cfg.get('require_e0_in_grid', True),
+        "spectrum_normalization": preprocess_cfg.get('spectrum_normalization', 'edge_step'),
+        "normalize_e0": cfg.model.get('pred_E0', False),
+    }
+    if processed_file_name is not None:
+        dataset_kwargs["processed_file_name"] = processed_file_name
+    dataset = build_xanes_dataset(**dataset_kwargs)
     
     # Split dataset into train, tuning validation, and optional final validation.
     split_config = resolve_split_paths(cfg.data)
@@ -853,7 +948,7 @@ def main(cfg: DictConfig):
         mul_0=cfg.model.mul_0,
         mul_1=cfg.model.mul_1,
         mul_2=cfg.model.mul_2,
-        r_max=cfg.data.r_max,
+        r_max=preprocess_cfg.get('r_max', 5.0),
         num_basis=cfg.model.num_basis,
         num_radial=cfg.model.num_radial,
         radial_basis_type=cfg.model.get('radial_basis_type', 'bessel'),
@@ -864,7 +959,7 @@ def main(cfg: DictConfig):
         global_bg=cfg.model.get('global_bg', True),
         pred_E0=cfg.model.get('pred_E0', False)
     ).to(device)
-    model.spectrum_normalization = cfg.data.get('spectrum_normalization', 'edge_step')
+    model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
     
     if cfg.model.get('pred_E0', False) and hasattr(dataset, 'e0_mean'):
         model.e0_mean.fill_(dataset.e0_mean)
@@ -872,10 +967,20 @@ def main(cfg: DictConfig):
 
     
     # Optimization & Criterion parameters
-    lambda_grad = cfg.training.get('lambda_grad', 0.5)
-    lambda_lap = cfg.training.get('lambda_lap', 0.0)
+    lambda_grad = cfg.training.get('lambda_grad', 11.0)
+    lambda_lap = cfg.training.get('lambda_lap', 8.0)
     lambda_e0 = cfg.training.get('lambda_e0', 1.0)
-    criterion = SpectrumLoss(lambda_grad=lambda_grad, lambda_lap=lambda_lap, lambda_e0=lambda_e0)
+    derivative_reference_de = resolve_derivative_reference_de(cfg.training)
+    criterion = SpectrumLoss(
+        lambda_grad=lambda_grad,
+        lambda_lap=lambda_lap,
+        lambda_e0=lambda_e0,
+        normalize_derivative_losses=cfg.training.get(
+            'normalize_derivative_losses',
+            True,
+        ),
+        derivative_reference_de=derivative_reference_de,
+    )
     energy_grid = torch.linspace(cfg.model.emin, cfg.model.emax, cfg.model.num_energy_points).to(device)
     
     config = {
@@ -896,8 +1001,13 @@ def main(cfg: DictConfig):
         'grad_clip': cfg.training.grad_clip,
         'weight_decay': cfg.training.get('weight_decay', 0.01),
         'device': device,
-        'lambda_grad': cfg.training.get('lambda_grad', 0.0),
-        'lambda_lap': cfg.training.get('lambda_lap', 0.0),
+        'lambda_grad': cfg.training.get('lambda_grad', 11.0),
+        'lambda_lap': cfg.training.get('lambda_lap', 8.0),
+        'normalize_derivative_losses': cfg.training.get(
+            'normalize_derivative_losses',
+            True,
+        ),
+        'derivative_reference_de': derivative_reference_de,
         'use_loss_annealing': cfg.training.get('use_loss_annealing', False),
         'warmup_epochs': cfg.training.get('warmup_epochs', 0),
         'fade_epochs': cfg.training.get('fade_epochs', 1),

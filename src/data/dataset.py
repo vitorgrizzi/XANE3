@@ -482,8 +482,9 @@ class XANESDataset(InMemoryDataset):
         if self.db_path is None:
             raise RuntimeError(
                 "PyG is attempting to process the dataset (because the processed .pt cache "
-                "file was not found), but `db_path` is None. Please provide `data.db_path` "
-                "in your config or CLI arguments so the dataset can be built."
+                "file was not found), but `db_path` is None. Please provide "
+                "`data.preprocessing.db_path` in your config or CLI arguments so the "
+                "dataset can be built."
             )
 
         data_list = []
@@ -557,6 +558,7 @@ class XANESOnDiskDataset(OnDiskDataset):
         self,
         root: str,
         db_path: str | None = None,
+        processed_file_name: str | None = None,
         r_max: float = 5.0,
         emin: float = -30.0,
         emax: float = 100.0,
@@ -572,6 +574,7 @@ class XANESOnDiskDataset(OnDiskDataset):
         transform=None,
     ):
         self.db_path = db_path
+        self._processed_file_name = processed_file_name
         self.r_max = r_max
         self.emin = emin
         self.emax = emax
@@ -610,6 +613,8 @@ class XANESOnDiskDataset(OnDiskDataset):
 
     @property
     def processed_file_names(self):
+        if self._processed_file_name is not None:
+            return self._processed_file_name
         return xanes_processed_file_name(
             dataset_backend="on_disk",
             r_max=self.r_max,
@@ -632,8 +637,8 @@ class XANESOnDiskDataset(OnDiskDataset):
             raise RuntimeError(
                 "PyG is attempting to process the on-disk dataset (because the "
                 "processed cache was not found), but `db_path` is None. Please "
-                "provide `data.db_path` during preprocessing, or point `data.root` "
-                "at an existing processed on-disk dataset."
+                "provide `data.preprocessing.db_path` during preprocessing, or "
+                "point `data.dataset_path` at an existing processed on-disk dataset."
             )
 
         batch = []

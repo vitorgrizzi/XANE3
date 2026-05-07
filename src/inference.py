@@ -31,6 +31,14 @@ DEFAULT_INFERENCE_CONFIG = {
 }
 DEFAULT_SPECTRUM_NORMALIZATION = "edge_step"
 VALID_E0_SOURCES = {"predicted", "stored"}
+PREPROCESSING_DATA_KEYS = (
+    "r_max",
+    "energy_grid_mode",
+    "spectrum_normalization",
+    "filter_multiple_absorbers",
+    "e0_filter_range",
+    "require_e0_in_grid",
+)
 
 
 def inference_e0_source(inference_config):
@@ -47,9 +55,21 @@ def inference_e0_source(inference_config):
 def checkpoint_spectrum_normalization(data_config, checkpoint=None):
     if checkpoint is not None and checkpoint.get("spectrum_normalization") is not None:
         return checkpoint["spectrum_normalization"]
-    return (data_config or {}).get(
-        "spectrum_normalization", DEFAULT_SPECTRUM_NORMALIZATION
+    preprocess_config = ((data_config or {}).get("preprocessing") or {})
+    return preprocess_config.get(
+        "spectrum_normalization",
+        (data_config or {}).get("spectrum_normalization", DEFAULT_SPECTRUM_NORMALIZATION),
     )
+
+
+def flatten_checkpoint_data_config(data_config, spectrum_normalization):
+    flat_config = dict(data_config or {})
+    preprocess_config = flat_config.get("preprocessing") or {}
+    for key in PREPROCESSING_DATA_KEYS:
+        if key in preprocess_config and key not in flat_config:
+            flat_config[key] = preprocess_config[key]
+    flat_config["spectrum_normalization"] = spectrum_normalization
+    return flat_config
 
 
 def load_model(checkpoint_path, device):
@@ -67,7 +87,7 @@ def load_model(checkpoint_path, device):
         spectrum_normalization = checkpoint_spectrum_normalization(
             data_config, checkpoint
         )
-        data_config = {**(data_config or {}), "spectrum_normalization": spectrum_normalization}
+        data_config = flatten_checkpoint_data_config(data_config, spectrum_normalization)
         inference_config = {
             **DEFAULT_INFERENCE_CONFIG,
             **(checkpoint.get('inference_config') or {}),

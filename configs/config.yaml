@@ -18,8 +18,8 @@ model:
   emax: 45.0 # maximum relative energy, 100 for inhouse FDMNES data; choose from DB audit coverage
   num_energy_points: 180 # number of energy points, must match the processed cache suffix (e.g. e180)
   dropout: 0.1 # dropout rate
-  # In data.energy_grid_mode="fixed", emin/emax/num_energy_points define the interpolation grid.
-  # In data.energy_grid_mode="native", num_energy_points is the per-row output length.
+  # In data.preprocessing.energy_grid_mode="fixed", emin/emax/num_energy_points define the interpolation grid.
+  # In data.preprocessing.energy_grid_mode="native", num_energy_points is the per-row output length.
 
 training:
   lr: 1e-3 # learning rate
@@ -27,8 +27,8 @@ training:
   epochs: 200 # number of epochs, used when number_of_steps is null
   number_of_steps: 50000 # optional optimizer-step budget; when set, training stops by steps instead of epochs
   weight_decay: 0.01 # weight decay
-  lambda_grad: 11.0 # regularization factor for the gradient matching loss
-  lambda_lap: 8.0 # regularization factor for the laplacian (2nd deriv) loss
+  lambda_grad: 11.0 # gradient regularization strength
+  lambda_lap: 8.0 # laplacian (2nd derivative) regularization strength
   lambda_e0: 0.01 # regularization factor for the E0 L1 loss
   use_loss_annealing: true # gradually turn on laplacian/derivative losses
   warmup_epochs: 20 # number of epochs to train with pure MSE loss when training by epochs
@@ -47,24 +47,24 @@ training:
   num_val_samples: 6 # Number of validation plots to generate after training, set to 0 to disable
 
 data:
-  root: "/lcrc/globalscratch/vferreiragrizzi/gnn_xanes/" # root directory for the dataset
-  db_path: null # raw ASE SQLite database used only to build a missing graph cache
-  graph_cache_path: null # optional direct path to processed/...db graph cache for on_disk training
-  dataset_backend: "on_disk" # "on_disk" for large/distributed datasets, "in_memory" for small .pt caches
-  on_disk_backend: "sqlite" # PyG OnDiskDataset backend
-  processed_path: null # direct path to .pt file, only used with dataset_backend="in_memory"
-  train_indices_path: null # optional text file with graph indices for the training subset
-  val_indices_path: null # optional text file with graph indices evaluated after each epoch
-  final_val_indices_path: null # optional text file evaluated once after training converges
+  root: "/lcrc/globalscratch/vferreiragrizzi/gnn_xanes/" # base directory for relative dataset/split paths and default runs
+  dataset_path: null # processed .pt or processed/...db graph cache
+  train_indices_path: null # optional training index file
+  val_indices_path: null # optional per-epoch validation index file
+  final_val_indices_path: null # optional final validation index file
   num_workers: 3 # DataLoader worker processes per training process/GPU; 0 loads in the rank process
   split_seed: 42 # seed for fallback random train/validation split when no index files are given
   val_fraction: 0.2 # fallback validation fraction when no index files are given
-  r_max: 5.0 # maximum radius
-  preprocess: false # whether to preprocess the data
-  energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" keeps energy bounds and resamples length
-  spectrum_normalization: "robust_local" # "edge_step", "robust_local", or "none"
-  e0_filter_range: null # [min_e0, max_e0] range to filter the dataset (set `null` for all), e.g. [7050, 7150] for Fe K-edge
-  require_e0_in_grid: true # skip spectra whose relative-energy grid does not include 0 eV
+  preprocessing:
+    enabled: false # build/rebuild the processed cache from db_path if dataset_path is null
+    db_path: null # raw ASE SQLite database used only for preprocessing; relative paths are resolved under data.root
+    backend: "on_disk" # "on_disk" for large/distributed datasets, "in_memory" for small .pt caches
+    on_disk_backend: "sqlite" # PyG OnDiskDataset backend
+    r_max: 5.0 # maximum graph radius
+    energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" keeps energy bounds and resamples length
+    spectrum_normalization: "robust_local" # "edge_step", "robust_local", or "none"
+    e0_filter_range: null # [min_e0, max_e0] range to filter the dataset; null keeps all edges
+    require_e0_in_grid: true # skip spectra whose relative-energy grid does not include 0 eV
 
 inference:
   energy_axis: "absolute" # "relative" or "absolute"
