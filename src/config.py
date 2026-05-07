@@ -21,6 +21,8 @@ class ModelConfig:
     basis_scales: List[float] = field(default_factory=lambda: [0.1, 0.5, 1.0])
     emin: float = -10.0
     emax: float = 50.0
+    num_energy_points: int = 150
+    spectrum_readout: str = "gaussian"
 
 
 @dataclass
@@ -75,6 +77,8 @@ def build_from_configs(model_cfg: ModelConfig, train_cfg: TrainingConfig):
         basis_scales=model_cfg.basis_scales,
         emin=model_cfg.emin,
         emax=model_cfg.emax,
+        num_energy_points=model_cfg.num_energy_points,
+        spectrum_readout=model_cfg.spectrum_readout,
     )
 
     criterion = SpectrumLoss(
@@ -84,7 +88,7 @@ def build_from_configs(model_cfg: ModelConfig, train_cfg: TrainingConfig):
         normalize_derivative_losses=train_cfg.normalize_derivative_losses,
         derivative_reference_de=train_cfg.derivative_reference_de,
     )
-    energy_grid = torch.linspace(model_cfg.emin, model_cfg.emax, 100)
+    energy_grid = torch.linspace(model_cfg.emin, model_cfg.emax, model_cfg.num_energy_points)
 
     config = {
         'lr': train_cfg.lr,

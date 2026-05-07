@@ -11,9 +11,10 @@ import numpy as np
 import torch
 from ase import Atoms
 from ase.db import connect
+from torch_geometric.data import Batch, Data
 from torch_geometric.loader import DataLoader
 
-from src.data.dataset import XANESDataset, XANESOnDiskDataset
+from src.data.dataset import E0Normalization, XANESDataset, XANESOnDiskDataset, absorber_z_tensor
 
 
 def _make_test_db(db_path: str):
@@ -101,6 +102,40 @@ def _make_native_grid_test_db(db_path: str):
         e5 = np.linspace(5.0, 42.0, 100)
         y5 = 0.2 + np.exp(-((e5 - 22.0) ** 2) / 70.0)
         db.write(atoms, data={"xanes": np.column_stack([e5, y5])})
+
+
+def test_per_absorber_e0_normalization():
+    mean_by_z = torch.zeros(27)
+    std_by_z = torch.ones(27)
+    count_by_z = torch.zeros(27, dtype=torch.long)
+    mean_by_z[8] = 530.0
+    std_by_z[8] = 2.0
+    count_by_z[8] = 3
+    mean_by_z[26] = 7112.0
+    std_by_z[26] = 4.0
+    count_by_z[26] = 5
+
+    transform = E0Normalization(mean_by_z, std_by_z, count_by_z)
+    oxygen = Data(
+        z=torch.tensor([8, 8, 14]),
+        pos=torch.zeros(3, 3),
+        absorber_mask=torch.tensor([True, True, False]),
+        E0=torch.tensor([532.0]),
+    )
+    iron = Data(
+        z=torch.tensor([26, 8, 8]),
+        pos=torch.zeros(3, 3),
+        absorber_mask=torch.tensor([True, False, False]),
+        E0=torch.tensor([7108.0]),
+    )
+
+    oxygen = transform(oxygen)
+    iron = transform(iron)
+    assert torch.allclose(oxygen.E0, torch.tensor([1.0]))
+    assert torch.allclose(iron.E0, torch.tensor([-1.0]))
+
+    batch = Batch.from_data_list([oxygen, iron])
+    assert absorber_z_tensor(batch).tolist() == [8, 26]
 
 
 def test_xanes_dataset():
@@ -209,8 +244,10 @@ def test_xanes_on_disk_dataset():
         data = dataset[1]
         assert data.y.shape == (1, 150)
         assert data.absorber_mask.sum().item() == 3
-        assert hasattr(dataset, "e0_mean")
-        assert hasattr(dataset, "e0_std")
+        assert hasattr(dataset, "e0_mean_by_z")
+        assert hasattr(dataset, "e0_std_by_z")
+        assert hasattr(dataset, "e0_count_by_z")
+        assert dataset.e0_count_by_z[26].item() == 2
 
         dataset.close()
         dataset = XANESOnDiskDataset(
@@ -282,6 +319,7 @@ def test_xanes_on_disk_dataset_native_energy_grid():
 
 
 if __name__ == "__main__":
+    test_per_absorber_e0_normalization()
     test_xanes_dataset()
     test_xanes_on_disk_dataset()
     test_xanes_on_disk_dataset_native_energy_grid()

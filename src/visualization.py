@@ -4,6 +4,8 @@ import numpy as np
 import os
 import random
 
+from src.data import absorber_z_tensor
+
 
 DEFAULT_INFERENCE_CONFIG = {
     "energy_axis": "absolute",
@@ -23,25 +25,45 @@ def _inference_e0_source(inference_config):
     return source
 
 
-def _dataset_e0_stats(dataset):
+def _dataset_e0_stats(dataset, z_abs):
     current = dataset
     visited = set()
     while current is not None and id(current) not in visited:
         visited.add(id(current))
-        if hasattr(current, "e0_mean") and hasattr(current, "e0_std"):
-            return float(current.e0_mean), float(current.e0_std)
+        if (
+            hasattr(current, "e0_mean_by_z")
+            and hasattr(current, "e0_std_by_z")
+            and hasattr(current, "e0_count_by_z")
+            and z_abs < current.e0_count_by_z.numel()
+            and current.e0_count_by_z[z_abs].item() > 0
+        ):
+            return float(current.e0_mean_by_z[z_abs]), float(current.e0_std_by_z[z_abs])
         current = getattr(current, "dataset", None)
     return None, None
 
 
-def _unnormalize_e0(value, dataset=None, model=None):
-    mean, std = _dataset_e0_stats(dataset)
+def _model_e0_stats(model, z_abs):
+    if (
+        model is not None
+        and hasattr(model, "e0_mean_by_z")
+        and hasattr(model, "e0_std_by_z")
+        and hasattr(model, "e0_count_by_z")
+        and z_abs < model.e0_count_by_z.numel()
+        and model.e0_count_by_z[z_abs].item() > 0
+    ):
+        return float(model.e0_mean_by_z[z_abs].item()), float(model.e0_std_by_z[z_abs].item())
+    return None, None
+
+
+def _unnormalize_e0(value, data, dataset=None, model=None, prefer_model=False):
+    z_abs = int(absorber_z_tensor(data).item())
+    mean, std = _model_e0_stats(model, z_abs) if prefer_model else (None, None)
     if mean is None or std is None:
-        if model is not None and hasattr(model, "e0_mean") and hasattr(model, "e0_std"):
-            mean = float(model.e0_mean.item())
-            std = float(model.e0_std.item())
-        else:
-            return float(value)
+        mean, std = _dataset_e0_stats(dataset, z_abs)
+    if mean is None or std is None:
+        mean, std = _model_e0_stats(model, z_abs)
+    if mean is None or std is None:
+        return float(value)
     return float(value) * std + mean
 
 
@@ -53,7 +75,13 @@ def _resolve_plot_e0(data, e0_pred, model, dataset, inference_config):
 
     if source == "predicted":
         if e0_pred is not None:
-            return _unnormalize_e0(e0_pred.item(), dataset=dataset, model=model), cfg
+            return _unnormalize_e0(
+                e0_pred.item(),
+                data,
+                dataset=dataset,
+                model=model,
+                prefer_model=True,
+            ), cfg
         raise ValueError(
             "validation plotting requested e0_source='predicted', but the model "
             "did not return E0. Train with model.pred_E0=true, use "
@@ -62,7 +90,7 @@ def _resolve_plot_e0(data, e0_pred, model, dataset, inference_config):
         )
 
     if hasattr(data, "E0"):
-        return _unnormalize_e0(data.E0.item(), dataset=dataset, model=model), cfg
+        return _unnormalize_e0(data.E0.item(), data, dataset=dataset, model=model), cfg
 
     raise ValueError(
         "validation plotting requested e0_source='stored', but this sample does "
