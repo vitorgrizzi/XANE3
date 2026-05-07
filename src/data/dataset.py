@@ -200,6 +200,14 @@ def _compose_transform(existing_transform, new_transform):
 
 
 def _attach_e0_normalization(dataset):
+    """
+    Calculates per-absorber mean and standard deviation of the edge position
+    (E0) over the dataset and attaches the statistics as ``.e0_mean_by_z``,
+    ``.e0_std_by_z``, and ``.e0_count_by_z`` attributes to the dataset.
+    If ``dataset.transform`` already exists, it is extended with an
+    ``E0Normalization`` transform.  
+    """
+
     if len(dataset) == 0:
         return
 
@@ -207,6 +215,7 @@ def _attach_e0_normalization(dataset):
     if not hasattr(first, "E0") or first.E0 is None:
         return
 
+    # Do a first pass over the dataset and store the E0s for each element Z
     e0_by_z = {}
     max_z = 0
     for idx in range(len(dataset)):
@@ -216,6 +225,7 @@ def _attach_e0_normalization(dataset):
         e0_by_z.setdefault(z_abs, []).append(e0)
         max_z = max(max_z, z_abs)
 
+    # Attach the per-element stats (mean, std, count) to the dataset
     dataset.e0_mean_by_z = torch.zeros(max_z + 1, dtype=torch.float)
     dataset.e0_std_by_z = torch.ones(max_z + 1, dtype=torch.float)
     dataset.e0_count_by_z = torch.zeros(max_z + 1, dtype=torch.long)
@@ -226,6 +236,7 @@ def _attach_e0_normalization(dataset):
         dataset.e0_std_by_z[z_abs] = std if std.item() >= 1e-6 else 1.0
         dataset.e0_count_by_z[z_abs] = values.numel()
 
+    # Per-element Normalization of E0: each `Z` has its own E0 z-score
     dataset.transform = _compose_transform(
         dataset.transform,
         E0Normalization(dataset.e0_mean_by_z, dataset.e0_std_by_z, dataset.e0_count_by_z),
@@ -272,7 +283,6 @@ class XANESDataset(InMemoryDataset):
         energy_grid_mode: str = "fixed",
         spectrum_normalization: str = "edge_step",
         normalize_e0: bool = True,
-        mmap: bool = True,
         transform=None,
         pre_transform=None,
     ):
@@ -335,7 +345,7 @@ class XANESDataset(InMemoryDataset):
         # 1. Direct path loading
         if processed_path is not None and os.path.exists(processed_path):
             super().__init__(root, transform, pre_transform)
-            self._load_processed(processed_path, mmap=mmap)
+            self._load_processed(processed_path)
             if self.normalize_e0:
                 _attach_e0_normalization(self)
             return
@@ -354,7 +364,7 @@ class XANESDataset(InMemoryDataset):
 
         # 4. Load processed data into memory
         if os.path.exists(self.processed_paths[0]):
-            self._load_processed(self.processed_paths[0], mmap=mmap)
+            self._load_processed(self.processed_paths[0])
         # Note that processed_path is created by the super().__init__() method
 
         # 5. Normalize E0 on the fly via PyG transform
@@ -401,11 +411,8 @@ class XANESDataset(InMemoryDataset):
         mu_norm = (mu - pre_line) / step
         return np.column_stack([E, mu_norm]), np.column_stack([E, mu])
 
-    def _load_processed(self, path, mmap=True):
-        try:
-            self.load(path, mmap=mmap)
-        except TypeError:
-            self.load(path)
+    def _load_processed(self, path):
+        self.load(path)
 
     @staticmethod
     def normalize_xanes_robust_local(
@@ -774,7 +781,6 @@ def build_xanes_dataset(
     """
     if dataset_backend == "on_disk":
         processed_path = kwargs.pop("processed_path", None)
-        kwargs.pop("mmap", None)
         if processed_path is not None:
             raise ValueError(
                 "`processed_path` points to an in-memory .pt cache and is not "
