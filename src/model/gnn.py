@@ -39,6 +39,8 @@ class XANES_E3GNN(nn.Module):
         self.emax = emax
         self.num_energy_points = num_energy_points
         self.max_z = max_z
+        self.register_buffer('spectrum_scale_by_z', torch.ones(max_z + 1))
+        self.register_buffer('spectrum_scale_count_by_z', torch.zeros(max_z + 1, dtype=torch.long))
         
         # Store multiplicities for use in forward()
         self.mul_0 = mul_0

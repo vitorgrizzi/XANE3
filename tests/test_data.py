@@ -14,7 +14,13 @@ from ase.db import connect
 from torch_geometric.data import Batch, Data
 from torch_geometric.loader import DataLoader
 
-from src.data.dataset import E0Normalization, XANESDataset, XANESOnDiskDataset, absorber_z_tensor
+from src.data.dataset import (
+    E0Normalization,
+    XANESDataset,
+    XANESOnDiskDataset,
+    absorber_z_tensor,
+    unscale_spectra,
+)
 
 
 def _make_test_db(db_path: str):
@@ -159,7 +165,7 @@ def test_xanes_dataset():
             emin=-30.0,
             emax=100.0,
             num_energy_points=num_e,
-            spectrum_normalization="robust_local",
+            spectrum_normalization="per_element",
         )
 
         # --- Count: one graph per DB row, with one or more absorber atoms per mask ---
@@ -175,6 +181,7 @@ def test_xanes_dataset():
             assert hasattr(data, "edge_shift"), f"Graph {i}: missing edge_shift"
             assert hasattr(data, "absorber_mask"), f"Graph {i}: missing absorber_mask"
             assert hasattr(data, "y"), f"Graph {i}: missing y"
+            assert hasattr(data, "spectrum_scale"), f"Graph {i}: missing spectrum_scale"
 
             # Shapes
             n = data.z.size(0)
@@ -184,6 +191,7 @@ def test_xanes_dataset():
             assert data.edge_shift.shape == (e, 3), f"Graph {i}: bad edge_shift shape"
             assert data.absorber_mask.shape == (n,), f"Graph {i}: bad mask shape"
             assert data.y.shape == (1, num_e), f"Graph {i}: bad y shape {data.y.shape}"
+            assert data.y.min().item() >= 0.0
 
             # Absorber mask preserves the row-level tags.
             assert data.absorber_mask.sum().item() == expected_absorbers[i], (
@@ -198,6 +206,14 @@ def test_xanes_dataset():
             assert norms.max().item() <= r_max + 1e-4, (
                 f"Graph {i}: max edge length {norms.max():.4f} > r_max={r_max}"
             )
+
+        assert hasattr(dataset, "spectrum_scale_by_z")
+        assert dataset.spectrum_scale_count_by_z[26].item() == 2
+        sample = dataset[0]
+        assert torch.allclose(
+            unscale_spectra(sample, sample.y),
+            sample.y * sample.spectrum_scale.view(1, 1),
+        )
 
         print("All assertions passed.")
         print(f"   Graphs: {len(dataset)}")
@@ -234,7 +250,7 @@ def test_xanes_on_disk_dataset():
             emin=-30.0,
             emax=100.0,
             num_energy_points=150,
-            spectrum_normalization="robust_local",
+            spectrum_normalization="per_element",
             preprocess=True,
         )
 
@@ -243,7 +259,11 @@ def test_xanes_on_disk_dataset():
 
         data = dataset[1]
         assert data.y.shape == (1, 150)
+        assert data.y.min().item() >= 0.0
+        assert hasattr(data, "spectrum_scale")
         assert data.absorber_mask.sum().item() == 3
+        assert hasattr(dataset, "spectrum_scale_by_z")
+        assert dataset.spectrum_scale_count_by_z[26].item() == 2
         assert hasattr(dataset, "e0_mean_by_z")
         assert hasattr(dataset, "e0_std_by_z")
         assert hasattr(dataset, "e0_count_by_z")
@@ -257,10 +277,11 @@ def test_xanes_on_disk_dataset():
             emin=-30.0,
             emax=100.0,
             num_energy_points=150,
-            spectrum_normalization="robust_local",
+            spectrum_normalization="per_element",
         )
         assert len(dataset) == 2
         assert dataset[0].y.shape == (1, 150)
+        assert hasattr(dataset[0], "spectrum_scale")
 
     finally:
         if dataset is not None:
@@ -288,7 +309,7 @@ def test_xanes_on_disk_dataset_native_energy_grid():
             emax=50.0,
             num_energy_points=100,
             energy_grid_mode="native",
-            spectrum_normalization="robust_local",
+            spectrum_normalization="per_element",
             normalize_e0=False,
             preprocess=True,
         )
@@ -307,10 +328,13 @@ def test_xanes_on_disk_dataset_native_energy_grid():
         assert torch.allclose(data3.energy[0], torch.linspace(-8.0, 42.0, 100))
         assert data2.y.shape == (1, 100)
         assert data3.y.shape == (1, 100)
+        assert data0.y.min().item() >= 0.0
+        assert hasattr(data0, "spectrum_scale")
 
         batch = next(iter(DataLoader(dataset, batch_size=4)))
         assert batch.energy.shape == (4, 100)
         assert batch.y.shape == (4, 100)
+        assert batch.spectrum_scale.shape == (4,)
 
     finally:
         if dataset is not None:

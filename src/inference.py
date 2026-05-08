@@ -22,7 +22,7 @@ matplotlib.use('Agg') # Set non-interactive backend to prevent hanging on headle
 import matplotlib.pyplot as plt
 from ase.io import read
 from src.model import XANES_E3GNN
-from src.data import XANESDataset, absorber_z_tensor, atoms_to_graph
+from src.data import XANESDataset, absorber_z_tensor, atoms_to_graph, unscale_spectra
 
 
 DEFAULT_INFERENCE_CONFIG = {
@@ -72,6 +72,18 @@ def flatten_checkpoint_data_config(data_config, spectrum_normalization):
     return flat_config
 
 
+def load_model_weights(model, state_dict):
+    result = model.load_state_dict(state_dict, strict=False)
+    allowed_missing = {"spectrum_scale_by_z", "spectrum_scale_count_by_z"}
+    missing = set(result.missing_keys) - allowed_missing
+    unexpected = set(result.unexpected_keys)
+    if missing or unexpected:
+        raise RuntimeError(
+            "checkpoint state dict does not match model architecture; "
+            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+        )
+
+
 def load_model(checkpoint_path, device):
     """
     Loads the trained model and its configuration directly from a self-contained checkpoint.
@@ -118,7 +130,7 @@ def load_model(checkpoint_path, device):
         pred_E0=model_config.get('pred_E0', False)
     )
     
-    model.load_state_dict(state_dict)
+    load_model_weights(model, state_dict)
     model.spectrum_normalization = spectrum_normalization
     model.data_config = data_config
     model.inference_config = inference_config
@@ -310,9 +322,7 @@ def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMAL
 
     if mode == "edge_step":
         norm_xas, _ = XANESDataset.normalize_xanes(E=E, mu=mu)
-    elif mode == "robust_local":
-        norm_xas, _ = XANESDataset.normalize_xanes_robust_local(E=E, mu=mu)
-    elif mode == "none":
+    elif mode in {"per_element", "none"}:
         norm_xas = np.column_stack([E, mu])
     else:
         raise ValueError(f"Unknown spectrum_normalization: {mode}")
@@ -345,6 +355,7 @@ def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None
             energy_grid = torch.as_tensor(energy_grid, dtype=torch.float, device=device)
         
         spectrum, e0 = model.predict_spectra(data, energy_grid)
+        spectrum = unscale_spectra(data, spectrum, model=model)
         
         e0_val = unnormalize_predicted_e0(model, e0, data)
             

@@ -90,11 +90,16 @@ XANES_ON_DISK_BASE_SCHEMA = {
     "E0": {"dtype": torch.float, "size": (1,)},
 }
 
+PER_ELEMENT_SCALE_PERCENTILE = 95.0
+SPECTRUM_SCALE_EPS = 1e-12
 
-def _xanes_on_disk_schema(energy_grid_mode):
+
+def _xanes_on_disk_schema(energy_grid_mode, spectrum_normalization):
     schema = {key: dict(value) for key, value in XANES_ON_DISK_BASE_SCHEMA.items()}
     if energy_grid_mode == "native":
         schema["energy"] = {"dtype": torch.float, "size": (1, -1)}
+    if spectrum_normalization == "per_element":
+        schema["spectrum_scale"] = {"dtype": torch.float, "size": (1,)}
     return schema
 
 
@@ -191,6 +196,116 @@ def _clean_raw_spectrum(raw_spectrum):
         raise ValueError("spectrum energy grid is not strictly increasing")
 
     return energy, intensity
+
+
+def absorber_z_from_atoms(atoms):
+    """Return the single absorber atomic number encoded by ASE atom tags."""
+    tags = np.asarray(atoms.get_tags(), dtype=bool)
+    if not tags.any():
+        raise ValueError("No absorber tag (tag=1) found in structure.")
+
+    absorber_z = np.unique(np.asarray(atoms.get_atomic_numbers(), dtype=int)[tags])
+    if absorber_z.size != 1:
+        raise ValueError(
+            "absorber tags span multiple elements for one XANES target: "
+            f"{absorber_z.tolist()}"
+        )
+    return int(absorber_z[0])
+
+
+def _positive_spectrum_scale(mu):
+    """Robust positive per-spectrum amplitude used to build per-element scales."""
+    values = np.asarray(mu, dtype=float)
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        raise ValueError("spectrum has no finite intensities")
+    min_value = float(np.min(values))
+    if min_value < -SPECTRUM_SCALE_EPS:
+        raise ValueError(
+            "per-element scaling expects non-negative raw absorption intensities; "
+            f"minimum intensity is {min_value:.6g}"
+        )
+
+    scale = float(np.nanpercentile(values, PER_ELEMENT_SCALE_PERCENTILE))
+    if not np.isfinite(scale) or scale <= SPECTRUM_SCALE_EPS:
+        scale = float(np.nanmax(values))
+    if not np.isfinite(scale) or scale <= SPECTRUM_SCALE_EPS:
+        raise ValueError("computed per-spectrum scale is non-positive")
+    return scale
+
+
+def _attach_spectrum_scaling(dataset):
+    """Attach per-absorber spectrum scale statistics from processed graph fields."""
+    if len(dataset) == 0:
+        return
+
+    first = dataset.get(0)
+    if not hasattr(first, "spectrum_scale") or first.spectrum_scale is None:
+        return
+
+    scales_by_z = {}
+    max_z = 0
+    for idx in range(len(dataset)):
+        data = dataset.get(idx)
+        if not hasattr(data, "spectrum_scale") or data.spectrum_scale is None:
+            raise ValueError(
+                "processed dataset mixes graphs with and without spectrum_scale"
+            )
+        z_abs = int(absorber_z_tensor(data).item())
+        scale = float(data.spectrum_scale.reshape(-1)[0])
+        if not np.isfinite(scale) or scale <= SPECTRUM_SCALE_EPS:
+            raise ValueError(f"invalid spectrum scale for graph {idx}: {scale}")
+        scales_by_z.setdefault(z_abs, []).append(scale)
+        max_z = max(max_z, z_abs)
+
+    dataset.spectrum_scale_by_z = torch.ones(max_z + 1, dtype=torch.float)
+    dataset.spectrum_scale_count_by_z = torch.zeros(max_z + 1, dtype=torch.long)
+    for z_abs, values in scales_by_z.items():
+        scale_values = torch.tensor(values, dtype=torch.float)
+        dataset.spectrum_scale_by_z[z_abs] = scale_values.median()
+        dataset.spectrum_scale_count_by_z[z_abs] = scale_values.numel()
+
+
+def spectrum_scale_tensor(data, model=None):
+    """Return the per-graph spectrum scale tensor for ``data`` if available."""
+    scale = getattr(data, "spectrum_scale", None)
+    if scale is not None:
+        y = getattr(data, "y", None)
+        if y is not None:
+            scale = torch.as_tensor(scale, device=y.device)
+        else:
+            scale = torch.as_tensor(scale)
+        return scale.to(dtype=torch.float).reshape(-1, 1)
+
+    if (
+        model is None
+        or not hasattr(model, "spectrum_scale_by_z")
+        or getattr(model, "spectrum_normalization", None) != "per_element"
+    ):
+        return None
+
+    z_abs = absorber_z_tensor(data).to(model.spectrum_scale_by_z.device)
+    count_by_z = getattr(model, "spectrum_scale_count_by_z", None)
+    if count_by_z is None:
+        return None
+    if z_abs.max().item() >= model.spectrum_scale_by_z.numel():
+        missing = z_abs[z_abs >= model.spectrum_scale_by_z.numel()].detach().cpu().unique().tolist()
+        raise ValueError(f"missing spectrum scale for absorber Z values: {missing}")
+    if torch.any(count_by_z[z_abs] == 0):
+        missing = z_abs[count_by_z[z_abs] == 0].detach().cpu().unique().tolist()
+        raise ValueError(f"missing spectrum scale for absorber Z values: {missing}")
+
+    scale = model.spectrum_scale_by_z[z_abs]
+    y = getattr(data, "y", None)
+    return scale.to(device=y.device if y is not None else z_abs.device).reshape(-1, 1)
+
+
+def unscale_spectra(data, spectra, model=None):
+    """Convert scaled spectra back to raw absorption units when scale metadata exists."""
+    scale = spectrum_scale_tensor(data, model=model)
+    if scale is None:
+        return spectra
+    return spectra * scale.to(device=spectra.device, dtype=spectra.dtype)
 
 
 def _compose_transform(existing_transform, new_transform):
@@ -314,7 +429,8 @@ class XANESDataset(InMemoryDataset):
             require_e0_in_grid: If True, skip spectra whose relative-energy grid does not include 0 eV.
             spectrum_normalization: `edge_step` for physical pre/post-edge normalization (requires 
                                     adequate number of points in the pre-edge and post-edge regions),
-                                    `robust_local` for short-window XANES,
+                                    `per_element` to divide raw intensities by one fixed scale per
+                                    absorber element,
                                     `none` to use intensities as stored.
             normalize_e0: If True, z-score normalize E0 targets as a transform.
 
@@ -346,6 +462,7 @@ class XANESDataset(InMemoryDataset):
         if processed_path is not None and os.path.exists(processed_path):
             super().__init__(root, transform, pre_transform)
             self._load_processed(processed_path)
+            _attach_spectrum_scaling(self)
             if self.normalize_e0:
                 _attach_e0_normalization(self)
             return
@@ -368,6 +485,7 @@ class XANESDataset(InMemoryDataset):
         # Note that processed_path is created by the super().__init__() method
 
         # 5. Normalize E0 on the fly via PyG transform
+        _attach_spectrum_scaling(self)
         if self.normalize_e0:
             _attach_e0_normalization(self)
 
@@ -414,75 +532,92 @@ class XANESDataset(InMemoryDataset):
     def _load_processed(self, path):
         self.load(path)
 
-    @staticmethod
-    def normalize_xanes_robust_local(
-        E=None,
-        mu=None,
-        baseline_energy_max=0.0,
-        baseline_points=5,
-        top_fraction=0.10,
-        eps=1e-12,
-    ):
-        """
-        Normalize a short-window XANES spectrum without assuming a post-edge plateau.
-
-        The baseline is the median intensity below ``baseline_energy_max`` when
-        enough pre-edge points are present, otherwise the median of the first
-        few points. The scale is the mean of the highest ``top_fraction`` of
-        baseline-corrected intensities, which is steadier than scaling by one
-        maximum point.
-        """
-        if E is not None and mu is not None:
-            E = np.asarray(E, dtype=float)
-            mu = np.asarray(mu, dtype=float)
-        else:
-            raise ValueError("Provide both E and mu.")
-
-        finite = np.isfinite(E) & np.isfinite(mu)
-        E = E[finite]
-        mu = mu[finite]
-        if E.size < 3:
-            raise ValueError("Not enough finite spectrum points for normalization.")
-
-        order = np.argsort(E)
-        E = E[order]
-        mu = mu[order]
-
-        baseline_mask = E < baseline_energy_max
-        if baseline_mask.sum() >= 3:
-            baseline = float(np.nanmedian(mu[baseline_mask]))
-        else:
-            n_baseline = min(baseline_points, mu.size)
-            baseline = float(np.nanmedian(mu[:n_baseline]))
-
-        mu_corr = mu - baseline
-        n_top = max(1, int(np.ceil(mu_corr.size * top_fraction)))
-        top_values = np.sort(mu_corr)[-n_top:]
-        scale = float(np.nanmean(top_values))
-        if not np.isfinite(scale) or scale <= eps:
-            scale = float(np.nanmax(mu_corr))
-
-        if not np.isfinite(scale) or scale <= eps:
-            raise ValueError("Computed robust-local normalization scale is non-positive.")
-
-        mu_norm = mu_corr / scale
-        return np.column_stack([E, mu_norm]), np.column_stack([E, mu])
-
     def _validate_spectrum_normalization(self):
-        valid = {"edge_step", "robust_local", "none"}
+        valid = {"edge_step", "per_element", "none"}
         if self.spectrum_normalization not in valid:
             raise ValueError(
                 f"spectrum_normalization must be one of {sorted(valid)}, "
                 f"got {self.spectrum_normalization!r}"
             )
 
-    def _normalize_spectrum(self, E, mu):
+    def _validate_spectrum_grid(self, raw_e):
+        if self.require_e0_in_grid and not (raw_e.min() <= 0.0 <= raw_e.max()):
+            raise ValueError(
+                "E0 is outside the relative-energy grid; "
+                f"range=[{raw_e.min():.3f}, {raw_e.max():.3f}] eV"
+            )
+
+        if self.energy_grid_mode == "fixed":
+            if raw_e.min() > self.emin or raw_e.max() < self.emax:
+                raise ValueError(
+                    f"spectrum range [{raw_e.min():.3f}, {raw_e.max():.3f}] "
+                    f"does not cover training grid [{self.emin:.3f}, {self.emax:.3f}]"
+                )
+
+    def _compute_spectrum_scale_by_z(self):
+        if self.db_path is None:
+            raise RuntimeError(
+                "per-element spectrum scaling requires data.preprocessing.db_path "
+                "when building the processed cache."
+            )
+
+        scales_by_z = {}
+        with connect(self.db_path) as db:
+            n_rows = db.count()
+            for row in tqdm(db.select(), total=n_rows, desc="Computing spectrum scales"):
+                try:
+                    atoms = row.toatoms()
+                    if self.filter_multiple_absorbers and np.asarray(atoms.get_tags(), dtype=bool).sum() != 1:
+                        continue
+
+                    if self.e0_filter_range is not None:
+                        e0_val = float(row.get("E0", 0.0))
+                        e_min, e_max = self.e0_filter_range
+                        if not (e_min <= e0_val <= e_max):
+                            continue
+
+                    z_abs = absorber_z_from_atoms(atoms)
+                    raw_e, raw_y = _clean_raw_spectrum(row.data.get("xanes"))
+                    self._validate_spectrum_grid(raw_e)
+                    scales_by_z.setdefault(z_abs, []).append(
+                        _positive_spectrum_scale(raw_y)
+                    )
+                except Exception as exc:
+                    print(f"Skipping row id={row.id} while computing spectrum scale: {exc}")
+
+        if not scales_by_z:
+            raise ValueError("no valid spectra found for per-element scaling")
+
+        max_z = max(scales_by_z)
+        scale_by_z = torch.ones(max_z + 1, dtype=torch.float)
+        count_by_z = torch.zeros(max_z + 1, dtype=torch.long)
+        for z_abs, values in scales_by_z.items():
+            scale = float(np.median(np.asarray(values, dtype=float)))
+            if not np.isfinite(scale) or scale <= SPECTRUM_SCALE_EPS:
+                raise ValueError(f"computed non-positive spectrum scale for Z={z_abs}: {scale}")
+            scale_by_z[z_abs] = scale
+            count_by_z[z_abs] = len(values)
+        return scale_by_z, count_by_z
+
+    def _spectrum_scale_for_z(self, absorber_z):
+        if (
+            not hasattr(self, "spectrum_scale_by_z")
+            or not hasattr(self, "spectrum_scale_count_by_z")
+        ):
+            raise RuntimeError("per-element spectrum scales have not been initialized")
+        if absorber_z >= self.spectrum_scale_by_z.numel() or self.spectrum_scale_count_by_z[absorber_z].item() == 0:
+            raise ValueError(f"missing per-element spectrum scale for absorber Z={absorber_z}")
+        return float(self.spectrum_scale_by_z[absorber_z])
+
+    def _normalize_spectrum(self, E, mu, absorber_z=None):
         if self.spectrum_normalization == "edge_step":
             norm_xas, _ = self.normalize_xanes(E=E, mu=mu)
             return norm_xas[:, 1]
-        if self.spectrum_normalization == "robust_local":
-            norm_xas, _ = self.normalize_xanes_robust_local(E=E, mu=mu)
-            return norm_xas[:, 1]
+        if self.spectrum_normalization == "per_element":
+            if absorber_z is None:
+                raise ValueError("per-element spectrum scaling requires absorber_z")
+            _positive_spectrum_scale(mu)
+            return np.asarray(mu, dtype=float) / self._spectrum_scale_for_z(absorber_z)
         if self.spectrum_normalization == "none":
             return np.asarray(mu, dtype=float)
         raise RuntimeError("unreachable spectrum normalization mode")
@@ -507,23 +642,19 @@ class XANESDataset(InMemoryDataset):
             )
         ]
 
-    def _spectrum_tensors(self, row):
+    def _spectrum_tensors(self, row, atoms=None):
         raw_e, raw_y = _clean_raw_spectrum(row.data.get("xanes"))
+        self._validate_spectrum_grid(raw_e)
 
-        if self.require_e0_in_grid and not (raw_e.min() <= 0.0 <= raw_e.max()):
-            raise ValueError(
-                "E0 is outside the relative-energy grid; "
-                f"range=[{raw_e.min():.3f}, {raw_e.max():.3f}] eV"
-            )
+        absorber_z = None
+        spectrum_scale = None
+        if self.spectrum_normalization == "per_element":
+            if atoms is None:
+                raise ValueError("per-element spectrum scaling requires atoms")
+            absorber_z = absorber_z_from_atoms(atoms)
+            spectrum_scale = self._spectrum_scale_for_z(absorber_z)
 
-        if self.energy_grid_mode == "fixed":
-            if raw_e.min() > self.emin or raw_e.max() < self.emax:
-                raise ValueError(
-                    f"spectrum range [{raw_e.min():.3f}, {raw_e.max():.3f}] "
-                    f"does not cover training grid [{self.emin:.3f}, {self.emax:.3f}]"
-                )
-
-        norm_y = self._normalize_spectrum(E=raw_e, mu=raw_y)
+        norm_y = self._normalize_spectrum(E=raw_e, mu=raw_y, absorber_z=absorber_z)
         if norm_y.shape[0] != raw_e.shape[0]:
             raise ValueError(
                 "normalization changed spectrum length; cannot align energy and intensity"
@@ -540,12 +671,12 @@ class XANESDataset(InMemoryDataset):
                 native_y = np.interp(native_e, raw_e, norm_y)
             energy = torch.tensor(native_e, dtype=torch.float).unsqueeze(0)
             y = torch.tensor(native_y, dtype=torch.float).unsqueeze(0)
-            return y, energy
+            return y, energy, spectrum_scale
 
         uniform_energy_grid = self.target_energy_grid.numpy()
         interp_y = np.interp(uniform_energy_grid, raw_e, norm_y)
         y = torch.tensor(interp_y, dtype=torch.float).unsqueeze(0)
-        return y, None
+        return y, None, spectrum_scale
 
     # ------------------------------------------------------------------
     # Processing the database and turning it into a graph
@@ -563,6 +694,10 @@ class XANESDataset(InMemoryDataset):
             )
 
         data_list = []
+        if self.spectrum_normalization == "per_element":
+            self.spectrum_scale_by_z, self.spectrum_scale_count_by_z = (
+                self._compute_spectrum_scale_by_z()
+            )
 
         with connect(self.db_path) as db:
             n_rows = db.count()
@@ -570,9 +705,11 @@ class XANESDataset(InMemoryDataset):
                 atoms = row.toatoms()
 
                 # Normalize before interpolation. Edge-step normalization is best
-                # for wide FDMNES spectra; robust_local is intended for short MP windows.
+                # for wide spectra; per-element scaling keeps short-window
+                # absorption positive while preserving comparisons within each
+                # absorber element.
                 try:
-                    y, energy = self._spectrum_tensors(row)
+                    y, energy, spectrum_scale = self._spectrum_tensors(row, atoms=atoms)
                 except Exception as e:
                     print(f"Skipping row id={row.id}: {e}")
                     continue
@@ -593,6 +730,8 @@ class XANESDataset(InMemoryDataset):
                     data.y = y # Add spectrum target
                     if energy is not None:
                         data.energy = energy
+                    if spectrum_scale is not None:
+                        data.spectrum_scale = torch.tensor([spectrum_scale], dtype=torch.float)
                     data.E0 = torch.tensor([e0_val], dtype=torch.float) 
                     
                     if self.pre_transform is not None:
@@ -624,8 +763,10 @@ class XANESOnDiskDataset(OnDiskDataset):
     """
 
     normalize_xanes = staticmethod(XANESDataset.normalize_xanes)
-    normalize_xanes_robust_local = staticmethod(XANESDataset.normalize_xanes_robust_local)
     _validate_spectrum_normalization = XANESDataset._validate_spectrum_normalization
+    _validate_spectrum_grid = XANESDataset._validate_spectrum_grid
+    _compute_spectrum_scale_by_z = XANESDataset._compute_spectrum_scale_by_z
+    _spectrum_scale_for_z = XANESDataset._spectrum_scale_for_z
     _normalize_spectrum = XANESDataset._normalize_spectrum
     _spectrum_tensors = XANESDataset._spectrum_tensors
 
@@ -680,9 +821,10 @@ class XANESOnDiskDataset(OnDiskDataset):
             root=root,
             transform=transform,
             backend=backend,
-            schema=_xanes_on_disk_schema(self.energy_grid_mode),
+            schema=_xanes_on_disk_schema(self.energy_grid_mode, self.spectrum_normalization),
         )
 
+        _attach_spectrum_scaling(self)
         if self.normalize_e0:
             _attach_e0_normalization(self)
 
@@ -719,6 +861,10 @@ class XANESOnDiskDataset(OnDiskDataset):
         batch = []
         processed_count = 0
         batch_size = 1000
+        if self.spectrum_normalization == "per_element":
+            self.spectrum_scale_by_z, self.spectrum_scale_count_by_z = (
+                self._compute_spectrum_scale_by_z()
+            )
 
         with connect(self.db_path) as db:
             n_rows = db.count()
@@ -726,7 +872,7 @@ class XANESOnDiskDataset(OnDiskDataset):
                 atoms = row.toatoms()
 
                 try:
-                    y, energy = self._spectrum_tensors(row)
+                    y, energy, spectrum_scale = self._spectrum_tensors(row, atoms=atoms)
                 except Exception as e:
                     print(f"Skipping row id={row.id}: {e}")
                     continue
@@ -743,6 +889,8 @@ class XANESOnDiskDataset(OnDiskDataset):
                     data.y = y
                     if energy is not None:
                         data.energy = energy
+                    if spectrum_scale is not None:
+                        data.spectrum_scale = torch.tensor([spectrum_scale], dtype=torch.float)
                     data.E0 = torch.tensor([e0_val], dtype=torch.float)
 
                     if self.filter_multiple_absorbers and data.absorber_mask.sum() != 1:

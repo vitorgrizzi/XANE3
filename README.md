@@ -79,7 +79,7 @@ By default preprocessing also skips rows whose relative-energy grid does not inc
 Spectrum normalization is configurable:
 
 - `edge_step` uses pre-edge subtraction and post-edge scaling. This is best for wide FDMNES spectra with enough range before and after the edge.
-- `robust_local` subtracts a local baseline and scales by the mean of the highest 10% of corrected intensities. This is the default MP-friendly choice for short XANES windows.
+- `per_element` divides each raw spectrum by one fixed robust scale for its absorber element. This keeps absorption non-negative and preserves comparisons between spectra of the same element while giving the optimizer a stable target range.
 - `none` uses stored intensities directly.
 
 Multi-absorber rows are supported: if more than one atom is tagged, the model sees a multi-atom `absorber_mask` and learns the row-level target spectrum. This is the expected representation for averaged spectra.
@@ -134,7 +134,7 @@ For local Figshare records, the native relative-energy column is used directly. 
 Training can build the PyG cache automatically, but explicit preprocessing is recommended before large distributed runs. The default backend is PyG `OnDiskDataset`, which stores the processed graphs in a SQLite cache instead of loading the whole graph dataset into CPU memory:
 
 ```bash
-python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root /path/to/graph_cache_root --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 180 --energy_grid_mode native --spectrum_normalization robust_local --preprocess
+python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root /path/to/graph_cache_root --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 180 --energy_grid_mode native --spectrum_normalization per_element --preprocess
 ```
 
 The cache is written under `<root>/processed/`. In native-grid mode, `emin` and
@@ -156,14 +156,14 @@ model:
 
 data:
   root: "/path/to/graph_cache_root"
-  dataset_path: "processed/data_rmax5.0_native_e180_robust_local_e0in.db"
+  dataset_path: "processed/data_rmax5.0_native_e180_per_element_e0in.db"
   preprocessing:
     enabled: false
     backend: "on_disk"
     on_disk_backend: "sqlite"
     r_max: 5.0
     energy_grid_mode: "native"
-    spectrum_normalization: "robust_local"
+    spectrum_normalization: "per_element"
     e0_filter_range: null
     require_e0_in_grid: true
 ```
@@ -180,7 +180,7 @@ raw ASE database. The `data.preprocessing` block records the graph-building
 settings used to create the cache and is also used when training must build a
 cache because `data.dataset_path` is null.
 
-For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and choose a wider energy grid such as `[-30, 100]`. For MP data, inspect coverage first:
+For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and choose a wider energy grid such as `[-30, 100]`. For MP data with short windows, use `spectrum_normalization: "per_element"` and inspect coverage first:
 
 ```bash
 python tests/audit_db.py --db /path/to/mp_xanes_data.db --target_emin -5.0 --target_emax 45.0 --max_rows 1000
@@ -198,7 +198,7 @@ For large-dataset tuning, create fixed train/validation index splits from the
 processed on-disk cache instead of copying graph data:
 
 ```bash
-python src/data/make_tuning_splits.py --cache-db /path/to/processed/data_rmax5.0_native_e180_robust_local_e0in.db --small-train-size 50000 --medium-train-size 150000 --val-tune-size 40000 --val-final-size 40000
+python src/data/make_tuning_splits.py --cache-db /path/to/processed/data_rmax5.0_native_e180_per_element_e0in.db --small-train-size 50000 --medium-train-size 150000 --val-tune-size 40000 --val-final-size 40000
 ```
 
 The split builder stratifies by absorber label, atom-count quantile, and E0
@@ -215,10 +215,10 @@ model:
 
 data:
   root: "/path/to/graph_cache_root"
-  dataset_path: "processed/data_rmax5.0_native_e180_robust_local_e0in.db"
-  train_indices_path: "processed/splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/train_small.txt"
-  val_indices_path: "processed/splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_tune.txt"
-  final_val_indices_path: "processed/splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_final.txt"
+  dataset_path: "processed/data_rmax5.0_native_e180_per_element_e0in.db"
+  train_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/train_small.txt"
+  val_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/val_tune.txt"
+  final_val_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/val_final.txt"
 ```
 
 `val_indices_path` is evaluated after every epoch and written to
@@ -374,7 +374,7 @@ For standalone structure inference there is no stored row `E0`, so absolute-axis
 
 For checkpoints trained with `data.preprocessing.energy_grid_mode: "native"`, DB inference uses each row's stored `row.data["xanes"][:, 0]` grid. A standalone structure has no native grid attached, so you must pass an explicit output grid with `--emin` and `--emax`; otherwise inference raises instead of silently spreading `num_energy_points` across the full Gaussian basis span. The requested standalone range must fall inside the checkpoint's configured `model.emin`/`model.emax` span. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length.
 
-The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. Database inference uses that value when normalizing target spectra for comparison plots, so a model trained with `edge_step` is compared against edge-step-normalized targets and a model trained with `robust_local` is compared against robust-local-normalized targets.
+The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. For `per_element` checkpoints, the per-Z spectrum scales are stored as model buffers; validation and inference plots multiply predictions and targets back to raw absorption units. Database inference uses the checkpoint normalization when preparing comparison targets, so `edge_step` checkpoints are compared against edge-step-normalized targets while `per_element` and `none` checkpoints are plotted in raw absorption units.
 
 Single structure prediction:
 

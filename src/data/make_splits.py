@@ -51,8 +51,8 @@ def cache_stem_from_path(cache_db):
 def parse_native_cache_stem(stem):
     parts = stem.split("_")
     parsed = {}
-    if "_robust_local" in stem:
-        parsed["spectrum_normalization"] = "robust_local"
+    if "_per_element" in stem:
+        parsed["spectrum_normalization"] = "per_element"
     elif "_edge_step" in stem:
         parsed["spectrum_normalization"] = "edge_step"
     elif "_none" in stem:
@@ -194,7 +194,7 @@ def parse_args():
     parser.add_argument(
         "--cache-db",
         required=True,
-        help="Path to the processed PyG on-disk cache, e.g. processed/data_rmax5.0_native_e180_robust_local_e0in.db.",
+        help="Path to the processed PyG on-disk cache, e.g. processed/data_rmax5.0_native_e180_per_element_e0in.db.",
     )
     parser.add_argument("--root", default=None, help="Dataset root. Inferred from --cache-db by default.")
     parser.add_argument("--output-dir", default=None, help="Directory for split index files.")
@@ -213,7 +213,7 @@ def parse_args():
     parser.add_argument("--energy-grid-mode", choices=["fixed", "native"], default=None)
     parser.add_argument(
         "--spectrum-normalization",
-        choices=["edge_step", "robust_local", "none"],
+        choices=["edge_step", "per_element", "none"],
         default=None,
     )
     parser.add_argument(
@@ -241,7 +241,7 @@ def main():
     energy_grid_mode = args.energy_grid_mode or inferred.get("energy_grid_mode", "native")
     spectrum_normalization = (
         args.spectrum_normalization
-        or inferred.get("spectrum_normalization", "robust_local")
+        or inferred.get("spectrum_normalization", "per_element")
     )
     require_e0_in_grid = not args.allow_e0_outside_grid
     if "require_e0_in_grid" in inferred and not args.allow_e0_outside_grid:

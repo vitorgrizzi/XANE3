@@ -287,6 +287,42 @@ def e0_mae_ev(model, pred_e0, true_e0, data, accelerator):
     return torch.mean(torch.abs(pred_e0_ev - true_e0_ev))
 
 
+def load_model_weights(model, state_dict):
+    """Load checkpoint weights while allowing newly added spectrum scale buffers."""
+    result = model.load_state_dict(state_dict, strict=False)
+    allowed_missing = {"spectrum_scale_by_z", "spectrum_scale_count_by_z"}
+    unexpected = set(result.unexpected_keys)
+    missing = set(result.missing_keys) - allowed_missing
+    if missing or unexpected:
+        raise RuntimeError(
+            "checkpoint state dict does not match model architecture; "
+            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+        )
+
+
+def copy_spectrum_scales_to_model(model, dataset):
+    """Copy per-element spectrum scales from the processed dataset into model buffers."""
+    if not hasattr(model, "spectrum_scale_by_z"):
+        return
+
+    model.spectrum_scale_by_z.fill_(1.0)
+    model.spectrum_scale_count_by_z.zero_()
+    if not (
+        hasattr(dataset, "spectrum_scale_by_z")
+        and hasattr(dataset, "spectrum_scale_count_by_z")
+    ):
+        return
+
+    n_stats = dataset.spectrum_scale_by_z.numel()
+    if n_stats > model.spectrum_scale_by_z.numel():
+        raise ValueError(
+            "spectrum scale statistics contain absorber Z values above "
+            f"model.max_z={model.max_z}. Increase model.max_z."
+        )
+    model.spectrum_scale_by_z[:n_stats].copy_(dataset.spectrum_scale_by_z)
+    model.spectrum_scale_count_by_z[:n_stats].copy_(dataset.spectrum_scale_count_by_z)
+
+
 def validate(model, loader, criterion, device, energy_grid, accelerator):
     model.eval()
     total_loss = 0.0
@@ -605,7 +641,7 @@ def run_training(
         checkpoint = torch.load(load_path, map_location=device)
         
         # Checkpoint is a dict with 'model_state_dict'
-        model.load_state_dict(checkpoint['model_state_dict'])
+        load_model_weights(model, checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch']
@@ -820,7 +856,7 @@ def run_training(
         final_source = "current model"
         if save_path and os.path.exists(save_path):
             checkpoint = torch.load(save_path, map_location=device)
-            accelerator.unwrap_model(model).load_state_dict(checkpoint["model_state_dict"])
+            load_model_weights(accelerator.unwrap_model(model), checkpoint["model_state_dict"])
             final_source = f"best checkpoint: {save_path}"
         accelerator.wait_for_everyone()
         optimizer.zero_grad(set_to_none=True)
@@ -983,6 +1019,7 @@ def main(cfg: DictConfig):
         pred_E0=cfg.model.get('pred_E0', False)
     ).to(device)
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
+    copy_spectrum_scales_to_model(model, dataset)
     
     if cfg.model.get('pred_E0', False) and hasattr(dataset, 'e0_mean_by_z'):
         n_stats = dataset.e0_mean_by_z.numel()
@@ -1069,7 +1106,7 @@ def main(cfg: DictConfig):
         try:
             # Reload the best model to ensure we plot the best results
             checkpoint = torch.load(config['save_path'], map_location=device)
-            model.load_state_dict(checkpoint['model_state_dict'])
+            load_model_weights(model, checkpoint['model_state_dict'])
             best_model = model.to(device)
             
             output_dir = config['validation_plot_dir']

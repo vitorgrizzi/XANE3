@@ -4,7 +4,7 @@ Audit normalization feasibility for an MP ASE database.
 The MP assembly path stores raw, edge-referenced spectra with whatever x-grid
 Materials Project provides. This test helps decide whether a database has
 enough pre-edge/post-edge range for physical edge-step normalization, and
-whether a shorter-window robust local normalization is feasible.
+whether positive per-element scaling is feasible.
 
 Usage:
     python tests/test_mp_db_normalization.py --db C:/path/to/mp_xanes_data.db
@@ -17,7 +17,7 @@ import os
 import numpy as np
 from ase.db import connect
 
-from src.data.dataset import XANESDataset
+from src.data.dataset import XANESDataset, _positive_spectrum_scale
 
 
 DEFAULT_PRE_RANGE = (-55.0, -20.0)
@@ -36,8 +36,8 @@ class DbNormalizationSummary:
     edge_step_window_ready: int
     current_normalize_success: int
     current_normalize_failures: Counter
-    robust_normalize_success: int
-    robust_normalize_failures: Counter
+    per_element_scale_success: int
+    per_element_scale_failures: Counter
     extreme_rows: dict
 
 
@@ -89,30 +89,10 @@ def is_edge_step_ready(
     return pre_count >= 2 and post_count >= post_order + 1
 
 
-def robust_local_normalize(
-    energies,
-    intensities,
-    baseline_energy_max=0.0,
-    baseline_points=5,
-    top_fraction=0.10,
-    eps=1e-12,
-):
-    """
-    Normalize short-window XANES without requiring a post-edge plateau.
-
-    Baseline is the median intensity below 0 eV when available, otherwise the
-    median of the first few points. Scale is the mean of the highest 10% of
-    baseline-corrected intensities, which is less sensitive to one noisy point
-    than max normalization.
-    """
-    return XANESDataset.normalize_xanes_robust_local(
-        E=energies,
-        mu=intensities,
-        baseline_energy_max=baseline_energy_max,
-        baseline_points=baseline_points,
-        top_fraction=top_fraction,
-        eps=eps,
-    )[0]
+def per_element_scale_preview(energies, intensities):
+    """Preview the positive scaling used by spectrum_normalization='per_element'."""
+    scale = _positive_spectrum_scale(intensities)
+    return np.column_stack([energies, np.asarray(intensities, dtype=float) / scale])
 
 
 def analyze_mp_db(
@@ -133,8 +113,8 @@ def analyze_mp_db(
         edge_step_window_ready=0,
         current_normalize_success=0,
         current_normalize_failures=Counter(),
-        robust_normalize_success=0,
-        robust_normalize_failures=Counter(),
+        per_element_scale_success=0,
+        per_element_scale_failures=Counter(),
         extreme_rows={},
     )
 
@@ -152,7 +132,7 @@ def analyze_mp_db(
             except Exception as exc:
                 summary.malformed_rows += 1
                 summary.current_normalize_failures[str(exc)] += 1
-                summary.robust_normalize_failures[str(exc)] += 1
+                summary.per_element_scale_failures[str(exc)] += 1
                 continue
 
             energies = spectrum[:, 0]
@@ -199,10 +179,10 @@ def analyze_mp_db(
                 summary.current_normalize_failures[str(exc)] += 1
 
             try:
-                robust_local_normalize(energies, intensities)
-                summary.robust_normalize_success += 1
+                per_element_scale_preview(energies, intensities)
+                summary.per_element_scale_success += 1
             except Exception as exc:
-                summary.robust_normalize_failures[str(exc)] += 1
+                summary.per_element_scale_failures[str(exc)] += 1
 
     return summary
 
@@ -307,9 +287,9 @@ def print_summary(summary, target_emin, target_emax, show_extremes=False):
         f"({_pct(summary.current_normalize_success, valid)})"
     )
     print(
-        f"  Robust local normalize ok:   "
-        f"{summary.robust_normalize_success}/{valid} "
-        f"({_pct(summary.robust_normalize_success, valid)})"
+        f"  Per-element scale ok:        "
+        f"{summary.per_element_scale_success}/{valid} "
+        f"({_pct(summary.per_element_scale_success, valid)})"
     )
 
     if summary.current_normalize_failures:
@@ -317,9 +297,9 @@ def print_summary(summary, target_emin, target_emax, show_extremes=False):
         for reason, count in summary.current_normalize_failures.most_common(5):
             print(f"  {count}: {reason}")
 
-    if summary.robust_normalize_failures:
-        print("\nTop robust local normalize failures:")
-        for reason, count in summary.robust_normalize_failures.most_common(5):
+    if summary.per_element_scale_failures:
+        print("\nTop per-element scale failures:")
+        for reason, count in summary.per_element_scale_failures.most_common(5):
             print(f"  {count}: {reason}")
 
     print("\nInterpretation:")
@@ -331,23 +311,25 @@ def print_summary(summary, target_emin, target_emax, show_extremes=False):
     print(
         "  For fixed-grid training, use the common overlap statistics to choose "
         "model.emin/emax. Native-grid training can keep each row's energy bounds "
-        "and resample rows to the configured point count. Prefer robust local "
-        "normalization for short MP XANES windows."
+        "and resample rows to the configured point count. Per-element scaling "
+        "keeps raw absorption non-negative while bringing each absorber element "
+        "onto a stable training scale."
     )
 
     if show_extremes:
         print_extreme_rows(summary)
 
 
-def test_short_mp_window_is_not_edge_step_ready():
+def test_short_mp_window_can_use_per_element_scaling():
     energies = np.linspace(-6.9, 48.3, 100)
     intensities = 0.05 + 1.2 / (1.0 + np.exp(-(energies - 5.0) / 3.0))
 
     assert not is_edge_step_ready(energies)
 
-    normalized = robust_local_normalize(energies, intensities)
+    normalized = per_element_scale_preview(energies, intensities)
     assert normalized.shape == (100, 2)
     assert np.isfinite(normalized).all()
+    assert normalized[:, 1].min() >= 0.0
 
 
 def main():

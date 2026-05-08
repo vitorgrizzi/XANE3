@@ -45,7 +45,7 @@ def main():
     )
     parser.add_argument(
         "--spectrum_normalization",
-        choices=["edge_step", "robust_local", "none"],
+        choices=["edge_step", "per_element", "none"],
         default="edge_step",
         help="Spectrum normalization mode before interpolation.",
     )

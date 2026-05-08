@@ -4,7 +4,7 @@ import numpy as np
 import os
 import random
 
-from src.data import absorber_z_tensor
+from src.data import absorber_z_tensor, unscale_spectra
 
 
 DEFAULT_INFERENCE_CONFIG = {
@@ -167,8 +167,10 @@ def generate_validation_plots(
         
         with torch.no_grad():
             spectra_pred, e0_pred = model.predict_spectra(data, sample_energy_grid)
+            spectra_pred = unscale_spectra(data, spectra_pred, model=model)
+            spectra_true = unscale_spectra(data, data.y, model=model)
             spectrum_pred = spectra_pred.cpu().squeeze().numpy()
-            spectrum_true = data.y.cpu().squeeze().numpy()
+            spectrum_true = spectra_true.cpu().squeeze().numpy()
             energies = sample_energy_grid.cpu().squeeze().numpy()
 
         mse = np.mean((spectrum_true - spectrum_pred)**2)
@@ -194,7 +196,7 @@ def generate_validation_plots(
             show_legend=(i == 0)
         )
         
-        if i % cols == 0: axes[i].set_ylabel("Intensity")
+        if i % cols == 0: axes[i].set_ylabel("Absorption")
         if i >= (rows-1) * cols: axes[i].set_xlabel("Energy (eV)")
 
     # Hide unused subplots
