@@ -6,6 +6,8 @@ or assemble_mp_dataset.py), builds PBC-aware graphs via ASE neighbor lists, and
 produces one PyG Data object per database row.
 """
 import os
+from collections import Counter
+
 import torch
 import numpy as np
 from torch_geometric.data import InMemoryDataset, OnDiskDataset, Data
@@ -213,6 +215,19 @@ def absorber_z_from_atoms(atoms):
     return int(absorber_z[0])
 
 
+def absorber_z_from_row(row, atoms=None):
+    """Return absorber Z from row metadata, falling back to atom tags if needed."""
+    z_abs = row.get("absorber_z", None)
+    if z_abs is not None:
+        z_abs = int(z_abs)
+        if z_abs <= 0:
+            raise ValueError(f"invalid absorber_z metadata: {z_abs}")
+        return z_abs
+    if atoms is None:
+        raise ValueError("row is missing absorber_z metadata")
+    return absorber_z_from_atoms(atoms)
+
+
 def _positive_spectrum_scale(mu):
     """Robust positive per-spectrum amplitude used to build per-element scales."""
     values = np.asarray(mu, dtype=float)
@@ -232,6 +247,19 @@ def _positive_spectrum_scale(mu):
     if not np.isfinite(scale) or scale <= SPECTRUM_SCALE_EPS:
         raise ValueError("computed per-spectrum scale is non-positive")
     return scale
+
+
+def _record_skip(skip_counts, exc):
+    skip_counts[str(exc)] += 1
+
+
+def _print_skip_summary(skip_counts, context, limit=8):
+    if not skip_counts:
+        return
+    total = sum(skip_counts.values())
+    print(f"Skipped {total} rows during {context}. Top reasons:")
+    for reason, count in skip_counts.most_common(limit):
+        print(f"  {count}: {reason}")
 
 
 def _attach_spectrum_scaling(dataset):
@@ -612,27 +640,30 @@ class XANESDataset(InMemoryDataset):
             )
 
         scales_by_z = {}
+        skip_counts = Counter()
         with connect(self.db_path) as db:
             n_rows = db.count()
             for row in tqdm(db.select(), total=n_rows, desc="Computing spectrum scales"):
                 try:
-                    atoms = row.toatoms()
-                    if self.filter_multiple_absorbers and np.asarray(atoms.get_tags(), dtype=bool).sum() != 1:
-                        continue
-
                     if self.e0_filter_range is not None:
                         e0_val = float(row.get("E0", 0.0))
                         e_min, e_max = self.e0_filter_range
                         if not (e_min <= e0_val <= e_max):
                             continue
 
-                    z_abs = absorber_z_from_atoms(atoms)
+                    atoms = row.toatoms() if self.filter_multiple_absorbers else None
+                    if atoms is not None and np.asarray(atoms.get_tags(), dtype=bool).sum() != 1:
+                        continue
+
+                    z_abs = absorber_z_from_row(row, atoms=atoms)
                     raw_e, raw_y = _clean_raw_spectrum(row.data.get("xanes"))
                     self._validate_spectrum_grid(raw_e)
                     scale = _positive_spectrum_scale(raw_y)
                     scales_by_z.setdefault(z_abs, []).append(scale)
                 except Exception as exc:
-                    print(f"Skipping row id={row.id} while computing spectrum scale: {exc}")
+                    _record_skip(skip_counts, exc)
+
+        _print_skip_summary(skip_counts, "spectrum scale computation")
 
         valid_scales_by_z = {}
         for z_abs, values in scales_by_z.items():
@@ -705,9 +736,7 @@ class XANESDataset(InMemoryDataset):
         absorber_z = None
         spectrum_scale = None
         if self.spectrum_normalization == "per_element":
-            if atoms is None:
-                raise ValueError("per-element spectrum scaling requires atoms")
-            absorber_z = absorber_z_from_atoms(atoms)
+            absorber_z = absorber_z_from_row(row, atoms=atoms)
             spectrum_scale = self._spectrum_scale_for_z(absorber_z)
 
         norm_y = self._normalize_spectrum(E=raw_e, mu=raw_y, absorber_z=absorber_z)
@@ -750,6 +779,7 @@ class XANESDataset(InMemoryDataset):
             )
 
         data_list = []
+        skip_counts = Counter()
         if self.spectrum_normalization == "per_element":
             self.spectrum_scale_by_z, self.spectrum_scale_count_by_z = (
                 self._compute_spectrum_scale_by_z()
@@ -758,30 +788,29 @@ class XANESDataset(InMemoryDataset):
         with connect(self.db_path) as db:
             n_rows = db.count()
             for row in tqdm(db.select(), total=n_rows, desc="Processing DB"):
-                atoms = row.toatoms()
+                e0_val = float(row.get('E0', 0.0))
+                if self.e0_filter_range is not None:
+                    e_min, e_max = self.e0_filter_range
+                    if not (e_min <= e0_val <= e_max):
+                        continue
 
                 # Normalize before interpolation. Edge-step normalization is best
                 # for wide spectra; per-element scaling keeps short-window
                 # absorption positive while preserving comparisons within each
                 # absorber element.
                 try:
-                    y, energy, spectrum_scale = self._spectrum_tensors(row, atoms=atoms)
+                    y, energy, spectrum_scale = self._spectrum_tensors(row)
                 except Exception as e:
-                    print(f"Skipping row id={row.id}: {e}")
+                    _record_skip(skip_counts, e)
                     continue
 
                 # y has (1, N_E) shape to indicate PyG that `y` is a graph property, not a node property.
 
                 # Use helper to build graph
                 try:
-                    e0_val = float(row.get('E0', 0.0))
-                    
-                    # Filter out E0 outliers (e.g. non-Fe elements) if range is provided
-                    if self.e0_filter_range is not None:
-                        e_min, e_max = self.e0_filter_range
-                        if not (e_min <= e0_val <= e_max):
-                            continue 
-
+                    atoms = row.toatoms()
+                    if self.filter_multiple_absorbers and np.asarray(atoms.get_tags(), dtype=bool).sum() != 1:
+                        continue
                     data = atoms_to_graph(atoms, r_max=self.r_max)
                     data.y = y # Add spectrum target
                     if energy is not None:
@@ -792,13 +821,10 @@ class XANESDataset(InMemoryDataset):
                     
                     if self.pre_transform is not None:
                         data = self.pre_transform(data)
-                        
-                    if self.filter_multiple_absorbers and data.absorber_mask.sum() != 1:
-                        continue
 
                     data_list.append(data)
                 except ValueError as e:
-                    print(f"Skipping row id={row.id}: {e}")
+                    _record_skip(skip_counts, e)
                     continue
 
         if len(data_list) > 0:
@@ -806,6 +832,7 @@ class XANESDataset(InMemoryDataset):
                 f"Processed {len(data_list)} graphs from {self.db_path} "
                 f"with {self.spectrum_normalization} spectrum normalization."
             )
+        _print_skip_summary(skip_counts, "graph processing")
         self.save(data_list, self.processed_paths[0])
 
 
@@ -916,6 +943,7 @@ class XANESOnDiskDataset(OnDiskDataset):
 
         batch = []
         processed_count = 0
+        skip_counts = Counter()
         batch_size = 1000
         if self.spectrum_normalization == "per_element":
             self.spectrum_scale_by_z, self.spectrum_scale_count_by_z = (
@@ -925,22 +953,22 @@ class XANESOnDiskDataset(OnDiskDataset):
         with connect(self.db_path) as db:
             n_rows = db.count()
             for row in tqdm(db.select(), total=n_rows, desc="Processing DB"):
-                atoms = row.toatoms()
+                e0_val = float(row.get("E0", 0.0))
+                if self.e0_filter_range is not None:
+                    e_min, e_max = self.e0_filter_range
+                    if not (e_min <= e0_val <= e_max):
+                        continue
 
                 try:
-                    y, energy, spectrum_scale = self._spectrum_tensors(row, atoms=atoms)
+                    y, energy, spectrum_scale = self._spectrum_tensors(row)
                 except Exception as e:
-                    print(f"Skipping row id={row.id}: {e}")
+                    _record_skip(skip_counts, e)
                     continue
 
                 try:
-                    e0_val = float(row.get("E0", 0.0))
-
-                    if self.e0_filter_range is not None:
-                        e_min, e_max = self.e0_filter_range
-                        if not (e_min <= e0_val <= e_max):
-                            continue
-
+                    atoms = row.toatoms()
+                    if self.filter_multiple_absorbers and np.asarray(atoms.get_tags(), dtype=bool).sum() != 1:
+                        continue
                     data = atoms_to_graph(atoms, r_max=self.r_max)
                     data.y = y
                     if energy is not None:
@@ -949,16 +977,13 @@ class XANESOnDiskDataset(OnDiskDataset):
                         data.spectrum_scale = torch.tensor([spectrum_scale], dtype=torch.float)
                     data.E0 = torch.tensor([e0_val], dtype=torch.float)
 
-                    if self.filter_multiple_absorbers and data.absorber_mask.sum() != 1:
-                        continue
-
                     batch.append(data)
                     if len(batch) >= batch_size:
                         self.extend(batch)
                         processed_count += len(batch)
                         batch = []
                 except ValueError as e:
-                    print(f"Skipping row id={row.id}: {e}")
+                    _record_skip(skip_counts, e)
                     continue
 
         if batch:
@@ -969,6 +994,7 @@ class XANESOnDiskDataset(OnDiskDataset):
             f"Processed {processed_count} graphs from {self.db_path} "
             f"with {self.spectrum_normalization} spectrum normalization."
         )
+        _print_skip_summary(skip_counts, "graph processing")
 
 
 def build_xanes_dataset(

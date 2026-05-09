@@ -45,7 +45,7 @@ def _make_test_db(db_path: str):
         y1 = np.exp(-((e1 - 10) ** 2) / 50)
         spectrum1 = np.column_stack([e1, y1])
 
-        db.write(atoms1, data={"xanes": spectrum1})
+        db.write(atoms1, data={"xanes": spectrum1}, absorber_z=26)
 
         # --- Structure 2: Fe2O3-like with 3 absorbers ---
         atoms2 = Atoms(
@@ -70,7 +70,7 @@ def _make_test_db(db_path: str):
         y2 = np.exp(-((e2 - 20) ** 2) / 80)
         spectrum2 = np.column_stack([e2, y2])
 
-        db.write(atoms2, data={"xanes": spectrum2})
+        db.write(atoms2, data={"xanes": spectrum2}, absorber_z=26)
 
 
 def _make_native_grid_test_db(db_path: str):
@@ -91,23 +91,23 @@ def _make_native_grid_test_db(db_path: str):
 
         e1 = np.linspace(-5.0, 35.0, 100)
         y1 = 0.2 + np.exp(-((e1 - 8.0) ** 2) / 40.0)
-        db.write(atoms, data={"xanes": np.column_stack([e1, y1])})
+        db.write(atoms, data={"xanes": np.column_stack([e1, y1])}, absorber_z=26)
 
         e2 = np.linspace(-15.0, 45.0, 100)
         y2 = 0.2 + np.exp(-((e2 - 18.0) ** 2) / 60.0)
-        db.write(atoms, data={"xanes": np.column_stack([e2, y2])})
+        db.write(atoms, data={"xanes": np.column_stack([e2, y2])}, absorber_z=26)
 
         e3 = np.linspace(-12.0, 38.0, 90)
         y3 = 0.2 + np.exp(-((e3 - 12.0) ** 2) / 50.0)
-        db.write(atoms, data={"xanes": np.column_stack([e3, y3])})
+        db.write(atoms, data={"xanes": np.column_stack([e3, y3])}, absorber_z=26)
 
         e4 = np.linspace(-8.0, 42.0, 110)
         y4 = 0.2 + np.exp(-((e4 - 22.0) ** 2) / 70.0)
-        db.write(atoms, data={"xanes": np.column_stack([e4, y4])})
+        db.write(atoms, data={"xanes": np.column_stack([e4, y4])}, absorber_z=26)
 
         e5 = np.linspace(5.0, 42.0, 100)
         y5 = 0.2 + np.exp(-((e5 - 22.0) ** 2) / 70.0)
-        db.write(atoms, data={"xanes": np.column_stack([e5, y5])})
+        db.write(atoms, data={"xanes": np.column_stack([e5, y5])}, absorber_z=26)
 
 
 def _make_bad_first_scale_test_db(db_path: str):
@@ -122,7 +122,7 @@ def _make_bad_first_scale_test_db(db_path: str):
         helium.set_tags(np.array([1, 0]))
         e_bad = np.linspace(-5.0, 35.0, 100)
         y_bad = np.zeros_like(e_bad)
-        db.write(helium, data={"xanes": np.column_stack([e_bad, y_bad])})
+        db.write(helium, data={"xanes": np.column_stack([e_bad, y_bad])}, absorber_z=2)
 
         iron = Atoms(
             "Fe4",
@@ -138,7 +138,7 @@ def _make_bad_first_scale_test_db(db_path: str):
         iron.set_tags(np.array([1, 0, 0, 0]))
         e_good = np.linspace(-5.0, 35.0, 100)
         y_good = 0.2 + np.exp(-((e_good - 8.0) ** 2) / 40.0)
-        db.write(iron, data={"xanes": np.column_stack([e_good, y_good])})
+        db.write(iron, data={"xanes": np.column_stack([e_good, y_good])}, absorber_z=26)
 
 
 def test_per_absorber_e0_normalization():
