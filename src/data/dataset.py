@@ -629,24 +629,30 @@ class XANESDataset(InMemoryDataset):
                     z_abs = absorber_z_from_atoms(atoms)
                     raw_e, raw_y = _clean_raw_spectrum(row.data.get("xanes"))
                     self._validate_spectrum_grid(raw_e)
-                    scales_by_z.setdefault(z_abs, []).append(
-                        _positive_spectrum_scale(raw_y)
-                    )
+                    scale = _positive_spectrum_scale(raw_y)
+                    scales_by_z.setdefault(z_abs, []).append(scale)
                 except Exception as exc:
                     print(f"Skipping row id={row.id} while computing spectrum scale: {exc}")
 
-        if not scales_by_z:
+        valid_scales_by_z = {}
+        for z_abs, values in scales_by_z.items():
+            values = np.asarray(values, dtype=float)
+            values = values[np.isfinite(values) & (values > SPECTRUM_SCALE_EPS)]
+            if values.size > 0:
+                valid_scales_by_z[z_abs] = values
+
+        if not valid_scales_by_z:
             raise ValueError("no valid spectra found for per-element scaling")
 
-        max_z = max(scales_by_z)
+        max_z = max(valid_scales_by_z)
         scale_by_z = torch.ones(max_z + 1, dtype=torch.float)
         count_by_z = torch.zeros(max_z + 1, dtype=torch.long)
-        for z_abs, values in scales_by_z.items():
-            scale = float(np.median(np.asarray(values, dtype=float)))
+        for z_abs, values in valid_scales_by_z.items():
+            scale = float(np.median(values))
             if not np.isfinite(scale) or scale <= SPECTRUM_SCALE_EPS:
                 raise ValueError(f"computed non-positive spectrum scale for Z={z_abs}: {scale}")
             scale_by_z[z_abs] = scale
-            count_by_z[z_abs] = len(values)
+            count_by_z[z_abs] = values.size
         return scale_by_z, count_by_z
 
     def _spectrum_scale_for_z(self, absorber_z):

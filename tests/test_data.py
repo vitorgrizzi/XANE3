@@ -110,6 +110,37 @@ def _make_native_grid_test_db(db_path: str):
         db.write(atoms, data={"xanes": np.column_stack([e5, y5])})
 
 
+def _make_bad_first_scale_test_db(db_path: str):
+    """Create an invalid first element followed by a valid spectrum."""
+    with connect(db_path, append=False) as db:
+        helium = Atoms(
+            "He2",
+            scaled_positions=[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
+            cell=[4.0, 4.0, 4.0],
+            pbc=True,
+        )
+        helium.set_tags(np.array([1, 0]))
+        e_bad = np.linspace(-5.0, 35.0, 100)
+        y_bad = np.zeros_like(e_bad)
+        db.write(helium, data={"xanes": np.column_stack([e_bad, y_bad])})
+
+        iron = Atoms(
+            "Fe4",
+            scaled_positions=[
+                [0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0],
+                [0.5, 0.0, 0.5],
+                [0.0, 0.5, 0.5],
+            ],
+            cell=[4.0, 4.0, 4.0],
+            pbc=True,
+        )
+        iron.set_tags(np.array([1, 0, 0, 0]))
+        e_good = np.linspace(-5.0, 35.0, 100)
+        y_good = 0.2 + np.exp(-((e_good - 8.0) ** 2) / 40.0)
+        db.write(iron, data={"xanes": np.column_stack([e_good, y_good])})
+
+
 def test_per_absorber_e0_normalization():
     mean_by_z = torch.zeros(27)
     std_by_z = torch.ones(27)
@@ -231,6 +262,39 @@ def test_xanes_dataset():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_per_element_scale_skips_invalid_first_element():
+    tmp = os.path.abspath(os.path.join(".tmp_tests", "xanes_bad_first_scale"))
+    if os.path.exists(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    db_path = os.path.join(tmp, "test.db")
+    root = os.path.join(tmp, "dataset_root")
+
+    try:
+        _make_bad_first_scale_test_db(db_path)
+
+        dataset = XANESDataset(
+            root=root,
+            db_path=db_path,
+            r_max=5.0,
+            emin=-5.0,
+            emax=35.0,
+            num_energy_points=100,
+            spectrum_normalization="per_element",
+        )
+
+        assert len(dataset) == 1
+        assert dataset[0].z[dataset[0].absorber_mask].unique().tolist() == [26]
+        assert dataset.spectrum_scale_count_by_z[26].item() == 1
+        if dataset.spectrum_scale_count_by_z.numel() > 2:
+            assert dataset.spectrum_scale_count_by_z[2].item() == 0
+
+    finally:
+        if "dataset" in locals() and hasattr(dataset, "close"):
+            dataset.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_xanes_on_disk_dataset():
     tmp = os.path.abspath(os.path.join(".tmp_tests", "xanes_on_disk_dataset"))
     if os.path.exists(tmp):
@@ -345,5 +409,6 @@ def test_xanes_on_disk_dataset_native_energy_grid():
 if __name__ == "__main__":
     test_per_absorber_e0_normalization()
     test_xanes_dataset()
+    test_per_element_scale_skips_invalid_first_element()
     test_xanes_on_disk_dataset()
     test_xanes_on_disk_dataset_native_energy_grid()
