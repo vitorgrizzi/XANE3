@@ -1139,7 +1139,8 @@ def main(cfg: DictConfig):
         dropout=cfg.model.get('dropout', 0.1),
         global_bg=cfg.model.get('global_bg', True),
         spectrum_readout=cfg.model.get('spectrum_readout', 'gaussian'),
-        pred_E0=cfg.model.get('pred_E0', False)
+        pred_E0=cfg.model.get('pred_E0', False),
+        readout_moe_num_experts=cfg.model.get('readout_moe_num_experts', 0)
     ).to(device)
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
     copy_spectrum_scales_to_model(model, dataset)

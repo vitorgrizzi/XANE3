@@ -122,7 +122,8 @@ def load_model(checkpoint_path, device):
         dropout=model_config['dropout'],
         global_bg=model_config['global_bg'],
         spectrum_readout=model_config.get('spectrum_readout', 'gaussian'),
-        pred_E0=model_config.get('pred_E0', False)
+        pred_E0=model_config.get('pred_E0', False),
+        readout_moe_num_experts=model_config.get('readout_moe_num_experts', 0)
     )
     
     load_model_weights(model, state_dict)

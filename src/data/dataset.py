@@ -19,6 +19,28 @@ from tqdm import tqdm
 
 def absorber_z_tensor(data):
     """Return one absorber atomic number per graph in a Data or Batch object."""
+    stored_z = getattr(data, "absorber_z", None)
+    if stored_z is not None:
+        z_abs = torch.as_tensor(stored_z).long().view(-1)
+        batch = getattr(data, "batch", None)
+        if batch is None:
+            if z_abs.numel() != 1:
+                raise ValueError(
+                    "data.absorber_z must contain exactly one value for an unbatched graph, "
+                    f"got shape {tuple(torch.as_tensor(stored_z).shape)}"
+                )
+            return z_abs
+
+        num_graphs = getattr(data, "num_graphs", None)
+        if num_graphs is None:
+            num_graphs = int(batch.max().item()) + 1
+        if z_abs.numel() != int(num_graphs):
+            raise ValueError(
+                "data.absorber_z must contain one value per graph in the batch, "
+                f"got {z_abs.numel()} values for {int(num_graphs)} graphs"
+            )
+        return z_abs
+
     if not hasattr(data, "absorber_mask") or data.absorber_mask is None:
         raise ValueError("data is missing absorber_mask")
     if not hasattr(data, "z") or data.z is None:
@@ -88,6 +110,7 @@ XANES_ON_DISK_BASE_SCHEMA = {
     "cell": {"dtype": torch.float, "size": (3, 3)},
     "edge_shift": {"dtype": torch.float, "size": (-1, 3)},
     "absorber_mask": {"dtype": torch.bool, "size": (-1,)},
+    "absorber_z": {"dtype": torch.long, "size": (1,)},
     "y": {"dtype": torch.float, "size": (1, -1)},
     "E0": {"dtype": torch.float, "size": (1,)},
 }
@@ -1060,6 +1083,7 @@ def atoms_to_graph(atoms, r_max=6.0):
 
     if not absorber_mask.any():
         raise ValueError("No absorber tag (tag=1) found in structure.")
+    absorber_z = absorber_z_from_atoms(atoms)
 
     # 4. Create PyG Data object
     data = Data(
@@ -1069,6 +1093,7 @@ def atoms_to_graph(atoms, r_max=6.0):
         cell=cell,
         edge_shift=edge_shift,
         absorber_mask=absorber_mask,
+        absorber_z=torch.tensor([absorber_z], dtype=torch.long),
     ) # Note that 'y' is added later in the process() method.
 
     return data

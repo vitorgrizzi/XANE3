@@ -202,6 +202,7 @@ def test_xanes_dataset():
         # --- Count: one graph per DB row, with one or more absorber atoms per mask ---
         assert len(dataset) == 2, f"Expected 2, got {len(dataset)}"
         expected_absorbers = [1, 3]
+        expected_absorber_z = [26, 26]
 
         for i, data in enumerate(dataset):
             # Required fields
@@ -211,6 +212,7 @@ def test_xanes_dataset():
             assert hasattr(data, "edge_index"), f"Graph {i}: missing edge_index"
             assert hasattr(data, "edge_shift"), f"Graph {i}: missing edge_shift"
             assert hasattr(data, "absorber_mask"), f"Graph {i}: missing absorber_mask"
+            assert hasattr(data, "absorber_z"), f"Graph {i}: missing absorber_z"
             assert hasattr(data, "y"), f"Graph {i}: missing y"
             assert hasattr(data, "spectrum_scale"), f"Graph {i}: missing spectrum_scale"
 
@@ -221,6 +223,9 @@ def test_xanes_dataset():
             assert data.cell.shape == (3, 3), f"Graph {i}: bad cell shape"
             assert data.edge_shift.shape == (e, 3), f"Graph {i}: bad edge_shift shape"
             assert data.absorber_mask.shape == (n,), f"Graph {i}: bad mask shape"
+            assert data.absorber_z.shape == (1,), f"Graph {i}: bad absorber_z shape"
+            assert data.absorber_z.item() == expected_absorber_z[i]
+            assert absorber_z_tensor(data).item() == expected_absorber_z[i]
             assert data.y.shape == (1, num_e), f"Graph {i}: bad y shape {data.y.shape}"
             assert data.y.min().item() >= 0.0
 
@@ -285,6 +290,7 @@ def test_per_element_scale_skips_invalid_first_element():
 
         assert len(dataset) == 1
         assert dataset[0].z[dataset[0].absorber_mask].unique().tolist() == [26]
+        assert dataset[0].absorber_z.item() == 26
         assert dataset.spectrum_scale_count_by_z[26].item() == 1
         if dataset.spectrum_scale_count_by_z.numel() > 2:
             assert dataset.spectrum_scale_count_by_z[2].item() == 0
@@ -326,6 +332,8 @@ def test_xanes_on_disk_dataset():
         assert data.y.min().item() >= 0.0
         assert hasattr(data, "spectrum_scale")
         assert data.absorber_mask.sum().item() == 3
+        assert data.absorber_z.shape == (1,)
+        assert data.absorber_z.item() == 26
         assert hasattr(dataset, "spectrum_scale_by_z")
         assert dataset.spectrum_scale_count_by_z[26].item() == 2
         assert hasattr(dataset, "e0_mean_by_z")
@@ -346,6 +354,7 @@ def test_xanes_on_disk_dataset():
         assert len(dataset) == 2
         assert dataset[0].y.shape == (1, 150)
         assert hasattr(dataset[0], "spectrum_scale")
+        assert dataset[0].absorber_z.item() == 26
 
     finally:
         if dataset is not None:
@@ -399,6 +408,8 @@ def test_xanes_on_disk_dataset_native_energy_grid():
         assert batch.energy.shape == (4, 100)
         assert batch.y.shape == (4, 100)
         assert batch.spectrum_scale.shape == (4,)
+        assert batch.absorber_z.shape == (4,)
+        assert batch.absorber_z.tolist() == [26, 26, 26, 26]
 
     finally:
         if dataset is not None:
