@@ -4,14 +4,11 @@ Inference script for predicting XANES spectra from structure files.
 Usage:
     python src/inference.py --checkpoint best_model.pt --structure structure.cif
 
-Native-grid checkpoints use each sample's stored energy grid when it is
-available. Standalone structure inference has no stored grid, so native-grid
-checkpoints require an explicit output grid via --emin and --emax relative to 
-the Fermi energy. However, in `data.native` mode, if the model didn't see data 
-for that particular structure in the requested energy range during training, it 
-will be forced to extrapolate. In `data.fixed` mode this is not a problem because 
-we have data for all samples in [model.emin, model.emax] range and inference 
-is always performed within that fixed grid, so extrapolation doesn't occur.
+Native-grid Gaussian checkpoints use each sample's stored energy grid when it
+is available. Standalone structure inference has no stored grid, so native-grid
+Gaussian checkpoints require an explicit output grid via --emin and --emax
+relative to the Fermi energy. Native-grid direct checkpoints use the checkpoint's
+global direct grid by default.
 """
 import argparse
 import os
@@ -290,11 +287,20 @@ def prediction_grid_for_sample(
     explicit_energy_grid=None,
     sample_label="sample",
     allowed_bounds=None,
+    spectrum_readout=None,
+    direct_default_grid=None,
 ):
     """Resolve the relative grid used for prediction."""
     energy_grid_mode = (data_config or {}).get("energy_grid_mode", "fixed")
     if energy_grid_mode != "native":
         return explicit_energy_grid
+
+    if spectrum_readout == "direct":
+        if explicit_energy_grid is not None:
+            return explicit_energy_grid
+        if direct_default_grid is not None:
+            return direct_default_grid
+        raise ValueError("direct native-grid inference requires a checkpoint default grid")
 
     stored_grid = stored_energy_grid_from_target(target)
     if stored_grid is not None:
@@ -392,9 +398,11 @@ def plot_spectrum(energies, intensities, title, output_path, target_xanes=None):
             plt.legend()
             
             # Calculate MSE over the predicted range
-            target_interp = np.interp(energies, target_xanes[:, 0], target_xanes[:, 1])
-            mse = np.mean((intensities - target_interp)**2)
-            mse_text = f" (MSE: {mse:.4f})"
+            valid = (energies >= target_xanes[0, 0]) & (energies <= target_xanes[-1, 0])
+            if np.any(valid):
+                target_interp = np.interp(energies[valid], target_xanes[:, 0], target_xanes[:, 1])
+                mse = np.mean((intensities[valid] - target_interp)**2)
+                mse_text = f" (MSE: {mse:.4f})"
         except Exception:
             pass # ignore plotting target if it's malformed
             
@@ -439,6 +447,12 @@ def main():
     if num_e_points < 2:
         parser.error("--num_energy_points must be at least 2.")
     checkpoint_energy_bounds = (model_config['emin'], model_config['emax'])
+    direct_default_grid = np.linspace(
+        model_config["emin"],
+        model_config["emax"],
+        int(default_num_e_points),
+        dtype=float,
+    )
     try:
         explicit_energy_grid = build_explicit_energy_grid(
             args.emin,
@@ -489,6 +503,8 @@ def main():
                 explicit_energy_grid=explicit_energy_grid,
                 sample_label="standalone structure",
                 allowed_bounds=checkpoint_energy_bounds,
+                spectrum_readout=model_config.get("spectrum_readout", "gaussian"),
+                direct_default_grid=direct_default_grid,
             )
             energies, intensities, e0_pred = predict(
                 model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
@@ -538,6 +554,8 @@ def main():
                         explicit_energy_grid=explicit_energy_grid,
                         sample_label=f"DB row {row.id}",
                         allowed_bounds=checkpoint_energy_bounds,
+                        spectrum_readout=model_config.get("spectrum_readout", "gaussian"),
+                        direct_default_grid=direct_default_grid,
                     )
 
                     energies, intensities, e0_pred = predict(

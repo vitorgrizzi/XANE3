@@ -308,6 +308,56 @@ def unscale_spectra(data, spectra, model=None):
     return spectra * scale.to(device=spectra.device, dtype=spectra.dtype)
 
 
+def align_spectrum_to_grid(source_energy, source_y, target_energy):
+    """
+    Interpolate native-grid spectra onto a target grid and mark valid support.
+
+    Values outside each sample's native energy interval are endpoint-filled only
+    as placeholders; callers must use the returned mask to exclude them from
+    loss terms or target plotting.
+    """
+    if source_energy.dim() == 1:
+        source_energy = source_energy.unsqueeze(0)
+    if source_y.dim() == 1:
+        source_y = source_y.unsqueeze(0)
+    if target_energy.dim() == 1:
+        target_energy = target_energy.unsqueeze(0).expand(source_y.size(0), -1)
+    elif target_energy.dim() == 2 and target_energy.size(0) == 1 and source_y.size(0) > 1:
+        target_energy = target_energy.expand(source_y.size(0), -1)
+
+    if source_energy.size(0) != source_y.size(0):
+        raise ValueError(
+            "source_energy and source_y batch dimensions differ: "
+            f"{source_energy.size(0)} != {source_y.size(0)}"
+        )
+    if target_energy.size(0) != source_y.size(0):
+        raise ValueError(
+            "target_energy batch dimension must be 1 or match source_y; "
+            f"got {target_energy.size(0)} and {source_y.size(0)}"
+        )
+
+    target_rows = []
+    mask_rows = []
+    for energy_row, y_row, target_row in zip(source_energy, source_y, target_energy):
+        if energy_row.numel() < 2:
+            raise ValueError("native energy grid must contain at least two points")
+        valid = (target_row >= energy_row[0]) & (target_row <= energy_row[-1])
+        clamped = torch.minimum(torch.maximum(target_row, energy_row[0]), energy_row[-1])
+        hi = torch.searchsorted(energy_row.contiguous(), clamped.contiguous())
+        hi = hi.clamp(min=1, max=energy_row.numel() - 1)
+        lo = hi - 1
+
+        e_lo = energy_row[lo]
+        e_hi = energy_row[hi]
+        y_lo = y_row[lo]
+        y_hi = y_row[hi]
+        weight = (clamped - e_lo) / (e_hi - e_lo).clamp(min=1e-12)
+        target_rows.append(y_lo + weight * (y_hi - y_lo))
+        mask_rows.append(valid)
+
+    return torch.stack(target_rows, dim=0), torch.stack(mask_rows, dim=0)
+
+
 def _compose_transform(existing_transform, new_transform):
     if existing_transform is None:
         return new_transform

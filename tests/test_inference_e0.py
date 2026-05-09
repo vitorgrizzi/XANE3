@@ -78,6 +78,20 @@ def test_native_prediction_grid_uses_stored_target_grid():
     assert np.allclose(grid, np.array([0.0, 1.0, 2.0]))
 
 
+def test_native_direct_prediction_grid_uses_checkpoint_grid():
+    target = np.array([[2.0, 0.2], [0.0, 0.0], [1.0, 0.1]])
+    checkpoint_grid = np.linspace(-30.0, 60.0, 100)
+
+    grid = prediction_grid_for_sample(
+        {"energy_grid_mode": "native"},
+        target=target,
+        spectrum_readout="direct",
+        direct_default_grid=checkpoint_grid,
+    )
+
+    assert np.allclose(grid, checkpoint_grid)
+
+
 def test_native_prediction_grid_requires_explicit_grid_without_target():
     _assert_raises_contains(
         lambda: prediction_grid_for_sample(
@@ -146,6 +160,7 @@ if __name__ == "__main__":
     test_resolve_energy_axis_stored_requires_row_e0()
     test_resolve_energy_axis_rejects_unknown_e0_source()
     test_native_prediction_grid_uses_stored_target_grid()
+    test_native_direct_prediction_grid_uses_checkpoint_grid()
     test_native_prediction_grid_requires_explicit_grid_without_target()
     test_native_prediction_grid_accepts_explicit_grid_without_target()
     test_explicit_grid_can_use_energy_step()

@@ -31,15 +31,37 @@ class SpectrumLoss(nn.Module):
                     "derivative_reference_de must be positive when "
                     "normalize_derivative_losses=True"
                 )
+
+    @staticmethod
+    def _masked_mean(values, mask, label, allow_empty_rows=False):
+        if mask is None:
+            return torch.mean(values)
+        mask = mask.to(device=values.device, dtype=torch.bool)
+        if mask.shape != values.shape:
+            raise ValueError(
+                f"{label} mask shape {tuple(mask.shape)} does not match "
+                f"values shape {tuple(values.shape)}"
+            )
+        if not torch.any(mask):
+            raise ValueError(f"{label} mask has no valid entries")
+        counts = mask.sum(dim=-1)
+        has_values = counts > 0
+        if not allow_empty_rows and not torch.all(has_values):
+            raise ValueError(f"{label} mask has rows with no valid entries")
+        row_sums = (values * mask.to(dtype=values.dtype)).sum(dim=-1)
+        row_means = row_sums[has_values] / counts[has_values].to(dtype=values.dtype)
+        return row_means.mean()
         
-    def forward(self, pred_y, true_y, energy_grid=None, pred_e0=None, true_e0=None):
+    def forward(self, pred_y, true_y, energy_grid=None, pred_e0=None, true_e0=None, target_mask=None):
         """
         Args:
             pred_y: [batch_size, N_E]
             true_y: [batch_size, N_E]
+            target_mask: Optional bool mask [batch_size, N_E] marking real target support.
         """
         # Intensity MSE
-        loss_0 = self.mse(pred_y, true_y)
+        residual_sq = (pred_y - true_y) ** 2
+        loss_0 = self._masked_mean(residual_sq, target_mask, "spectrum")
         
         # Initialize penalties
         loss_1 = torch.zeros_like(loss_0)
@@ -54,6 +76,9 @@ class SpectrumLoss(nn.Module):
             dE = energy_grid[..., 1:] - energy_grid[..., :-1]
             diff_pred = (pred_y[:, 1:] - pred_y[:, :-1]) / dE
             diff_true = (true_y[:, 1:] - true_y[:, :-1]) / dE
+            grad_mask = None
+            if target_mask is not None:
+                grad_mask = target_mask[:, 1:] & target_mask[:, :-1]
             
             # Compute Gradient loss if needed
             if self.lambda_grad > 0:
@@ -61,7 +86,15 @@ class SpectrumLoss(nn.Module):
                 if self.normalize_derivative_losses:
                     grad_scale = (dE / self.derivative_reference_de) ** 2
                     grad_residual_sq = grad_residual_sq * grad_scale
-                loss_1 = torch.mean(grad_residual_sq)
+                if grad_mask is not None and not torch.any(grad_mask):
+                    loss_1 = torch.zeros_like(loss_0)
+                else:
+                    loss_1 = self._masked_mean(
+                        grad_residual_sq,
+                        grad_mask,
+                        "gradient",
+                        allow_empty_rows=True,
+                    )
 
             # Compute Laplacian loss if needed
             if self.lambda_lap > 0:
@@ -69,10 +102,21 @@ class SpectrumLoss(nn.Module):
                 lap_pred = (diff_pred[:, 1:] - diff_pred[:, :-1]) / dE_lap
                 lap_true = (diff_true[:, 1:] - diff_true[:, :-1]) / dE_lap
                 lap_residual_sq = (lap_pred - lap_true) ** 2
+                lap_mask = None
+                if target_mask is not None:
+                    lap_mask = target_mask[:, 2:] & target_mask[:, 1:-1] & target_mask[:, :-2]
                 if self.normalize_derivative_losses:
                     lap_scale = (dE_lap / self.derivative_reference_de) ** 4
                     lap_residual_sq = lap_residual_sq * lap_scale
-                loss_2 = torch.mean(lap_residual_sq)
+                if lap_mask is not None and not torch.any(lap_mask):
+                    loss_2 = torch.zeros_like(loss_0)
+                else:
+                    loss_2 = self._masked_mean(
+                        lap_residual_sq,
+                        lap_mask,
+                        "laplacian",
+                        allow_empty_rows=True,
+                    )
 
         # E0 Loss (L1)
         loss_e0 = torch.zeros_like(loss_0)
