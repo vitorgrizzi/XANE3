@@ -137,9 +137,11 @@ Training can build the PyG cache automatically, but explicit preprocessing is re
 python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root /path/to/graph_cache_root --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 180 --energy_grid_mode native --spectrum_normalization per_element --preprocess
 ```
 
-The cache is written under `<root>/processed/`. In native-grid mode, `emin` and
-`emax` are still used by the Gaussian readout to initialize the basis range, but
-they are not used to filter the dataset or define a shared interpolation grid.
+The cache is written under `<root>/processed/`. In native-grid preprocessing,
+`emin` and `emax` are not used to filter the dataset or define the stored row
+grid; each row keeps its own energy bounds in `data.energy`. During native-grid
+training, the model is evaluated on the configured global `model.emin` to
+`model.emax` grid and row targets are masked outside their stored support.
 
 ## Train
 
@@ -342,9 +344,9 @@ Notes:
 - `inference.batch_size` controls the validation loaders used after each epoch and for the final validation set. It falls back to `training.batch_size` when null.
 - `inference.num_workers` controls validation DataLoader workers per process. It falls back to `data.num_workers` when null.
 - With `data.preprocessing.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared relative-energy grid used for training.
-- With `data.preprocessing.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length. For Gaussian readout, `model.emin` and `model.emax` define the basis initialization range and the allowed standalone inference span. For direct readout, `model.emin`, `model.emax`, and `model.num_energy_points` define the global prediction grid.
-- `model.spectrum_readout: "gaussian"` predicts basis coefficients and evaluates them on the energy grid. `model.spectrum_readout: "direct"` predicts one intensity per processed energy bin; derivative losses still use the configured or stored energy grid.
-- With `spectrum_readout: "direct"` and `energy_grid_mode: "native"`, native targets are interpolated onto the global direct grid during training and validation, and bins outside each sample's real energy support are masked out of the spectrum, gradient, and Laplacian losses. Direct + fixed does not use this mask because every target already covers the shared grid.
+- With `data.preprocessing.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while `model.emin`, `model.emax`, and `model.num_energy_points` define the global prediction grid used during training and validation.
+- `model.spectrum_readout: "gaussian"` predicts basis coefficients and evaluates them on the active prediction grid. `model.spectrum_readout: "direct"` predicts one intensity per processed energy bin; derivative losses use the same active prediction grid.
+- With `energy_grid_mode: "native"`, native targets are interpolated onto the global model grid during training and validation, and bins outside each sample's real energy support are masked out of the spectrum, gradient, and Laplacian losses. Fixed mode does not use this mask because every target already covers the shared grid.
 - Direct-readout checkpoints are tied to their processed bin count and configured relative-energy span for standalone inference.
 - Set `training.number_of_steps` to stop by optimizer updates instead of full epochs.
 - `data.num_workers` is DataLoader workers per training process. With four GPU processes and `num_workers: 1`, the job creates four DataLoader workers. `num_workers: 0` loads inside each rank process with no background prefetch.
@@ -373,7 +375,7 @@ By default, absolute-axis inference uses the model-predicted `E0`. For DB infere
 
 For standalone structure inference there is no stored row `E0`, so absolute-axis inference requires `model.pred_E0: true`. If the checkpoint does not provide predicted `E0`, inference raises instead of falling back to external edge references. If `energy_axis: "relative"`, outputs stay on the relative prediction grid.
 
-For checkpoints trained with `data.preprocessing.energy_grid_mode: "native"` and Gaussian readout, DB inference uses each row's stored `row.data["xanes"][:, 0]` grid. A standalone structure has no native grid attached, so you must pass an explicit output grid with `--emin` and `--emax`; otherwise inference raises instead of silently spreading `num_energy_points` across the full Gaussian basis span. The requested standalone range must fall inside the checkpoint's configured `model.emin`/`model.emax` span. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length. Direct native-grid checkpoints use the checkpoint's global direct grid by default; passing an explicit grid is still allowed if it has the same number of points.
+For checkpoints trained with `data.preprocessing.energy_grid_mode: "native"`, inference uses the checkpoint's global `model.emin` to `model.emax` grid by default for both Gaussian and direct readouts. You can pass an explicit output grid with `--emin` and `--emax`; the requested range must fall inside the checkpoint's configured span. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length. Direct readout remains tied to the checkpoint's processed bin count and configured span.
 
 The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. For `per_element` checkpoints, the per-Z spectrum scales are stored as model buffers; validation and inference plots multiply predictions and targets back to raw absorption units. Database inference uses the checkpoint normalization when preparing comparison targets, so `edge_step` checkpoints are compared against edge-step-normalized targets while `per_element` and `none` checkpoints are plotted in raw absorption units.
 

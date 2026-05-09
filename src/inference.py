@@ -4,11 +4,9 @@ Inference script for predicting XANES spectra from structure files.
 Usage:
     python src/inference.py --checkpoint best_model.pt --structure structure.cif
 
-Native-grid Gaussian checkpoints use each sample's stored energy grid when it
-is available. Standalone structure inference has no stored grid, so native-grid
-Gaussian checkpoints require an explicit output grid via --emin and --emax
-relative to the Fermi energy. Native-grid direct checkpoints use the checkpoint's
-global direct grid by default.
+Native-grid checkpoints use the checkpoint's global model grid by default.
+Passing --emin and --emax overrides the output grid; direct readout requires the
+checkpoint's processed bin count and configured span.
 """
 import argparse
 import os
@@ -265,52 +263,26 @@ def build_explicit_energy_grid(
     return np.linspace(emin, emax, int(num_energy_points), dtype=float)
 
 
-def stored_energy_grid_from_target(target):
-    """Read a sorted relative energy grid from row.data['xanes'] when available."""
-    if target is None:
-        return None
-
-    target_arr = np.asarray(target, dtype=float)
-    if target_arr.ndim != 2 or target_arr.shape[1] < 2:
-        return None
-
-    energy = target_arr[:, 0]
-    finite = np.isfinite(energy)
-    if finite.sum() < 2:
-        return None
-    return np.sort(energy[finite])
-
-
 def prediction_grid_for_sample(
     data_config,
-    target=None,
     explicit_energy_grid=None,
     sample_label="sample",
     allowed_bounds=None,
-    spectrum_readout=None,
-    direct_default_grid=None,
+    checkpoint_default_grid=None,
 ):
     """Resolve the relative grid used for prediction."""
     energy_grid_mode = (data_config or {}).get("energy_grid_mode", "fixed")
     if energy_grid_mode != "native":
         return explicit_energy_grid
 
-    if spectrum_readout == "direct":
-        if explicit_energy_grid is not None:
-            return explicit_energy_grid
-        if direct_default_grid is not None:
-            return direct_default_grid
-        raise ValueError("direct native-grid inference requires a checkpoint default grid")
-
-    stored_grid = stored_energy_grid_from_target(target)
-    if stored_grid is not None:
-        return stored_grid
     if explicit_energy_grid is not None:
         return explicit_energy_grid
+    if checkpoint_default_grid is not None:
+        return checkpoint_default_grid
 
     raise ValueError(
         f"Checkpoint was trained with data.energy_grid_mode='native', but {sample_label} "
-        "does not carry a stored energy grid. Pass --emin and --emax "
+        "does not provide a checkpoint default grid. Pass --emin and --emax "
         "(optionally --de or --num_energy_points) to choose the inference relative grid"
         + (
             f" within the checkpoint energy span {_format_energy_bounds(allowed_bounds)}."
@@ -447,7 +419,7 @@ def main():
     if num_e_points < 2:
         parser.error("--num_energy_points must be at least 2.")
     checkpoint_energy_bounds = (model_config['emin'], model_config['emax'])
-    direct_default_grid = np.linspace(
+    checkpoint_default_grid = np.linspace(
         model_config["emin"],
         model_config["emax"],
         int(default_num_e_points),
@@ -503,8 +475,7 @@ def main():
                 explicit_energy_grid=explicit_energy_grid,
                 sample_label="standalone structure",
                 allowed_bounds=checkpoint_energy_bounds,
-                spectrum_readout=model_config.get("spectrum_readout", "gaussian"),
-                direct_default_grid=direct_default_grid,
+                checkpoint_default_grid=checkpoint_default_grid,
             )
             energies, intensities, e0_pred = predict(
                 model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
@@ -550,12 +521,10 @@ def main():
                     target = row.data.get('xanes', None)
                     prediction_grid = prediction_grid_for_sample(
                         data_config,
-                        target=target,
                         explicit_energy_grid=explicit_energy_grid,
                         sample_label=f"DB row {row.id}",
                         allowed_bounds=checkpoint_energy_bounds,
-                        spectrum_readout=model_config.get("spectrum_readout", "gaussian"),
-                        direct_default_grid=direct_default_grid,
+                        checkpoint_default_grid=checkpoint_default_grid,
                     )
 
                     energies, intensities, e0_pred = predict(

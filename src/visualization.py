@@ -162,20 +162,17 @@ def generate_validation_plots(
         data.batch = torch.zeros(data.num_nodes, dtype=torch.long)
         data = data.to(device)
         native_energy_grid = getattr(data, "energy", None)
-        use_direct_native_mask = (
-            getattr(model, "spectrum_readout", None) == "direct"
-            and native_energy_grid is not None
-        )
-        if use_direct_native_mask:
+        use_native_mask = native_energy_grid is not None
+        if use_native_mask:
             sample_energy_grid = energy_grid
         else:
-            sample_energy_grid = native_energy_grid if native_energy_grid is not None else energy_grid
+            sample_energy_grid = energy_grid
         
         with torch.no_grad():
             spectra_pred, e0_pred = model.predict_spectra(data, sample_energy_grid)
             spectra_true = data.y
             target_mask = None
-            if use_direct_native_mask:
+            if use_native_mask:
                 spectra_true, target_mask = align_spectrum_to_grid(
                     native_energy_grid.to(device=data.y.device, dtype=data.y.dtype),
                     data.y,

@@ -47,22 +47,15 @@ def get_gpu_memory():
     return 0
 
 
-def _model_spectrum_readout(model, accelerator=None):
-    if accelerator is not None:
-        model = accelerator.unwrap_model(model)
-    return getattr(model, "spectrum_readout", None)
-
-
 def energy_grid_mode_from_data_config(data_config):
     if data_config is None:
         raise ValueError(
             "data_config with preprocessing.energy_grid_mode is required for training"
         )
-    preprocessing_config = data_config.get("preprocessing") or {}
-    energy_grid_mode = preprocessing_config.get(
-        "energy_grid_mode",
-        data_config.get("energy_grid_mode"),
-    )
+    preprocessing_config = data_config.get("preprocessing")
+    if preprocessing_config is None:
+        raise ValueError("data_config.preprocessing is required")
+    energy_grid_mode = preprocessing_config.get("energy_grid_mode")
     if energy_grid_mode is None:
         raise ValueError("data_config.preprocessing.energy_grid_mode is required")
     energy_grid_mode = str(energy_grid_mode)
@@ -82,16 +75,13 @@ def resolve_batch_energy_grid(
     energy_grid_mode="fixed",
 ):
     """Resolve the energy grid for the current readout and preprocessing mode."""
-    if _model_spectrum_readout(model, accelerator) == "direct":
-        return fallback_energy_grid
     if energy_grid_mode == "native":
-        energy = getattr(data, "energy", None)
-        if energy is None:
+        if getattr(data, "energy", None) is None:
             raise ValueError(
                 "Native-grid training requires batches to carry data.energy. "
                 "Regenerate the processed cache with energy_grid_mode='native'."
             )
-        return energy
+        return fallback_energy_grid
     return fallback_energy_grid
 
 
@@ -105,22 +95,18 @@ def spectrum_targets_for_loss(
     """
     Build targets for the active readout mode.
 
-    Direct readout always predicts on the model/global energy grid. When the
-    dataset is native-grid, interpolate each native target onto that global grid
-    and return a mask so bins outside the sample's real support are ignored.
+    Native-grid training predicts on the model/global energy grid. Interpolate
+    each native target onto that grid and return a mask so bins outside the
+    sample's real support are ignored.
     """
-    if _model_spectrum_readout(model, accelerator) != "direct":
-        return data.y, None
-
     if energy_grid_mode != "native":
         return data.y, None
 
     native_energy = getattr(data, "energy", None)
     if native_energy is None:
         raise ValueError(
-            "Direct native-grid training requires data.energy to build the "
-            "target mask. Regenerate the processed cache with "
-            "energy_grid_mode='native'."
+            "Native-grid training requires data.energy to build the target mask. "
+            "Regenerate the processed cache with energy_grid_mode='native'."
         )
 
     target_y, target_mask = align_spectrum_to_grid(
