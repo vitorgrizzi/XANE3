@@ -16,7 +16,7 @@ class ReadoutMoEAdapter(nn.Module):
             raise ValueError("ReadoutMoEAdapter requires at least one expert")
 
         self.num_experts = int(num_experts)
-        hidden_dim = max(16, min(64, input_dim))
+        hidden_dim = max(16, min(64, input_dim)) # bound to [16, 64]
 
         self.router_logits = nn.Embedding(max_z + 1, self.num_experts)
         nn.init.zeros_(self.router_logits.weight)
