@@ -6,12 +6,13 @@ If a group/stratum has fewer than ``min_stratum_size`` samples, it is merged wit
 the next-larger stratum by Z absorber label only.
 
 The script writes text files containing one graph index per line. Training can
-reuse the full on-disk PyG cache while selecting small/medium train subsets and
-two fixed validation subsets through ``configs/config.yaml``.
+reuse the full on-disk PyG cache while selecting all/small/medium train subsets
+and two fixed validation subsets through ``configs/config.yaml``.
 
 The splits are saved to the output directory as:
 - train_small.txt (default: 50k graphs)
 - train_medium.txt (default: 150k graphs)
+- train_all.txt (all graphs except val_tune and val_final)
 - val_tune.txt (default: 40k graphs)
 - val_final.txt (default: 40k graphs)
 """
@@ -297,6 +298,7 @@ def main():
     splits = {
         "train_small": train_small,
         "train_medium": train_medium,
+        "train_all": train_pool,
         "val_tune": val_tune,
         "val_final": val_final,
     }

@@ -28,7 +28,7 @@ E3GNN_xanes/
 |   |   |-- assemble_dataset.py     # FDMNES directory tree -> ASE SQLite DB
 |   |   |-- assemble_mp_dataset.py  # Materials Project XAS -> ASE SQLite DB
 |   |   |-- dataset.py              # ASE DB / ASE Atoms -> PyG graphs
-|   |   |-- make_tuning_splits.py   # Fixed train/tune/final split index files
+|   |   |-- make_splits.py          # Fixed train/tune/final split index files
 |   |   |-- preprocess.py           # Manual PyG cache generation
 |   |   `-- utils.py                # Spectrum normalization and E0 diagnostics
 |   |-- model/
@@ -200,16 +200,17 @@ For large-dataset tuning, create fixed train/validation index splits from the
 processed on-disk cache instead of copying graph data:
 
 ```bash
-python src/data/make_tuning_splits.py --cache-db /path/to/processed/data_rmax5.0_native_e180_per_element_e0in.db --small-train-size 50000 --medium-train-size 150000 --val-tune-size 40000 --val-final-size 40000
+python src/data/make_splits.py --cache-db /path/to/processed/data_rmax5.0_native_e180_per_element_e0in.db --small-train-size 50000 --medium-train-size 150000 --val-tune-size 40000 --val-final-size 40000
 ```
 
 The split builder stratifies by absorber label, atom-count quantile, and E0
 quantile when possible, then falls back to absorber label for rare strata. The
-small train split is a subset of the medium train split; `val_tune` and
-`val_final` are disjoint from each other and from the training pool.
+small train split is a subset of the medium train split; `train_all` contains
+every graph except `val_tune` and `val_final`, and the validation files are
+disjoint from each other and from the training pool.
 
-Then point training at either the small or medium train file while keeping both
-validation files fixed:
+Then point training at `train_small.txt`, `train_medium.txt`, or
+`train_all.txt` while keeping both validation files fixed:
 
 ```yaml
 model:
@@ -218,7 +219,7 @@ model:
 data:
   root: "/path/to/graph_cache_root"
   dataset_path: "processed/data_rmax5.0_native_e180_per_element_e0in.db"
-  train_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/train_small.txt"
+  train_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/train_all.txt"
   val_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/val_tune.txt"
   final_val_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/val_final.txt"
 ```
