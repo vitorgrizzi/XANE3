@@ -24,7 +24,7 @@ from dataclasses import dataclass
 import numpy as np
 from tqdm import tqdm
 
-from src.data.dataset import build_xanes_dataset
+from src.data.dataset import absorber_z_tensor, build_xanes_dataset
 
 
 @dataclass(frozen=True)
@@ -83,9 +83,7 @@ def quantile_bins(values, n_bins):
 
 
 def absorber_label(data):
-    z_abs = data.z[data.absorber_mask].detach().cpu().numpy().astype(int)
-    unique = sorted(set(int(z) for z in z_abs))
-    return "+".join(str(z) for z in unique)
+    return str(int(absorber_z_tensor(data).item()))
 
 
 def collect_metadata(dataset, n_bins, min_stratum_size):

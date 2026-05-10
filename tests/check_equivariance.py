@@ -36,6 +36,7 @@ def check_invariance():
         x=z.unsqueeze(1), z=z, pos=pos,
         edge_index=edge_index, batch=batch,
         absorber_mask=absorber_mask,
+        absorber_z=z[0].reshape(1),
     )
  
     # 2. Setup Model
@@ -63,6 +64,7 @@ def check_invariance():
         x=z.unsqueeze(1), z=z, pos=pos_rot,
         edge_index=edge_index, batch=batch,
         absorber_mask=absorber_mask,
+        absorber_z=z[0].reshape(1),
     )
     
     # 5. Predict Rotated

@@ -157,12 +157,14 @@ def test_per_absorber_e0_normalization():
         z=torch.tensor([8, 8, 14]),
         pos=torch.zeros(3, 3),
         absorber_mask=torch.tensor([True, True, False]),
+        absorber_z=torch.tensor([8]),
         E0=torch.tensor([532.0]),
     )
     iron = Data(
         z=torch.tensor([26, 8, 8]),
         pos=torch.zeros(3, 3),
         absorber_mask=torch.tensor([True, False, False]),
+        absorber_z=torch.tensor([26]),
         E0=torch.tensor([7108.0]),
     )
 
@@ -173,6 +175,21 @@ def test_per_absorber_e0_normalization():
 
     batch = Batch.from_data_list([oxygen, iron])
     assert absorber_z_tensor(batch).tolist() == [8, 26]
+
+
+def test_absorber_z_tensor_requires_graph_field():
+    data = Data(
+        z=torch.tensor([26, 8, 8]),
+        pos=torch.zeros(3, 3),
+        absorber_mask=torch.tensor([True, False, False]),
+    )
+
+    try:
+        absorber_z_tensor(data)
+    except ValueError as exc:
+        assert "missing absorber_z" in str(exc)
+    else:
+        raise AssertionError("absorber_z_tensor accepted a graph without absorber_z")
 
 
 def test_xanes_dataset():
@@ -419,6 +436,7 @@ def test_xanes_on_disk_dataset_native_energy_grid():
 
 if __name__ == "__main__":
     test_per_absorber_e0_normalization()
+    test_absorber_z_tensor_requires_graph_field()
     test_xanes_dataset()
     test_per_element_scale_skips_invalid_first_element()
     test_xanes_on_disk_dataset()

@@ -20,65 +20,31 @@ from tqdm import tqdm
 def absorber_z_tensor(data):
     """Return one absorber atomic number per graph in a Data or Batch object."""
     stored_z = getattr(data, "absorber_z", None)
-    if stored_z is not None:
-        z_abs = torch.as_tensor(stored_z).long().view(-1)
-        batch = getattr(data, "batch", None)
-        if batch is None:
-            if z_abs.numel() != 1:
-                raise ValueError(
-                    "data.absorber_z must contain exactly one value for an unbatched graph, "
-                    f"got shape {tuple(torch.as_tensor(stored_z).shape)}"
-                )
-            return z_abs
+    if stored_z is None:
+        raise ValueError(
+            "data is missing absorber_z; rebuild the processed graph cache with "
+            "the current preprocessing code."
+        )
 
-        num_graphs = getattr(data, "num_graphs", None)
-        if num_graphs is None:
-            num_graphs = int(batch.max().item()) + 1
-        if z_abs.numel() != int(num_graphs):
+    z_abs = torch.as_tensor(stored_z).long().view(-1)
+    batch = getattr(data, "batch", None)
+    if batch is None:
+        if z_abs.numel() != 1:
             raise ValueError(
-                "data.absorber_z must contain one value per graph in the batch, "
-                f"got {z_abs.numel()} values for {int(num_graphs)} graphs"
+                "data.absorber_z must contain exactly one value for an unbatched graph, "
+                f"got shape {tuple(torch.as_tensor(stored_z).shape)}"
             )
         return z_abs
 
-    if not hasattr(data, "absorber_mask") or data.absorber_mask is None:
-        raise ValueError("data is missing absorber_mask")
-    if not hasattr(data, "z") or data.z is None:
-        raise ValueError("data is missing atomic numbers in z")
-
-    mask = data.absorber_mask.bool()
-    if mask.sum().item() == 0:
-        raise ValueError("data has no absorber atoms")
-
-    z_abs = data.z[mask].long()
-    batch = getattr(data, "batch", None)
-    if batch is None:
-        unique_z = torch.unique(z_abs)
-        if unique_z.numel() != 1:
-            raise ValueError(
-                "absorber_mask spans multiple elements for one E0 target: "
-                f"{unique_z.detach().cpu().tolist()}"
-            )
-        return unique_z.reshape(1)
-
-    batch_abs = batch[mask].long()
     num_graphs = getattr(data, "num_graphs", None)
     if num_graphs is None:
         num_graphs = int(batch.max().item()) + 1
-
-    out = torch.empty(int(num_graphs), dtype=torch.long, device=data.z.device)
-    for graph_idx in range(int(num_graphs)):
-        graph_z = z_abs[batch_abs == graph_idx]
-        if graph_z.numel() == 0:
-            raise ValueError(f"graph {graph_idx} has no absorber atoms")
-        unique_z = torch.unique(graph_z)
-        if unique_z.numel() != 1:
-            raise ValueError(
-                "absorber_mask spans multiple elements for one E0 target in "
-                f"graph {graph_idx}: {unique_z.detach().cpu().tolist()}"
-            )
-        out[graph_idx] = unique_z[0]
-    return out
+    if z_abs.numel() != int(num_graphs):
+        raise ValueError(
+            "data.absorber_z must contain one value per graph in the batch, "
+            f"got {z_abs.numel()} values for {int(num_graphs)} graphs"
+        )
+    return z_abs
 
 
 class E0Normalization:

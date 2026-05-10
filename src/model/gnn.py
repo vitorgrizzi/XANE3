@@ -196,30 +196,18 @@ class XANES_E3GNN(nn.Module):
 
     def _absorber_z_by_graph(self, data, z, mask, batch, num_graphs):
         stored_z = getattr(data, "absorber_z", None)
-        if stored_z is not None:
-            z_abs = stored_z.to(device=z.device).long().view(-1)
-            if z_abs.numel() != num_graphs:
-                raise ValueError(
-                    "data.absorber_z must contain one value per graph in the batch, "
-                    f"got {z_abs.numel()} values for {num_graphs} graphs"
-                )
-            return z_abs
-
-        z_abs_nodes = z[mask].long()
-        batch_abs = batch[mask].long()
-        out = torch.empty(num_graphs, dtype=torch.long, device=z.device)
-        for graph_idx in range(num_graphs):
-            graph_z = z_abs_nodes[batch_abs == graph_idx]
-            if graph_z.numel() == 0:
-                raise ValueError(f"graph {graph_idx} has no absorber atoms")
-            unique_z = torch.unique(graph_z)
-            if unique_z.numel() != 1:
-                raise ValueError(
-                    "absorber_mask spans multiple elements for one readout MoE target in "
-                    f"graph {graph_idx}: {unique_z.detach().cpu().tolist()}"
-                )
-            out[graph_idx] = unique_z[0]
-        return out
+        if stored_z is None:
+            raise ValueError(
+                "data is missing absorber_z; rebuild the processed graph cache with "
+                "the current preprocessing code."
+            )
+        z_abs = stored_z.to(device=z.device).long().view(-1)
+        if z_abs.numel() != num_graphs:
+            raise ValueError(
+                "data.absorber_z must contain one value per graph in the batch, "
+                f"got {z_abs.numel()} values for {num_graphs} graphs"
+            )
+        return z_abs
         
     def forward(self, data, energy_grid=None, return_spectra=False):
         """
