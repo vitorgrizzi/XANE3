@@ -32,7 +32,21 @@ def _load_cueq():
             "cuequivariance-ops-torch-cu12"
         ) from exc
 
+    _patch_torch_fx_for_cueq()
     return cue, cuet
+
+
+def _patch_torch_fx_for_cueq():
+    try:
+        import torch.fx._symbolic_trace as symbolic_trace
+    except ImportError:
+        return
+
+    if (
+        not hasattr(symbolic_trace, "is_fx_symbolic_tracing")
+        and hasattr(symbolic_trace, "is_fx_tracing")
+    ):
+        symbolic_trace.is_fx_symbolic_tracing = symbolic_trace.is_fx_tracing
 
 
 def _cue_irreps(cue, irreps):
