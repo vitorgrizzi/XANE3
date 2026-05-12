@@ -49,7 +49,7 @@ def cache_stem_from_path(cache_db):
     return os.path.splitext(os.path.basename(cache_db))[0]
 
 
-def parse_native_cache_stem(stem):
+def parse_cache_stem(stem):
     parts = stem.split("_")
     parsed = {}
     if "_per_element" in stem:
@@ -61,6 +61,10 @@ def parse_native_cache_stem(stem):
     for part in parts:
         if part.startswith("rmax"):
             parsed["r_max"] = float(part.removeprefix("rmax"))
+        elif part.startswith("emin"):
+            parsed["emin"] = float(part.removeprefix("emin"))
+        elif part.startswith("emax"):
+            parsed["emax"] = float(part.removeprefix("emax"))
         elif part.startswith("e") and part.removeprefix("e").isdigit():
             parsed["num_energy_points"] = int(part.removeprefix("e"))
         elif part == "native":
@@ -69,6 +73,10 @@ def parse_native_cache_stem(stem):
             parsed["require_e0_in_grid"] = True
         elif part == "e0any":
             parsed["require_e0_in_grid"] = False
+    if "energy_grid_mode" not in parsed and (
+        "emin" in parsed or "emax" in parsed
+    ):
+        parsed["energy_grid_mode"] = "fixed"
     return parsed
 
 
@@ -206,8 +214,8 @@ def parse_args():
     parser.add_argument("--min-stratum-size", type=int, default=25)
     parser.add_argument("--on-disk-backend", default="sqlite")
     parser.add_argument("--rmax", type=float, default=None)
-    parser.add_argument("--emin", type=float, default=-5.0)
-    parser.add_argument("--emax", type=float, default=45.0)
+    parser.add_argument("--emin", type=float, default=None)
+    parser.add_argument("--emax", type=float, default=None)
     parser.add_argument("--num-energy-points", type=int, default=None)
     parser.add_argument("--energy-grid-mode", choices=["fixed", "native"], default=None)
     parser.add_argument(
@@ -230,8 +238,10 @@ def main():
         raise FileNotFoundError(cache_db)
 
     root = os.path.abspath(args.root) if args.root else infer_root_from_cache_db(cache_db)
-    inferred = parse_native_cache_stem(cache_stem_from_path(cache_db))
+    inferred = parse_cache_stem(cache_stem_from_path(cache_db))
     r_max = args.rmax if args.rmax is not None else inferred.get("r_max", 5.0)
+    emin = args.emin if args.emin is not None else inferred.get("emin", -5.0)
+    emax = args.emax if args.emax is not None else inferred.get("emax", 45.0)
     num_energy_points = (
         args.num_energy_points
         if args.num_energy_points is not None
@@ -256,9 +266,10 @@ def main():
         on_disk_backend=args.on_disk_backend,
         root=root,
         db_path=None,
+        processed_file_name=os.path.basename(cache_db),
         r_max=r_max,
-        emin=args.emin,
-        emax=args.emax,
+        emin=emin,
+        emax=emax,
         num_energy_points=num_energy_points,
         energy_grid_mode=energy_grid_mode,
         preprocess=False,
