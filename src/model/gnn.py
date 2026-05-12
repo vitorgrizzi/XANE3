@@ -57,7 +57,8 @@ class XANES_E3GNN(nn.Module):
                  global_bg=True,
                  spectrum_readout="gaussian",
                  pred_E0=False,
-                 readout_moe_num_experts=0):
+                 readout_moe_num_experts=0,
+                 equivariance_backend="e3nn"):
         super().__init__()
         spectrum_readout = str(spectrum_readout).lower()
         valid_readouts = {"gaussian", "direct"}
@@ -65,9 +66,17 @@ class XANES_E3GNN(nn.Module):
             raise ValueError(
                 f"spectrum_readout must be one of {sorted(valid_readouts)}, got {spectrum_readout!r}"
             )
+        equivariance_backend = str(equivariance_backend).lower()
+        valid_equivariance_backends = {"e3nn", "cueq"}
+        if equivariance_backend not in valid_equivariance_backends:
+            raise ValueError(
+                "equivariance_backend must be one of "
+                f"{sorted(valid_equivariance_backends)}, got {equivariance_backend!r}"
+            )
         if num_energy_points < 2:
             raise ValueError("num_energy_points must be at least 2")
         self.spectrum_readout = spectrum_readout
+        self.equivariance_backend = equivariance_backend
         self.emin = emin
         self.emax = emax
         self.num_energy_points = num_energy_points
@@ -111,6 +120,7 @@ class XANES_E3GNN(nn.Module):
                 number_of_radial_basis_functions=num_radial,
                 r_max=r_max,
                 radial_basis_type=radial_basis_type,
+                equivariance_backend=self.equivariance_backend,
             )
         )
         
@@ -124,6 +134,7 @@ class XANES_E3GNN(nn.Module):
                     number_of_radial_basis_functions=num_radial,
                     r_max=r_max,
                     radial_basis_type=radial_basis_type,
+                    equivariance_backend=self.equivariance_backend,
                 )
              )
              

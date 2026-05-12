@@ -349,12 +349,20 @@ def e0_mae_ev(model, pred_e0, true_e0, data, accelerator):
     return torch.mean(torch.abs(pred_e0_ev - true_e0_ev))
 
 
+def is_backend_tensor_product_state_key(key):
+    # InteractionBlock tensor products use external radial weights, so backend
+    # modules only contribute deterministic helper buffers to the state dict.
+    return ".tp." in key
+
+
 def load_model_weights(model, state_dict):
     """Load checkpoint weights while allowing newly added spectrum scale buffers."""
     result = model.load_state_dict(state_dict, strict=False)
     allowed_missing = {"spectrum_scale_by_z", "spectrum_scale_count_by_z"}
     unexpected = set(result.unexpected_keys)
     missing = set(result.missing_keys) - allowed_missing
+    missing = {key for key in missing if not is_backend_tensor_product_state_key(key)}
+    unexpected = {key for key in unexpected if not is_backend_tensor_product_state_key(key)}
     if missing or unexpected:
         raise RuntimeError(
             "checkpoint state dict does not match model architecture; "
@@ -1140,7 +1148,8 @@ def main(cfg: DictConfig):
         global_bg=cfg.model.get('global_bg', True),
         spectrum_readout=cfg.model.get('spectrum_readout', 'gaussian'),
         pred_E0=cfg.model.get('pred_E0', False),
-        readout_moe_num_experts=cfg.model.get('readout_moe_num_experts', 0)
+        readout_moe_num_experts=cfg.model.get('readout_moe_num_experts', 0),
+        equivariance_backend=cfg.model.get('equivariance_backend', 'e3nn'),
     ).to(device)
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
     copy_spectrum_scales_to_model(model, dataset)

@@ -61,6 +61,14 @@ pip install -e .
 
 If you need a CPU-only or different CUDA build, install the matching PyTorch and PyG wheels first, then install the remaining packages from `requirements.txt` with the index lines adjusted.
 
+The cuEquivariance tensor-product backend is optional and intended for Linux CUDA training environments. To try it after the base environment is installed:
+
+```bash
+pip install -r requirements-cueq.txt
+```
+
+Both the PyTorch frontend and the `cuequivariance-ops-torch-cu12` CUDA kernel package are required; the model refuses `equivariance_backend: "cueq"` if the kernel package is missing.
+
 ## Data Contract
 
 Training data is an ASE SQLite database. Each database row should contain:
@@ -263,6 +271,15 @@ training:
   mixed_precision: "bf16" # use "no" for full fp32 or "fp16" for fp16 AMP
   allow_tf32: true
 ```
+
+The message-passing tensor product backend is controlled by the model config:
+
+```yaml
+model:
+  equivariance_backend: "e3nn" # set to "cueq" to use cuEquivariance fused TP kernels
+```
+
+`cueq` keeps the same radial-weighted tensor product contract but requires the optional `requirements-cueq.txt` packages.
 
 Training-time validation can use a different batch size and worker count from
 training:

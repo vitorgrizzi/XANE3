@@ -9,6 +9,7 @@ model:
   mul_1: 16     # number of basis functions for l=1
   mul_2: 8      # number of basis functions for l=2
   radial_basis_type: "bessel" # type of radial basis functions to use, can be "bessel" or "gaussian"
+  equivariance_backend: "e3nn" # "e3nn" uses the standard e3nn TP; "cueq" uses cuEquivariance fused TP kernels
   num_radial: 16 # number of radial basis functions used to encode interatomic distances 
   spectrum_readout: "gaussian" # "gaussian" predicts basis coefficients; "direct" predicts one intensity per energy bin
   global_bg: true # whether to use a global background for the edge step if "gaussian" readout

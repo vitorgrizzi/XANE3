@@ -67,11 +67,19 @@ def flatten_checkpoint_data_config(data_config, spectrum_normalization):
     return flat_config
 
 
+def is_backend_tensor_product_state_key(key):
+    # InteractionBlock tensor products use external radial weights, so backend
+    # modules only contribute deterministic helper buffers to the state dict.
+    return ".tp." in key
+
+
 def load_model_weights(model, state_dict):
     result = model.load_state_dict(state_dict, strict=False)
     allowed_missing = {"spectrum_scale_by_z", "spectrum_scale_count_by_z"}
     missing = set(result.missing_keys) - allowed_missing
     unexpected = set(result.unexpected_keys)
+    missing = {key for key in missing if not is_backend_tensor_product_state_key(key)}
+    unexpected = {key for key in unexpected if not is_backend_tensor_product_state_key(key)}
     if missing or unexpected:
         raise RuntimeError(
             "checkpoint state dict does not match model architecture; "
@@ -123,7 +131,8 @@ def load_model(checkpoint_path, device):
         global_bg=model_config['global_bg'],
         spectrum_readout=model_config.get('spectrum_readout', 'gaussian'),
         pred_E0=model_config.get('pred_E0', False),
-        readout_moe_num_experts=model_config.get('readout_moe_num_experts', 0)
+        readout_moe_num_experts=model_config.get('readout_moe_num_experts', 0),
+        equivariance_backend=model_config.get('equivariance_backend', 'e3nn'),
     )
     
     load_model_weights(model, state_dict)
