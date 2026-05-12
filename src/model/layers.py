@@ -312,6 +312,7 @@ class InteractionBlock(nn.Module):
                 layout=_cue_e3nn_layout(cue),
                 shared_weights=False,
                 internal_weights=False,
+                math_dtype=torch.float32,
                 method="fused_tp",
             )
         
@@ -385,7 +386,16 @@ class InteractionBlock(nn.Module):
         
         # 2. Message computation via tensor product
         x_j = x[edge_src] # (N_edges, irreps_in)
-        m_ij = self.tp(x_j, edge_attr, tp_weights_radial) # (N_edges, irreps_tp_out)
+        if self.equivariance_backend == "cueq":
+            with torch.amp.autocast(x.device.type, enabled=False):
+                m_ij = self.tp(
+                    x_j.float(),
+                    edge_attr.float(),
+                    tp_weights_radial.float(),
+                )
+        else:
+            m_ij = self.tp(x_j, edge_attr, tp_weights_radial)
+        # m_ij shape: (N_edges, irreps_tp_out)
         
         # 3. Aggregate messages at destination nodes (Mean is more stable than Add)
         if HAS_TORCH_SCATTER:
