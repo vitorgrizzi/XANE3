@@ -6,12 +6,13 @@ If a group/stratum has fewer than ``min_stratum_size`` samples, it is merged wit
 the next-larger stratum by Z absorber label only.
 
 The script writes text files containing one graph index per line. Training can
-reuse the full on-disk PyG cache while selecting small/medium train subsets and
-two fixed validation subsets through ``configs/config.yaml``.
+reuse the full on-disk PyG cache while selecting all/small/medium train subsets
+and two fixed validation subsets through ``configs/config.yaml``.
 
 The splits are saved to the output directory as:
 - train_small.txt (default: 50k graphs)
 - train_medium.txt (default: 150k graphs)
+- train_all.txt (all graphs except val_tune and val_final)
 - val_tune.txt (default: 40k graphs)
 - val_final.txt (default: 40k graphs)
 """
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 import numpy as np
 from tqdm import tqdm
 
-from src.data.dataset import build_xanes_dataset
+from src.data.dataset import absorber_z_tensor, build_xanes_dataset
 
 
 @dataclass(frozen=True)
@@ -48,11 +49,13 @@ def cache_stem_from_path(cache_db):
     return os.path.splitext(os.path.basename(cache_db))[0]
 
 
-def parse_native_cache_stem(stem):
+def parse_cache_stem(stem):
     parts = stem.split("_")
     parsed = {}
-    if "_robust_local" in stem:
-        parsed["spectrum_normalization"] = "robust_local"
+    if "_per_element" in stem:
+        parsed["spectrum_normalization"] = "per_element"
+    elif "_per_spectrum" in stem:
+        parsed["spectrum_normalization"] = "per_spectrum"
     elif "_edge_step" in stem:
         parsed["spectrum_normalization"] = "edge_step"
     elif "_none" in stem:
@@ -60,14 +63,32 @@ def parse_native_cache_stem(stem):
     for part in parts:
         if part.startswith("rmax"):
             parsed["r_max"] = float(part.removeprefix("rmax"))
+        elif part.startswith("emin"):
+            parsed["emin"] = float(part.removeprefix("emin"))
+        elif part.startswith("emax"):
+            parsed["emax"] = float(part.removeprefix("emax"))
         elif part.startswith("e") and part.removeprefix("e").isdigit():
             parsed["num_energy_points"] = int(part.removeprefix("e"))
         elif part == "native":
             parsed["energy_grid_mode"] = "native"
+        elif part.startswith("p"):
+            try:
+                parsed["spectrum_percentile"] = float(part.removeprefix("p"))
+            except ValueError:
+                pass
+        elif part.startswith("max"):
+            try:
+                parsed["spectrum_max_after_normalization"] = float(part.removeprefix("max"))
+            except ValueError:
+                pass
         elif part == "e0in":
             parsed["require_e0_in_grid"] = True
         elif part == "e0any":
             parsed["require_e0_in_grid"] = False
+    if "energy_grid_mode" not in parsed and (
+        "emin" in parsed or "emax" in parsed
+    ):
+        parsed["energy_grid_mode"] = "fixed"
     return parsed
 
 
@@ -82,9 +103,7 @@ def quantile_bins(values, n_bins):
 
 
 def absorber_label(data):
-    z_abs = data.z[data.absorber_mask].detach().cpu().numpy().astype(int)
-    unique = sorted(set(int(z) for z in z_abs))
-    return "+".join(str(z) for z in unique)
+    return str(int(absorber_z_tensor(data).item()))
 
 
 def collect_metadata(dataset, n_bins, min_stratum_size):
@@ -194,7 +213,7 @@ def parse_args():
     parser.add_argument(
         "--cache-db",
         required=True,
-        help="Path to the processed PyG on-disk cache, e.g. processed/data_rmax5.0_native_e180_robust_local_e0in.db.",
+        help="Path to the processed PyG on-disk cache, e.g. processed/data_rmax5.0_native_e180_per_element_e0in.db.",
     )
     parser.add_argument("--root", default=None, help="Dataset root. Inferred from --cache-db by default.")
     parser.add_argument("--output-dir", default=None, help="Directory for split index files.")
@@ -207,15 +226,17 @@ def parse_args():
     parser.add_argument("--min-stratum-size", type=int, default=25)
     parser.add_argument("--on-disk-backend", default="sqlite")
     parser.add_argument("--rmax", type=float, default=None)
-    parser.add_argument("--emin", type=float, default=-5.0)
-    parser.add_argument("--emax", type=float, default=45.0)
+    parser.add_argument("--emin", type=float, default=None)
+    parser.add_argument("--emax", type=float, default=None)
     parser.add_argument("--num-energy-points", type=int, default=None)
     parser.add_argument("--energy-grid-mode", choices=["fixed", "native"], default=None)
     parser.add_argument(
         "--spectrum-normalization",
-        choices=["edge_step", "robust_local", "none"],
+        choices=["edge_step", "per_element", "per_spectrum", "none"],
         default=None,
     )
+    parser.add_argument("--spectrum-percentile", type=float, default=None)
+    parser.add_argument("--spectrum-max-after-normalization", type=float, default=None)
     parser.add_argument(
         "--allow-e0-outside-grid",
         action="store_true",
@@ -231,8 +252,10 @@ def main():
         raise FileNotFoundError(cache_db)
 
     root = os.path.abspath(args.root) if args.root else infer_root_from_cache_db(cache_db)
-    inferred = parse_native_cache_stem(cache_stem_from_path(cache_db))
+    inferred = parse_cache_stem(cache_stem_from_path(cache_db))
     r_max = args.rmax if args.rmax is not None else inferred.get("r_max", 5.0)
+    emin = args.emin if args.emin is not None else inferred.get("emin", -5.0)
+    emax = args.emax if args.emax is not None else inferred.get("emax", 45.0)
     num_energy_points = (
         args.num_energy_points
         if args.num_energy_points is not None
@@ -241,7 +264,17 @@ def main():
     energy_grid_mode = args.energy_grid_mode or inferred.get("energy_grid_mode", "native")
     spectrum_normalization = (
         args.spectrum_normalization
-        or inferred.get("spectrum_normalization", "robust_local")
+        or inferred.get("spectrum_normalization", "per_element")
+    )
+    spectrum_percentile = (
+        args.spectrum_percentile
+        if args.spectrum_percentile is not None
+        else inferred.get("spectrum_percentile", 99.0)
+    )
+    spectrum_max_after_normalization = (
+        args.spectrum_max_after_normalization
+        if args.spectrum_max_after_normalization is not None
+        else inferred.get("spectrum_max_after_normalization", 2.0)
     )
     require_e0_in_grid = not args.allow_e0_outside_grid
     if "require_e0_in_grid" in inferred and not args.allow_e0_outside_grid:
@@ -257,14 +290,17 @@ def main():
         on_disk_backend=args.on_disk_backend,
         root=root,
         db_path=None,
+        processed_file_name=os.path.basename(cache_db),
         r_max=r_max,
-        emin=args.emin,
-        emax=args.emax,
+        emin=emin,
+        emax=emax,
         num_energy_points=num_energy_points,
         energy_grid_mode=energy_grid_mode,
         preprocess=False,
         require_e0_in_grid=require_e0_in_grid,
         spectrum_normalization=spectrum_normalization,
+        spectrum_percentile=spectrum_percentile,
+        spectrum_max_after_normalization=spectrum_max_after_normalization,
         normalize_e0=False,
     )
 
@@ -297,6 +333,7 @@ def main():
     splits = {
         "train_small": train_small,
         "train_medium": train_medium,
+        "train_all": train_pool,
         "val_tune": val_tune,
         "val_final": val_final,
     }

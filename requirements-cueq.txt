@@ -1,0 +1,4 @@
+# Optional cuEquivariance backend for Linux CUDA 12 PyTorch environments.
+# Install after requirements.txt when using model.equivariance_backend: "cueq".
+cuequivariance-torch
+cuequivariance-ops-torch-cu12

@@ -8,9 +8,14 @@ Usage:
 """
 import sys
 import os
+
+from accelerate import Accelerator
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from src import XANES_E3GNN, SpectrumLoss, run_training
+from src.loss import SpectrumLoss
+from src.model import XANES_E3GNN
+from src.train import run_training
 from src.data.dataset import create_dummy_data
 
 
@@ -45,7 +50,14 @@ def verify():
     
     print("Starting Dummy Training Loop...")
     try:
-        run_training(model, train_loader, val_loader, config)
+        run_training(
+            model,
+            train_loader,
+            val_loader,
+            config,
+            Accelerator(),
+            data_config={"preprocessing": {"energy_grid_mode": "fixed"}},
+        )
         print("SUCCESS: Training loop ran without crashing.")
     except Exception as e:
         print(f"FAILED: Training loop crashed.")

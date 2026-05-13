@@ -23,6 +23,8 @@ class ModelConfig:
     emax: float = 50.0
     num_energy_points: int = 150
     spectrum_readout: str = "gaussian"
+    readout_moe_num_experts: int = 1
+    equivariance_backend: str = "e3nn"
 
 
 @dataclass
@@ -79,6 +81,8 @@ def build_from_configs(model_cfg: ModelConfig, train_cfg: TrainingConfig):
         emax=model_cfg.emax,
         num_energy_points=model_cfg.num_energy_points,
         spectrum_readout=model_cfg.spectrum_readout,
+        readout_moe_num_experts=model_cfg.readout_moe_num_experts,
+        equivariance_backend=model_cfg.equivariance_backend,
     )
 
     criterion = SpectrumLoss(

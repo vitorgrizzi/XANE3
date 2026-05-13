@@ -11,7 +11,7 @@ import wandb
 from accelerate import Accelerator
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
-from src.data.dataset import absorber_z_tensor, build_xanes_dataset
+from src.data.dataset import align_spectrum_to_grid, absorber_z_tensor, build_xanes_dataset
 from src.visualization import generate_validation_plots
 
 def normalize_mixed_precision(value):
@@ -47,12 +47,50 @@ def get_gpu_memory():
     return 0
 
 
-def resolve_batch_energy_grid(data, fallback_energy_grid):
-    """Use native per-graph energy grids when the dataset provides them."""
-    energy = getattr(data, "energy", None)
-    if energy is not None:
-        return energy
-    return fallback_energy_grid
+def energy_grid_mode_from_data_config(data_config):
+    if data_config is None:
+        raise ValueError(
+            "data_config with preprocessing.energy_grid_mode is required for training"
+        )
+    preprocessing_config = data_config.get("preprocessing")
+    if preprocessing_config is None:
+        raise ValueError("data_config.preprocessing is required")
+    energy_grid_mode = preprocessing_config.get("energy_grid_mode")
+    if energy_grid_mode is None:
+        raise ValueError("data_config.preprocessing.energy_grid_mode is required")
+    energy_grid_mode = str(energy_grid_mode)
+    if energy_grid_mode not in {"fixed", "native"}:
+        raise ValueError(
+            "data_config.preprocessing.energy_grid_mode must be 'fixed' or "
+            f"'native', got {energy_grid_mode!r}"
+        )
+    return energy_grid_mode
+
+
+def spectrum_targets_for_loss(
+    model,
+    data,
+    loss_energy_grid,
+    accelerator=None,
+    energy_grid_mode="fixed",
+):
+    """
+    Build targets for the active readout mode.
+
+    Native-grid training predicts on the model/global energy grid. Interpolate
+    each native target onto that grid and return a mask so bins outside the
+    sample's real support are ignored.
+    """
+    if energy_grid_mode != "native":
+        return data.y, None
+
+    native_energy = data.energy
+    target_y, target_mask = align_spectrum_to_grid(
+        native_energy.to(device=data.y.device, dtype=data.y.dtype),
+        data.y,
+        loss_energy_grid.to(device=data.y.device, dtype=data.y.dtype),
+    )
+    return target_y, target_mask
 
 
 def load_index_file(path):
@@ -262,13 +300,6 @@ def e0_mae_ev(model, pred_e0, true_e0, data, accelerator):
         return torch.zeros((), device=accelerator.device)
 
     unwrapped_model = accelerator.unwrap_model(model)
-    if (
-        not hasattr(unwrapped_model, "e0_mean_by_z")
-        or not hasattr(unwrapped_model, "e0_std_by_z")
-        or not hasattr(unwrapped_model, "e0_count_by_z")
-    ):
-        return torch.zeros((), device=pred_e0.device)
-
     z_abs = absorber_z_tensor(data).to(device=pred_e0.device)
     e0_mean_by_z = unwrapped_model.e0_mean_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
     e0_std_by_z = unwrapped_model.e0_std_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
@@ -287,8 +318,49 @@ def e0_mae_ev(model, pred_e0, true_e0, data, accelerator):
     return torch.mean(torch.abs(pred_e0_ev - true_e0_ev))
 
 
-def validate(model, loader, criterion, device, energy_grid, accelerator):
+def is_backend_tensor_product_state_key(key):
+    # InteractionBlock tensor products use external radial weights, so backend
+    # modules only contribute deterministic helper buffers to the state dict.
+    return ".tp." in key
+
+
+def load_model_weights(model, state_dict):
+    """Load checkpoint weights while ignoring deterministic backend helper buffers."""
+    result = model.load_state_dict(state_dict, strict=False)
+    unexpected = set(result.unexpected_keys)
+    missing = set(result.missing_keys)
+    missing = {key for key in missing if not is_backend_tensor_product_state_key(key)}
+    unexpected = {key for key in unexpected if not is_backend_tensor_product_state_key(key)}
+    if missing or unexpected:
+        raise RuntimeError(
+            "checkpoint state dict does not match model architecture; "
+            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+        )
+
+
+def copy_spectrum_scales_to_model(model, dataset):
+    """Copy per-element spectrum scales from the processed dataset into model buffers."""
+    model.spectrum_scale_by_z.fill_(1.0)
+    model.spectrum_scale_count_by_z.zero_()
+    if not (
+        hasattr(dataset, "spectrum_scale_by_z")
+        and hasattr(dataset, "spectrum_scale_count_by_z")
+    ):
+        return
+
+    n_stats = dataset.spectrum_scale_by_z.numel()
+    if n_stats > model.spectrum_scale_by_z.numel():
+        raise ValueError(
+            "spectrum scale statistics contain absorber Z values above "
+            f"model.max_z={model.max_z}. Increase model.max_z."
+        )
+    model.spectrum_scale_by_z[:n_stats].copy_(dataset.spectrum_scale_by_z)
+    model.spectrum_scale_count_by_z[:n_stats].copy_(dataset.spectrum_scale_count_by_z)
+
+
+def validate(model, loader, criterion, device, energy_grid, accelerator, data_config):
     model.eval()
+    energy_grid_mode = energy_grid_mode_from_data_config(data_config)
     total_loss = 0.0
     total_mse = 0.0
     total_grad = 0.0
@@ -300,10 +372,24 @@ def validate(model, loader, criterion, device, energy_grid, accelerator):
     with torch.no_grad():
         for data in loader:
             data = data.to(device)
-            batch_energy_grid = resolve_batch_energy_grid(data, energy_grid)
+            batch_energy_grid = energy_grid
             spectra_pred, e0_pred = model(data, batch_energy_grid, return_spectra=True)
+            target_y, target_mask = spectrum_targets_for_loss(
+                model,
+                data,
+                batch_energy_grid,
+                accelerator,
+                energy_grid_mode=energy_grid_mode,
+            )
             true_e0 = data.E0.view(-1, 1)
-            loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, data.y, batch_energy_grid, e0_pred, true_e0)
+            loss, mse, grad_loss, lap_loss, e0_loss = criterion(
+                spectra_pred,
+                target_y,
+                batch_energy_grid,
+                e0_pred,
+                true_e0,
+                target_mask=target_mask,
+            )
             e0_mae = e0_mae_ev(model, e0_pred, true_e0, data, accelerator)
             n_graphs = data.num_graphs
             total_loss += loss.item() * n_graphs
@@ -469,9 +555,11 @@ def train_epoch(
     epoch,
     global_step,
     steps_per_epoch,
+    data_config,
     max_steps=None,
 ):
     model.train()
+    energy_grid_mode = energy_grid_mode_from_data_config(data_config)
     total_loss = 0.0
     total_mse = 0.0
     total_grad = 0.0
@@ -502,10 +590,24 @@ def train_epoch(
         batch_data = batch_data.to(device)
         optimizer.zero_grad(set_to_none=True) # erases gradients from previous step (pytorch accumulates gradients by default)
 
-        batch_energy_grid = resolve_batch_energy_grid(batch_data, energy_grid)
+        batch_energy_grid = energy_grid
         spectra_pred, e0_pred = model(batch_data, batch_energy_grid, return_spectra=True)
+        target_y, target_mask = spectrum_targets_for_loss(
+            model,
+            batch_data,
+            batch_energy_grid,
+            accelerator,
+            energy_grid_mode=energy_grid_mode,
+        )
         true_e0 = batch_data.E0.view(-1, 1)
-        loss, mse, grad_loss, lap_loss, e0_loss = criterion(spectra_pred, batch_data.y, batch_energy_grid, e0_pred, true_e0)
+        loss, mse, grad_loss, lap_loss, e0_loss = criterion(
+            spectra_pred,
+            target_y,
+            batch_energy_grid,
+            e0_pred,
+            true_e0,
+            target_mask=target_mask,
+        )
         with torch.no_grad():
             e0_mae = e0_mae_ev(model, e0_pred, true_e0, batch_data, accelerator)
         
@@ -555,9 +657,10 @@ def run_training(
     val_loader,
     config,
     accelerator,
+    *,
+    data_config,
     final_val_loader=None,
     model_config=None,
-    data_config=None,
     inference_config=None,
 ):
     """
@@ -569,9 +672,11 @@ def run_training(
         val_loader: DataLoader for validation set.
         config: Dictionary or OmegaConf containing lr, epochs/steps, criterion, energy_grid, etc.
         accelerator: HuggingFace Accelerator instance.
+        data_config: Dictionary containing preprocessing metadata, including energy_grid_mode.
         model_config: Dictionary containing model hyperparameters for self-contained checkpoints.
     """
     device = accelerator.device
+    energy_grid_mode_from_data_config(data_config)
 
     # AdamW optimizer with optional weight decay (equivalent to L2 regularization)
     optimizer = optim.AdamW(model.parameters(), lr=config['lr'], weight_decay=config.get('weight_decay', 0.01))
@@ -605,7 +710,7 @@ def run_training(
         checkpoint = torch.load(load_path, map_location=device)
         
         # Checkpoint is a dict with 'model_state_dict'
-        model.load_state_dict(checkpoint['model_state_dict'])
+        load_model_weights(model, checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch']
@@ -712,11 +817,20 @@ def run_training(
             global_step=global_step,
             steps_per_epoch=steps_per_epoch,
             max_steps=max_steps,
+            data_config=data_config,
         ) 
         if steps_ran == 0:
             break
         optimizer.zero_grad(set_to_none=True)
-        val_loss, val_mse, val_grad, val_lap, val_e0, val_e0_mae_ev = validate(model, val_loader, criterion, device, energy_grid, accelerator)
+        val_loss, val_mse, val_grad, val_lap, val_e0, val_e0_mae_ev = validate(
+            model,
+            val_loader,
+            criterion,
+            device,
+            energy_grid,
+            accelerator,
+            data_config=data_config,
+        )
         epoch_time_min = (time.time() - epoch_start) / 60
 
         annealing_complete = is_annealing_complete(
@@ -820,12 +934,18 @@ def run_training(
         final_source = "current model"
         if save_path and os.path.exists(save_path):
             checkpoint = torch.load(save_path, map_location=device)
-            accelerator.unwrap_model(model).load_state_dict(checkpoint["model_state_dict"])
+            load_model_weights(accelerator.unwrap_model(model), checkpoint["model_state_dict"])
             final_source = f"best checkpoint: {save_path}"
         accelerator.wait_for_everyone()
         optimizer.zero_grad(set_to_none=True)
         final_metrics = validate(
-            model, final_val_loader, criterion, device, energy_grid, accelerator
+            model,
+            final_val_loader,
+            criterion,
+            device,
+            energy_grid,
+            accelerator,
+            data_config=data_config,
         )
         if accelerator.is_main_process:
             line = format_metric_line("Final validation", final_metrics)
@@ -912,6 +1032,8 @@ def main(cfg: DictConfig):
         "e0_filter_range": preprocess_cfg.get('e0_filter_range', None),
         "require_e0_in_grid": preprocess_cfg.get('require_e0_in_grid', True),
         "spectrum_normalization": preprocess_cfg.get('spectrum_normalization', 'edge_step'),
+        "spectrum_percentile": preprocess_cfg.get('spectrum_percentile', 99.0),
+        "spectrum_max_after_normalization": preprocess_cfg.get('spectrum_max_after_normalization', 2.0),
         "normalize_e0": cfg.model.get('pred_E0', False),
     }
     if processed_file_name is not None:
@@ -980,11 +1102,14 @@ def main(cfg: DictConfig):
         dropout=cfg.model.get('dropout', 0.1),
         global_bg=cfg.model.get('global_bg', True),
         spectrum_readout=cfg.model.get('spectrum_readout', 'gaussian'),
-        pred_E0=cfg.model.get('pred_E0', False)
+        pred_E0=cfg.model.get('pred_E0', False),
+        readout_moe_num_experts=cfg.model.get('readout_moe_num_experts', 1),
+        equivariance_backend=cfg.model.get('equivariance_backend', 'e3nn'),
     ).to(device)
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
+    copy_spectrum_scales_to_model(model, dataset)
     
-    if cfg.model.get('pred_E0', False) and hasattr(dataset, 'e0_mean_by_z'):
+    if cfg.model.get('pred_E0', False):
         n_stats = dataset.e0_mean_by_z.numel()
         if n_stats > model.e0_mean_by_z.numel():
             raise ValueError(
@@ -1069,7 +1194,7 @@ def main(cfg: DictConfig):
         try:
             # Reload the best model to ensure we plot the best results
             checkpoint = torch.load(config['save_path'], map_location=device)
-            model.load_state_dict(checkpoint['model_state_dict'])
+            load_model_weights(model, checkpoint['model_state_dict'])
             best_model = model.to(device)
             
             output_dir = config['validation_plot_dir']

@@ -4,14 +4,9 @@ Inference script for predicting XANES spectra from structure files.
 Usage:
     python src/inference.py --checkpoint best_model.pt --structure structure.cif
 
-Native-grid checkpoints use each sample's stored energy grid when it is
-available. Standalone structure inference has no stored grid, so native-grid
-checkpoints require an explicit output grid via --emin and --emax relative to 
-the Fermi energy. However, in `data.native` mode, if the model didn't see data 
-for that particular structure in the requested energy range during training, it 
-will be forced to extrapolate. In `data.fixed` mode this is not a problem because 
-we have data for all samples in [model.emin, model.emax] range and inference 
-is always performed within that fixed grid, so extrapolation doesn't occur.
+Native-grid checkpoints use the checkpoint's global model grid by default.
+Passing --emin and --emax overrides the output grid; direct readout requires the
+checkpoint's processed bin count and configured span.
 """
 import argparse
 import os
@@ -22,7 +17,13 @@ matplotlib.use('Agg') # Set non-interactive backend to prevent hanging on headle
 import matplotlib.pyplot as plt
 from ase.io import read
 from src.model import XANES_E3GNN
-from src.data import XANESDataset, absorber_z_tensor, atoms_to_graph
+from src.data import (
+    XANESDataset,
+    absorber_z_tensor,
+    atoms_to_graph,
+    normalize_per_spectrum_percentile,
+    unscale_spectra,
+)
 
 
 DEFAULT_INFERENCE_CONFIG = {
@@ -35,6 +36,8 @@ PREPROCESSING_DATA_KEYS = (
     "r_max",
     "energy_grid_mode",
     "spectrum_normalization",
+    "spectrum_percentile",
+    "spectrum_max_after_normalization",
     "filter_multiple_absorbers",
     "e0_filter_range",
     "require_e0_in_grid",
@@ -70,6 +73,25 @@ def flatten_checkpoint_data_config(data_config, spectrum_normalization):
             flat_config[key] = preprocess_config[key]
     flat_config["spectrum_normalization"] = spectrum_normalization
     return flat_config
+
+
+def is_backend_tensor_product_state_key(key):
+    # InteractionBlock tensor products use external radial weights, so backend
+    # modules only contribute deterministic helper buffers to the state dict.
+    return ".tp." in key
+
+
+def load_model_weights(model, state_dict):
+    result = model.load_state_dict(state_dict, strict=False)
+    missing = set(result.missing_keys)
+    unexpected = set(result.unexpected_keys)
+    missing = {key for key in missing if not is_backend_tensor_product_state_key(key)}
+    unexpected = {key for key in unexpected if not is_backend_tensor_product_state_key(key)}
+    if missing or unexpected:
+        raise RuntimeError(
+            "checkpoint state dict does not match model architecture; "
+            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+        )
 
 
 def load_model(checkpoint_path, device):
@@ -114,11 +136,13 @@ def load_model(checkpoint_path, device):
         num_energy_points=model_config['num_energy_points'],
         dropout=model_config['dropout'],
         global_bg=model_config['global_bg'],
-        spectrum_readout=model_config.get('spectrum_readout', 'gaussian'),
-        pred_E0=model_config.get('pred_E0', False)
+        spectrum_readout=model_config['spectrum_readout'],
+        pred_E0=model_config['pred_E0'],
+        readout_moe_num_experts=model_config['readout_moe_num_experts'],
+        equivariance_backend=model_config['equivariance_backend'],
     )
     
-    model.load_state_dict(state_dict)
+    load_model_weights(model, state_dict)
     model.spectrum_normalization = spectrum_normalization
     model.data_config = data_config
     model.inference_config = inference_config
@@ -132,12 +156,6 @@ def unnormalize_predicted_e0(model, e0_pred, data):
     """Convert a normalized predicted E0 tensor to eV when the model predicts E0."""
     if e0_pred is None:
         return None
-    if (
-        not hasattr(model, "e0_mean_by_z")
-        or not hasattr(model, "e0_std_by_z")
-        or not hasattr(model, "e0_count_by_z")
-    ):
-        return float(e0_pred.item())
 
     z_abs = int(absorber_z_tensor(data).item())
     if z_abs >= model.e0_mean_by_z.numel() or model.e0_count_by_z[z_abs].item() == 0:
@@ -256,43 +274,26 @@ def build_explicit_energy_grid(
     return np.linspace(emin, emax, int(num_energy_points), dtype=float)
 
 
-def stored_energy_grid_from_target(target):
-    """Read a sorted relative energy grid from row.data['xanes'] when available."""
-    if target is None:
-        return None
-
-    target_arr = np.asarray(target, dtype=float)
-    if target_arr.ndim != 2 or target_arr.shape[1] < 2:
-        return None
-
-    energy = target_arr[:, 0]
-    finite = np.isfinite(energy)
-    if finite.sum() < 2:
-        return None
-    return np.sort(energy[finite])
-
-
 def prediction_grid_for_sample(
     data_config,
-    target=None,
     explicit_energy_grid=None,
     sample_label="sample",
     allowed_bounds=None,
+    checkpoint_default_grid=None,
 ):
     """Resolve the relative grid used for prediction."""
-    energy_grid_mode = (data_config or {}).get("energy_grid_mode", "fixed")
+    energy_grid_mode = data_config["energy_grid_mode"]
     if energy_grid_mode != "native":
         return explicit_energy_grid
 
-    stored_grid = stored_energy_grid_from_target(target)
-    if stored_grid is not None:
-        return stored_grid
     if explicit_energy_grid is not None:
         return explicit_energy_grid
+    if checkpoint_default_grid is not None:
+        return checkpoint_default_grid
 
     raise ValueError(
         f"Checkpoint was trained with data.energy_grid_mode='native', but {sample_label} "
-        "does not carry a stored energy grid. Pass --emin and --emax "
+        "does not provide a checkpoint default grid. Pass --emin and --emax "
         "(optionally --de or --num_energy_points) to choose the inference relative grid"
         + (
             f" within the checkpoint energy span {_format_energy_bounds(allowed_bounds)}."
@@ -305,14 +306,25 @@ def prediction_grid_for_sample(
 def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMALIZATION):
     if isinstance(spectrum_normalization, dict):
         mode = checkpoint_spectrum_normalization(spectrum_normalization)
+        percentile = spectrum_normalization.get("spectrum_percentile", 99.0)
+        max_after_normalization = spectrum_normalization.get(
+            "spectrum_max_after_normalization", 2.0
+        )
     else:
         mode = spectrum_normalization or DEFAULT_SPECTRUM_NORMALIZATION
+        percentile = 99.0
+        max_after_normalization = 2.0
 
     if mode == "edge_step":
         norm_xas, _ = XANESDataset.normalize_xanes(E=E, mu=mu)
-    elif mode == "robust_local":
-        norm_xas, _ = XANESDataset.normalize_xanes_robust_local(E=E, mu=mu)
-    elif mode == "none":
+    elif mode == "per_spectrum":
+        norm_mu, _ = normalize_per_spectrum_percentile(
+            mu,
+            percentile=percentile,
+            max_after_normalization=max_after_normalization,
+        )
+        norm_xas = np.column_stack([E, norm_mu])
+    elif mode in {"per_element", "none"}:
         norm_xas = np.column_stack([E, mu])
     else:
         raise ValueError(f"Unknown spectrum_normalization: {mode}")
@@ -345,6 +357,7 @@ def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None
             energy_grid = torch.as_tensor(energy_grid, dtype=torch.float, device=device)
         
         spectrum, e0 = model.predict_spectra(data, energy_grid)
+        spectrum = unscale_spectra(data, spectrum, model=model)
         
         e0_val = unnormalize_predicted_e0(model, e0, data)
             
@@ -381,9 +394,11 @@ def plot_spectrum(energies, intensities, title, output_path, target_xanes=None):
             plt.legend()
             
             # Calculate MSE over the predicted range
-            target_interp = np.interp(energies, target_xanes[:, 0], target_xanes[:, 1])
-            mse = np.mean((intensities - target_interp)**2)
-            mse_text = f" (MSE: {mse:.4f})"
+            valid = (energies >= target_xanes[0, 0]) & (energies <= target_xanes[-1, 0])
+            if np.any(valid):
+                target_interp = np.interp(energies[valid], target_xanes[:, 0], target_xanes[:, 1])
+                mse = np.mean((intensities[valid] - target_interp)**2)
+                mse_text = f" (MSE: {mse:.4f})"
         except Exception:
             pass # ignore plotting target if it's malformed
             
@@ -428,6 +443,12 @@ def main():
     if num_e_points < 2:
         parser.error("--num_energy_points must be at least 2.")
     checkpoint_energy_bounds = (model_config['emin'], model_config['emax'])
+    checkpoint_default_grid = np.linspace(
+        model_config["emin"],
+        model_config["emax"],
+        int(default_num_e_points),
+        dtype=float,
+    )
     try:
         explicit_energy_grid = build_explicit_energy_grid(
             args.emin,
@@ -441,7 +462,7 @@ def main():
         parser.error(str(exc))
     if explicit_energy_grid is not None:
         num_e_points = len(explicit_energy_grid)
-        if model_config.get("spectrum_readout", "gaussian") == "direct":
+        if model_config["spectrum_readout"] == "direct":
             if num_e_points != int(default_num_e_points) or not np.allclose(
                 [explicit_energy_grid[0], explicit_energy_grid[-1]],
                 [model_config["emin"], model_config["emax"]],
@@ -455,7 +476,7 @@ def main():
                     f"{default_num_e_points} points."
                 )
     elif (
-        model_config.get("spectrum_readout", "gaussian") == "direct"
+        model_config["spectrum_readout"] == "direct"
         and args.num_energy_points is not None
         and int(args.num_energy_points) != int(default_num_e_points)
     ):
@@ -478,6 +499,7 @@ def main():
                 explicit_energy_grid=explicit_energy_grid,
                 sample_label="standalone structure",
                 allowed_bounds=checkpoint_energy_bounds,
+                checkpoint_default_grid=checkpoint_default_grid,
             )
             energies, intensities, e0_pred = predict(
                 model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
@@ -523,10 +545,10 @@ def main():
                     target = row.data.get('xanes', None)
                     prediction_grid = prediction_grid_for_sample(
                         data_config,
-                        target=target,
                         explicit_energy_grid=explicit_energy_grid,
                         sample_label=f"DB row {row.id}",
                         allowed_bounds=checkpoint_energy_bounds,
+                        checkpoint_default_grid=checkpoint_default_grid,
                     )
 
                     energies, intensities, e0_pred = predict(
@@ -562,7 +584,7 @@ def main():
                                     idx = np.argsort(target[:, 0])
                                     E_raw, mu_raw = target[idx, 0], target[idx, 1]
                                     target = normalize_target_xanes(
-                                        E_raw, mu_raw, model.spectrum_normalization
+                                        E_raw, mu_raw, data_config
                                     )
                                     if e0_plot is not None:
                                         target = target.copy()

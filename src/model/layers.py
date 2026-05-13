@@ -12,6 +12,56 @@ except ImportError:
     HAS_TORCH_SCATTER = False
 
 
+def _load_cueq():
+    try:
+        import cuequivariance as cue
+        import cuequivariance_torch as cuet
+    except ImportError as exc:
+        raise ImportError(
+            "equivariance_backend='cueq' requires cuEquivariance. "
+            "Install it with: pip install cuequivariance-torch "
+            "cuequivariance-ops-torch-cu12"
+        ) from exc
+
+    try:
+        import cuequivariance_ops_torch  # noqa: F401
+    except ImportError as exc:
+        raise ImportError(
+            "equivariance_backend='cueq' requires the cuEquivariance "
+            "PyTorch CUDA kernels. Install them with: pip install "
+            "cuequivariance-ops-torch-cu12"
+        ) from exc
+
+    _patch_torch_fx_for_cueq()
+    return cue, cuet
+
+
+def _patch_torch_fx_for_cueq():
+    try:
+        import torch.fx._symbolic_trace as symbolic_trace
+    except ImportError:
+        return
+
+    if (
+        not hasattr(symbolic_trace, "is_fx_symbolic_tracing")
+        and hasattr(symbolic_trace, "is_fx_tracing")
+    ):
+        symbolic_trace.is_fx_symbolic_tracing = symbolic_trace.is_fx_tracing
+
+
+def _cue_irreps(cue, irreps):
+    return cue.Irreps("O3", str(o3.Irreps(irreps)))
+
+
+def _cue_e3nn_layout(cue):
+    layout = getattr(cue, "mul_ir", None)
+    if layout is None:
+        layout = getattr(cue, "ir_mul", None)
+    if layout is None:
+        raise RuntimeError("Could not find an e3nn-compatible cuEquivariance layout.")
+    return layout
+
+
 class AtomicEmbedding(nn.Module):
     """
     Learnable embedding for atomic numbers. Maps integer Z to a vector of 
@@ -195,12 +245,19 @@ class InteractionBlock(nn.Module):
                  irreps_sh,
                  number_of_radial_basis_functions,
                  r_max=5.0,
-                 radial_basis_type='bessel'):
+                 radial_basis_type='bessel',
+                 equivariance_backend='e3nn'):
         super().__init__()
         
         self.irreps_in = o3.Irreps(irreps_in)
         self.irreps_out = o3.Irreps(irreps_out)
         self.irreps_sh = o3.Irreps(irreps_sh)
+        self.equivariance_backend = str(equivariance_backend).lower()
+        if self.equivariance_backend not in {"e3nn", "cueq"}:
+            raise ValueError(
+                "equivariance_backend must be either 'e3nn' or 'cueq', "
+                f"got {equivariance_backend!r}"
+            )
         
         # --- Build Gate irreps ---
         # Gate needs: scalar activations for l=0, and one gate scalar per
@@ -234,13 +291,30 @@ class InteractionBlock(nn.Module):
         )
         
         # --- Tensor Product ---
-        self.tp = o3.FullyConnectedTensorProduct(
+        e3nn_tp = o3.FullyConnectedTensorProduct(
             irreps_in1=self.irreps_in,
             irreps_in2=self.irreps_sh,
             irreps_out=self.irreps_tp_out,
+            irrep_normalization="component",
+            path_normalization="element",
             shared_weights=False,
             internal_weights=False,
         )
+        self.tp_weight_numel = e3nn_tp.weight_numel
+        if self.equivariance_backend == "e3nn":
+            self.tp = e3nn_tp
+        else:
+            cue, cuet = _load_cueq()
+            self.tp = cuet.FullyConnectedTensorProduct(
+                _cue_irreps(cue, self.irreps_in),
+                _cue_irreps(cue, self.irreps_sh),
+                _cue_irreps(cue, self.irreps_tp_out),
+                layout=_cue_e3nn_layout(cue),
+                shared_weights=False,
+                internal_weights=False,
+                math_dtype=torch.float32,
+                method="fused_tp",
+            )
         
         # --- Radial basis + MLP for TP weights ---
         self.num_radial = number_of_radial_basis_functions
@@ -264,7 +338,7 @@ class InteractionBlock(nn.Module):
             raise ValueError(f"Unknown radial basis type: {self.radial_basis_type}")
 
         self.fc = FullyConnectedNet(
-            [self.num_radial, 64, self.tp.weight_numel],
+            [self.num_radial, 64, self.tp_weight_numel],
             torch.nn.functional.silu,
         )
         
@@ -312,7 +386,16 @@ class InteractionBlock(nn.Module):
         
         # 2. Message computation via tensor product
         x_j = x[edge_src] # (N_edges, irreps_in)
-        m_ij = self.tp(x_j, edge_attr, tp_weights_radial) # (N_edges, irreps_tp_out)
+        if self.equivariance_backend == "cueq":
+            with torch.amp.autocast(x.device.type, enabled=False):
+                m_ij = self.tp(
+                    x_j.float(),
+                    edge_attr.float(),
+                    tp_weights_radial.float(),
+                )
+        else:
+            m_ij = self.tp(x_j, edge_attr, tp_weights_radial)
+        # m_ij shape: (N_edges, irreps_tp_out)
         
         # 3. Aggregate messages at destination nodes (Mean is more stable than Add)
         if HAS_TORCH_SCATTER:

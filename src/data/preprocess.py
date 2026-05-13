@@ -45,9 +45,21 @@ def main():
     )
     parser.add_argument(
         "--spectrum_normalization",
-        choices=["edge_step", "robust_local", "none"],
+        choices=["edge_step", "per_element", "per_spectrum", "none"],
         default="edge_step",
         help="Spectrum normalization mode before interpolation.",
+    )
+    parser.add_argument(
+        "--spectrum_percentile",
+        type=float,
+        default=99.0,
+        help="Percentile scale for spectrum_normalization=per_spectrum.",
+    )
+    parser.add_argument(
+        "--spectrum_max_after_normalization",
+        type=float,
+        default=2.0,
+        help="Skip per_spectrum rows whose normalized maximum exceeds this value.",
     )
     
     # Filtering
@@ -80,6 +92,9 @@ def main():
     print(f"Grid Mode:    {args.energy_grid_mode}")
     print(f"Energy Grid:  {args.emin} to {args.emax} ({args.num_energy_points} pts)")
     print(f"Normalization:{args.spectrum_normalization}")
+    if args.spectrum_normalization == "per_spectrum":
+        print(f"Spectrum p:   {args.spectrum_percentile:g}")
+        print(f"Spectrum max: {args.spectrum_max_after_normalization:g}")
     print("-" * 30)
 
     # 3. Trigger Dataset Creation
@@ -98,6 +113,8 @@ def main():
         e0_filter_range=tuple(args.e0_filter_range) if args.e0_filter_range else None,
         require_e0_in_grid=not args.allow_missing_e0_in_grid,
         spectrum_normalization=args.spectrum_normalization,
+        spectrum_percentile=args.spectrum_percentile,
+        spectrum_max_after_normalization=args.spectrum_max_after_normalization,
         normalize_e0=False,
     )
     

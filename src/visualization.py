@@ -4,7 +4,7 @@ import numpy as np
 import os
 import random
 
-from src.data import absorber_z_tensor
+from src.data import align_spectrum_to_grid, absorber_z_tensor, unscale_spectra
 
 
 DEFAULT_INFERENCE_CONFIG = {
@@ -161,17 +161,39 @@ def generate_validation_plots(
         data = val_dataset[idx]
         data.batch = torch.zeros(data.num_nodes, dtype=torch.long)
         data = data.to(device)
-        sample_energy_grid = getattr(data, "energy", None)
-        if sample_energy_grid is None:
+        native_energy_grid = getattr(data, "energy", None)
+        use_native_mask = native_energy_grid is not None
+        if use_native_mask:
+            sample_energy_grid = energy_grid
+        else:
             sample_energy_grid = energy_grid
         
         with torch.no_grad():
             spectra_pred, e0_pred = model.predict_spectra(data, sample_energy_grid)
+            spectra_true = data.y
+            target_mask = None
+            if use_native_mask:
+                spectra_true, target_mask = align_spectrum_to_grid(
+                    native_energy_grid.to(device=data.y.device, dtype=data.y.dtype),
+                    data.y,
+                    sample_energy_grid.to(device=data.y.device, dtype=data.y.dtype),
+                )
+            spectra_pred = unscale_spectra(data, spectra_pred, model=model)
+            spectra_true = unscale_spectra(data, spectra_true, model=model)
             spectrum_pred = spectra_pred.cpu().squeeze().numpy()
-            spectrum_true = data.y.cpu().squeeze().numpy()
+            spectrum_true = spectra_true.cpu().squeeze().numpy()
+            if target_mask is not None:
+                mask_np = target_mask.cpu().squeeze().numpy().astype(bool)
+                spectrum_true_for_plot = spectrum_true.copy()
+                spectrum_true_for_plot[~mask_np] = np.nan
+                if np.any(mask_np):
+                    mse = np.mean((spectrum_true[mask_np] - spectrum_pred[mask_np])**2)
+                else:
+                    mse = np.nan
+            else:
+                spectrum_true_for_plot = spectrum_true
+                mse = np.mean((spectrum_true - spectrum_pred)**2)
             energies = sample_energy_grid.cpu().squeeze().numpy()
-
-        mse = np.mean((spectrum_true - spectrum_pred)**2)
         
         # Build title with optional E0 information
         title = f"Val Index: {idx}\nMSE: {mse:.4f}"
@@ -187,14 +209,14 @@ def generate_validation_plots(
         
         plot_spectra_comparison(
             energies_plot, 
-            spectrum_true, 
+            spectrum_true_for_plot,
             spectrum_pred, 
             title=title,
             ax=axes[i],
             show_legend=(i == 0)
         )
         
-        if i % cols == 0: axes[i].set_ylabel("Intensity")
+        if i % cols == 0: axes[i].set_ylabel("Absorption")
         if i >= (rows-1) * cols: axes[i].set_xlabel("Energy (eV)")
 
     # Hide unused subplots

@@ -3,7 +3,13 @@ import torch.nn as nn
 from e3nn import o3
 from torch_scatter import scatter_add
 
-from src.model import MultiScaleGaussianBasis, AtomicEmbedding, InteractionBlock, AbsorberQueryAttention
+from src.model import (
+    MultiScaleGaussianBasis,
+    AtomicEmbedding,
+    InteractionBlock,
+    AbsorberQueryAttention,
+    ReadoutMoEHead,
+)
 
 
 class XANES_E3GNN(nn.Module):
@@ -24,7 +30,9 @@ class XANES_E3GNN(nn.Module):
                  dropout=0.1,
                  global_bg=True,
                  spectrum_readout="gaussian",
-                 pred_E0=False):
+                 pred_E0=False,
+                 readout_moe_num_experts=1,
+                 equivariance_backend="e3nn"):
         super().__init__()
         spectrum_readout = str(spectrum_readout).lower()
         valid_readouts = {"gaussian", "direct"}
@@ -32,13 +40,24 @@ class XANES_E3GNN(nn.Module):
             raise ValueError(
                 f"spectrum_readout must be one of {sorted(valid_readouts)}, got {spectrum_readout!r}"
             )
+        equivariance_backend = str(equivariance_backend).lower()
+        valid_equivariance_backends = {"e3nn", "cueq"}
+        if equivariance_backend not in valid_equivariance_backends:
+            raise ValueError(
+                "equivariance_backend must be one of "
+                f"{sorted(valid_equivariance_backends)}, got {equivariance_backend!r}"
+            )
         if num_energy_points < 2:
             raise ValueError("num_energy_points must be at least 2")
         self.spectrum_readout = spectrum_readout
+        self.equivariance_backend = equivariance_backend
         self.emin = emin
         self.emax = emax
         self.num_energy_points = num_energy_points
         self.max_z = max_z
+        self.readout_moe_num_experts = int(readout_moe_num_experts)
+        self.register_buffer('spectrum_scale_by_z', torch.ones(max_z + 1))
+        self.register_buffer('spectrum_scale_count_by_z', torch.zeros(max_z + 1, dtype=torch.long))
         
         # Store multiplicities for use in forward()
         self.mul_0 = mul_0
@@ -73,6 +92,7 @@ class XANES_E3GNN(nn.Module):
                 number_of_radial_basis_functions=num_radial,
                 r_max=r_max,
                 radial_basis_type=radial_basis_type,
+                equivariance_backend=self.equivariance_backend,
             )
         )
         
@@ -86,6 +106,7 @@ class XANES_E3GNN(nn.Module):
                     number_of_radial_basis_functions=num_radial,
                     r_max=r_max,
                     radial_basis_type=radial_basis_type,
+                    equivariance_backend=self.equivariance_backend,
                 )
              )
              
@@ -97,7 +118,7 @@ class XANES_E3GNN(nn.Module):
         
         # 4. Readout Head
         # Dynamically compute readout dimension based on active irreps
-        readout_dim = mul_0 + mul_0 # s_a + context
+        readout_dim = mul_0 + mul_0 + mul_0 # s_a + context + initial absorber embedding
         if lmax >= 1 and mul_1 > 0:
             readout_dim += mul_1
         if lmax >= 2 and mul_2 > 0:
@@ -110,24 +131,22 @@ class XANES_E3GNN(nn.Module):
         else:
             n_out = num_energy_points
         
-        self.readout_mlp = nn.Sequential(
-            nn.Linear(readout_dim, 256),
-            nn.SiLU(),
-            nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity(),
-            nn.Linear(256, n_out)
+        self.readout_moe = ReadoutMoEHead(
+            max_z=max_z,
+            num_experts=self.readout_moe_num_experts,
+            input_dim=readout_dim,
+            output_dim=n_out,
+            dropout=dropout,
         )
-        # Add dropout after SiLU because dropout scales surviving neurons by 1/(1-p), 
-        # so adding it before could cause problems for z<0 values and since SiLU is not bounded
-        # the scale of the output is preserved.
-        
+
         self.pred_E0 = pred_E0
         if self.pred_E0:
-            e0_readout_dim = readout_dim + mul_0
-            # Separate pooling for E0
-            # self.pooling_e0 = AbsorberQueryAttention(
-            #     irep_in=self.irreps_hidden,
-            #     hidden_dim=mul_0
-            # )
+            # Predict an E0 z-score from a Z-shared readout, which is then rescaled by the
+            # element-specific mean and standard deviation to its physically meaningful
+            # value. Think of this as predicting an E0 score given a chemical environment,
+            # and then converting it to an absolute energy value using the mean and
+            # standard deviation of the element's E0 values in the dataset.
+            e0_readout_dim = readout_dim
             self.e0_readout = nn.Sequential(
                 nn.Linear(e0_readout_dim, e0_readout_dim // 2),
                 nn.SiLU(),
@@ -144,6 +163,21 @@ class XANES_E3GNN(nn.Module):
             self.basis = MultiScaleGaussianBasis(
                 n_basis=num_basis, emin=emin, emax=emax, scales_ratios=basis_scales, global_bg=global_bg
             )
+
+    def _absorber_z_by_graph(self, data, z, mask, batch, num_graphs):
+        stored_z = getattr(data, "absorber_z", None)
+        if stored_z is None:
+            raise ValueError(
+                "data is missing absorber_z; rebuild the processed graph cache with "
+                "the current preprocessing code."
+            )
+        z_abs = stored_z.to(device=z.device).long().view(-1)
+        if z_abs.numel() != num_graphs:
+            raise ValueError(
+                "data.absorber_z must contain one value per graph in the batch, "
+                f"got {z_abs.numel()} values for {num_graphs} graphs"
+            )
+        return z_abs
         
     def forward(self, data, energy_grid=None, return_spectra=False):
         """
@@ -158,11 +192,7 @@ class XANES_E3GNN(nn.Module):
                   the DDP ``forward`` path instead of calling custom methods on
                   the wrapped module.
         """
-        # Fallback for data.z vs data.x
-        if hasattr(data, 'z') and data.z is not None:
-             z = data.z
-        else:
-             raise ValueError("data.z is None")
+        z = data.z
              
         pos = data.pos # (N, 3)
         edge_index = data.edge_index # (2, N_edges)
@@ -174,7 +204,7 @@ class XANES_E3GNN(nn.Module):
         
         # Edge attributes  (PBC-aware)
         edge_src, edge_dst = edge_index # edge_src and edge_dst are of shape (N_edges,)
-        edge_shift = getattr(data, 'edge_shift', torch.zeros_like(pos[edge_src])) # (N_edges, 3)
+        edge_shift = data.edge_shift # (N_edges, 3)
         vec = pos[edge_dst] - pos[edge_src] + edge_shift # (N_edges, 3)
         edge_len = vec.norm(dim=1) # (N_edges,)
         edge_sh = o3.spherical_harmonics(
@@ -212,7 +242,7 @@ class XANES_E3GNN(nn.Module):
 
         # Aggregate features across absorbers per graph
         batch_abs = batch[mask]
-        num_graphs = h.shape[0] if batch is None else int(batch.max()) + 1 # num_graphs safely
+        num_graphs = int(batch.max()) + 1
         n_abs = scatter_add(torch.ones_like(batch_abs, dtype=torch.float), batch_abs, dim=0, dim_size=num_graphs).clamp(min=1).unsqueeze(1)
         
         # Invariant norms per atom/node
@@ -221,6 +251,10 @@ class XANES_E3GNN(nn.Module):
         # Extracting scalar node features
         s_a = scatter_add(s_node, batch_abs, dim=0, dim_size=num_graphs) / n_abs
         readout_parts.append(s_a)
+
+        # Direct absorber-identity signal from the initial atomic embedding.
+        z_abs0 = scatter_add(h0[mask], batch_abs, dim=0, dim_size=num_graphs) / n_abs
+        readout_parts.append(z_abs0)
         
         # Finding absorbers context from attention pooling
         c = self.pooling(h, mask, batch) 
@@ -242,17 +276,16 @@ class XANES_E3GNN(nn.Module):
         z_readout = torch.cat(readout_parts, dim=1) 
 
         # Predict either Gaussian basis coefficients or direct per-bin intensities
-        readout = self.readout_mlp(z_readout)
+        z_abs = self._absorber_z_by_graph(data, z, mask, batch, num_graphs)
+        readout = self.readout_moe(z_readout, z_abs)
         
         # Predict edge energy offset if requested
         e0 = None
         if self.pred_E0:
             # Disconnects the E0 head from the rest of the network
-            # z_readout already contains all the available invariant features
+            # z_readout already contains all the available invariant features,
+            # including the direct absorber-identity signal from h0.
             z_readout_e0 = z_readout.detach()
-            # h0 adds a direct absorber-identity signal for the absolute E0 scale
-            z_abs0 = scatter_add(h0[mask], batch_abs, dim=0, dim_size=num_graphs) / n_abs
-            z_readout_e0 = torch.cat([z_readout_e0, z_abs0.detach()], dim=1)
             e0 = self.e0_readout(z_readout_e0)
             
         if return_spectra:

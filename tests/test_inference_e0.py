@@ -66,23 +66,34 @@ def test_resolve_energy_axis_rejects_unknown_e0_source():
     )
 
 
-def test_native_prediction_grid_uses_stored_target_grid():
-    target = np.array([[2.0, 0.2], [0.0, 0.0], [1.0, 0.1]])
+def test_native_prediction_grid_uses_checkpoint_grid():
+    checkpoint_grid = np.linspace(-30.0, 60.0, 100)
 
     grid = prediction_grid_for_sample(
         {"energy_grid_mode": "native"},
-        target=target,
-        explicit_energy_grid=np.array([-5.0, 5.0]),
+        checkpoint_default_grid=checkpoint_grid,
     )
 
-    assert np.allclose(grid, np.array([0.0, 1.0, 2.0]))
+    assert np.allclose(grid, checkpoint_grid)
 
 
-def test_native_prediction_grid_requires_explicit_grid_without_target():
+def test_native_prediction_grid_prefers_explicit_grid():
+    checkpoint_grid = np.linspace(-30.0, 60.0, 100)
+    explicit = np.linspace(-5.0, 35.0, 5)
+
+    grid = prediction_grid_for_sample(
+        {"energy_grid_mode": "native"},
+        explicit_energy_grid=explicit,
+        checkpoint_default_grid=checkpoint_grid,
+    )
+
+    assert np.allclose(grid, explicit)
+
+
+def test_native_prediction_grid_requires_explicit_or_checkpoint_grid():
     _assert_raises_contains(
         lambda: prediction_grid_for_sample(
             {"energy_grid_mode": "native"},
-            target=None,
             explicit_energy_grid=None,
             sample_label="standalone structure",
             allowed_bounds=(-30.0, 62.0),
@@ -91,7 +102,7 @@ def test_native_prediction_grid_requires_explicit_grid_without_target():
     )
 
 
-def test_native_prediction_grid_accepts_explicit_grid_without_target():
+def test_native_prediction_grid_accepts_explicit_grid():
     explicit = build_explicit_energy_grid(-5.0, 35.0, 5)
 
     grid = prediction_grid_for_sample(
@@ -145,9 +156,10 @@ if __name__ == "__main__":
     test_resolve_energy_axis_stored_e0()
     test_resolve_energy_axis_stored_requires_row_e0()
     test_resolve_energy_axis_rejects_unknown_e0_source()
-    test_native_prediction_grid_uses_stored_target_grid()
-    test_native_prediction_grid_requires_explicit_grid_without_target()
-    test_native_prediction_grid_accepts_explicit_grid_without_target()
+    test_native_prediction_grid_uses_checkpoint_grid()
+    test_native_prediction_grid_prefers_explicit_grid()
+    test_native_prediction_grid_requires_explicit_or_checkpoint_grid()
+    test_native_prediction_grid_accepts_explicit_grid()
     test_explicit_grid_can_use_energy_step()
     test_explicit_grid_rejects_energy_step_without_bounds()
     test_explicit_grid_rejects_num_points_and_energy_step_together()

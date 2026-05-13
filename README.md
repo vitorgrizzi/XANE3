@@ -28,7 +28,7 @@ E3GNN_xanes/
 |   |   |-- assemble_dataset.py     # FDMNES directory tree -> ASE SQLite DB
 |   |   |-- assemble_mp_dataset.py  # Materials Project XAS -> ASE SQLite DB
 |   |   |-- dataset.py              # ASE DB / ASE Atoms -> PyG graphs
-|   |   |-- make_tuning_splits.py   # Fixed train/tune/final split index files
+|   |   |-- make_splits.py          # Fixed train/tune/final split index files
 |   |   |-- preprocess.py           # Manual PyG cache generation
 |   |   `-- utils.py                # Spectrum normalization and E0 diagnostics
 |   |-- model/
@@ -61,6 +61,14 @@ pip install -e .
 
 If you need a CPU-only or different CUDA build, install the matching PyTorch and PyG wheels first, then install the remaining packages from `requirements.txt` with the index lines adjusted.
 
+The cuEquivariance tensor-product backend is optional and intended for Linux CUDA training environments. To try it after the base environment is installed:
+
+```bash
+pip install -r requirements-cueq.txt
+```
+
+Both the PyTorch frontend and the `cuequivariance-ops-torch-cu12` CUDA kernel package are required; the model refuses `equivariance_backend: "cueq"` if the kernel package is missing.
+
 ## Data Contract
 
 Training data is an ASE SQLite database. Each database row should contain:
@@ -79,7 +87,8 @@ By default preprocessing also skips rows whose relative-energy grid does not inc
 Spectrum normalization is configurable:
 
 - `edge_step` uses pre-edge subtraction and post-edge scaling. This is best for wide FDMNES spectra with enough range before and after the edge.
-- `robust_local` subtracts a local baseline and scales by the mean of the highest 10% of corrected intensities. This is the default MP-friendly choice for short XANES windows.
+- `per_element` divides each raw spectrum by one fixed robust scale for its absorber element. This keeps absorption non-negative and preserves comparisons between spectra of the same element while giving the optimizer a stable target range.
+- `per_spectrum` divides each raw spectrum by its own robust percentile scale. It preserves spectral shape while removing absolute-amplitude variation, and skips spike-like rows whose normalized maximum exceeds `spectrum_max_after_normalization`.
 - `none` uses stored intensities directly.
 
 Multi-absorber rows are supported: if more than one atom is tagged, the model sees a multi-atom `absorber_mask` and learns the row-level target spectrum. This is the expected representation for averaged spectra.
@@ -134,12 +143,14 @@ For local Figshare records, the native relative-energy column is used directly. 
 Training can build the PyG cache automatically, but explicit preprocessing is recommended before large distributed runs. The default backend is PyG `OnDiskDataset`, which stores the processed graphs in a SQLite cache instead of loading the whole graph dataset into CPU memory:
 
 ```bash
-python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root /path/to/graph_cache_root --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 180 --energy_grid_mode native --spectrum_normalization robust_local --preprocess
+python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root /path/to/graph_cache_root --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 180 --energy_grid_mode native --spectrum_normalization per_element --preprocess
 ```
 
-The cache is written under `<root>/processed/`. In native-grid mode, `emin` and
-`emax` are still used by the Gaussian readout to initialize the basis range, but
-they are not used to filter the dataset or define a shared interpolation grid.
+The cache is written under `<root>/processed/`. In native-grid preprocessing,
+`emin` and `emax` are not used to filter the dataset or define the stored row
+grid; each row keeps its own energy bounds in `data.energy`. During native-grid
+training, the model is evaluated on the configured global `model.emin` to
+`model.emax` grid and row targets are masked outside their stored support.
 
 ## Train
 
@@ -156,14 +167,14 @@ model:
 
 data:
   root: "/path/to/graph_cache_root"
-  dataset_path: "processed/data_rmax5.0_native_e180_robust_local_e0in.db"
+  dataset_path: "processed/data_rmax5.0_native_e180_per_element_e0in.db"
   preprocessing:
     enabled: false
     backend: "on_disk"
     on_disk_backend: "sqlite"
     r_max: 5.0
     energy_grid_mode: "native"
-    spectrum_normalization: "robust_local"
+    spectrum_normalization: "per_element"
     e0_filter_range: null
     require_e0_in_grid: true
 ```
@@ -180,11 +191,23 @@ raw ASE database. The `data.preprocessing` block records the graph-building
 settings used to create the cache and is also used when training must build a
 cache because `data.dataset_path` is null.
 
-For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and choose a wider energy grid such as `[-30, 100]`. For MP data, inspect coverage first:
+For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and choose a wider energy grid such as `[-30, 100]`. For MP data with short windows, use `spectrum_normalization: "per_element"` and inspect coverage first:
 
 ```bash
 python tests/audit_db.py --db /path/to/mp_xanes_data.db --target_emin -5.0 --target_emax 45.0 --max_rows 1000
 ```
+
+For MP-style datasets with rare amplitude outliers, `per_spectrum` is the more shape-focused option:
+
+```yaml
+data:
+  preprocessing:
+    spectrum_normalization: "per_spectrum"
+    spectrum_percentile: 99.0
+    spectrum_max_after_normalization: 2.0
+```
+
+This divides each target by its own 99th-percentile intensity and rejects rows whose normalized maximum is above `2.0`, rather than clipping the spectrum.
 
 The default model trains an E0 prediction head and writes checkpoints that can place standalone predictions on an absolute energy axis:
 
@@ -198,16 +221,17 @@ For large-dataset tuning, create fixed train/validation index splits from the
 processed on-disk cache instead of copying graph data:
 
 ```bash
-python src/data/make_tuning_splits.py --cache-db /path/to/processed/data_rmax5.0_native_e180_robust_local_e0in.db --small-train-size 50000 --medium-train-size 150000 --val-tune-size 40000 --val-final-size 40000
+python src/data/make_splits.py --cache-db /path/to/processed/data_rmax5.0_native_e180_per_element_e0in.db --small-train-size 50000 --medium-train-size 150000 --val-tune-size 40000 --val-final-size 40000
 ```
 
 The split builder stratifies by absorber label, atom-count quantile, and E0
 quantile when possible, then falls back to absorber label for rare strata. The
-small train split is a subset of the medium train split; `val_tune` and
-`val_final` are disjoint from each other and from the training pool.
+small train split is a subset of the medium train split; `train_all` contains
+every graph except `val_tune` and `val_final`, and the validation files are
+disjoint from each other and from the training pool.
 
-Then point training at either the small or medium train file while keeping both
-validation files fixed:
+Then point training at `train_small.txt`, `train_medium.txt`, or
+`train_all.txt` while keeping both validation files fixed:
 
 ```yaml
 model:
@@ -215,10 +239,10 @@ model:
 
 data:
   root: "/path/to/graph_cache_root"
-  dataset_path: "processed/data_rmax5.0_native_e180_robust_local_e0in.db"
-  train_indices_path: "processed/splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/train_small.txt"
-  val_indices_path: "processed/splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_tune.txt"
-  final_val_indices_path: "processed/splits/data_rmax5.0_native_e180_robust_local_e0in_seed42/val_final.txt"
+  dataset_path: "processed/data_rmax5.0_native_e180_per_element_e0in.db"
+  train_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/train_all.txt"
+  val_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/val_tune.txt"
+  final_val_indices_path: "processed/splits/data_rmax5.0_native_e180_per_element_e0in_seed42/val_final.txt"
 ```
 
 `val_indices_path` is evaluated after every epoch and written to
@@ -260,6 +284,15 @@ training:
   mixed_precision: "bf16" # use "no" for full fp32 or "fp16" for fp16 AMP
   allow_tf32: true
 ```
+
+The message-passing tensor product backend is controlled by the model config:
+
+```yaml
+model:
+  equivariance_backend: "e3nn" # set to "cueq" to use cuEquivariance fused TP kernels
+```
+
+`cueq` keeps the same radial-weighted tensor product contract but requires the optional `requirements-cueq.txt` packages.
 
 Training-time validation can use a different batch size and worker count from
 training:
@@ -342,8 +375,9 @@ Notes:
 - `inference.batch_size` controls the validation loaders used after each epoch and for the final validation set. It falls back to `training.batch_size` when null.
 - `inference.num_workers` controls validation DataLoader workers per process. It falls back to `data.num_workers` when null.
 - With `data.preprocessing.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared relative-energy grid used for training.
-- With `data.preprocessing.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length. `model.emin` and `model.emax` define the Gaussian basis initialization range and the allowed standalone inference span.
-- `model.spectrum_readout: "gaussian"` predicts basis coefficients and evaluates them on the energy grid. `model.spectrum_readout: "direct"` predicts one intensity per processed energy bin; derivative losses still use the configured or stored energy grid.
+- With `data.preprocessing.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while `model.emin`, `model.emax`, and `model.num_energy_points` define the global prediction grid used during training and validation.
+- `model.spectrum_readout: "gaussian"` predicts basis coefficients and evaluates them on the active prediction grid. `model.spectrum_readout: "direct"` predicts one intensity per processed energy bin; derivative losses use the same active prediction grid.
+- With `energy_grid_mode: "native"`, native targets are interpolated onto the global model grid during training and validation, and bins outside each sample's real energy support are masked out of the spectrum, gradient, and Laplacian losses. Fixed mode does not use this mask because every target already covers the shared grid.
 - Direct-readout checkpoints are tied to their processed bin count and configured relative-energy span for standalone inference.
 - Set `training.number_of_steps` to stop by optimizer updates instead of full epochs.
 - `data.num_workers` is DataLoader workers per training process. With four GPU processes and `num_workers: 1`, the job creates four DataLoader workers. `num_workers: 0` loads inside each rank process with no background prefetch.
@@ -372,9 +406,9 @@ By default, absolute-axis inference uses the model-predicted `E0`. For DB infere
 
 For standalone structure inference there is no stored row `E0`, so absolute-axis inference requires `model.pred_E0: true`. If the checkpoint does not provide predicted `E0`, inference raises instead of falling back to external edge references. If `energy_axis: "relative"`, outputs stay on the relative prediction grid.
 
-For checkpoints trained with `data.preprocessing.energy_grid_mode: "native"`, DB inference uses each row's stored `row.data["xanes"][:, 0]` grid. A standalone structure has no native grid attached, so you must pass an explicit output grid with `--emin` and `--emax`; otherwise inference raises instead of silently spreading `num_energy_points` across the full Gaussian basis span. The requested standalone range must fall inside the checkpoint's configured `model.emin`/`model.emax` span. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length.
+For checkpoints trained with `data.preprocessing.energy_grid_mode: "native"`, inference uses the checkpoint's global `model.emin` to `model.emax` grid by default for both Gaussian and direct readouts. You can pass an explicit output grid with `--emin` and `--emax`; the requested range must fall inside the checkpoint's configured span. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length. Direct readout remains tied to the checkpoint's processed bin count and configured span.
 
-The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. Database inference uses that value when normalizing target spectra for comparison plots, so a model trained with `edge_step` is compared against edge-step-normalized targets and a model trained with `robust_local` is compared against robust-local-normalized targets.
+The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. For `per_element` checkpoints, the per-Z spectrum scales are stored as model buffers; validation and inference plots multiply predictions and targets back to raw absorption units. For `per_spectrum` processed graph samples, the per-graph scale is stored as `data.spectrum_scale` and can be used for plotting that same cached sample in raw units. Standalone structure inference has no known per-spectrum target scale, so predictions remain in normalized shape units unless you apply an external scale. Database inference uses the checkpoint normalization when preparing comparison targets, so `edge_step` checkpoints are compared against edge-step-normalized targets, `per_spectrum` checkpoints are compared against per-spectrum percentile-normalized targets, and `per_element` / `none` checkpoints are plotted in raw absorption units.
 
 Single structure prediction:
 
