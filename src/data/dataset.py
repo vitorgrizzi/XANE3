@@ -82,14 +82,17 @@ XANES_ON_DISK_BASE_SCHEMA = {
 }
 
 PER_ELEMENT_SCALE_PERCENTILE = 95.0
+PER_SPECTRUM_PERCENTILE_DEFAULT = 99.0
+PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT = 2.0
 SPECTRUM_SCALE_EPS = 1e-12
+SPECTRUM_NORMALIZATION_MODES = {"edge_step", "per_element", "per_spectrum", "none"}
 
 
 def _xanes_on_disk_schema(energy_grid_mode, spectrum_normalization):
     schema = {key: dict(value) for key, value in XANES_ON_DISK_BASE_SCHEMA.items()}
     if energy_grid_mode == "native":
         schema["energy"] = {"dtype": torch.float, "size": (1, -1)}
-    if spectrum_normalization == "per_element":
+    if spectrum_normalization in {"per_element", "per_spectrum"}:
         schema["spectrum_scale"] = {"dtype": torch.float, "size": (1,)}
     return schema
 
@@ -111,17 +114,25 @@ def _xanes_cache_stem(
     spectrum_normalization,
     energy_grid_mode="fixed",
     require_e0_in_grid=True,
+    spectrum_percentile=PER_SPECTRUM_PERCENTILE_DEFAULT,
+    spectrum_max_after_normalization=PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
 ):
     _validate_energy_grid_mode(energy_grid_mode)
     e0_suffix = "_e0in" if require_e0_in_grid else "_e0any"
+    normalization_label = spectrum_normalization
+    if spectrum_normalization == "per_spectrum":
+        normalization_label = (
+            f"per_spectrum_p{float(spectrum_percentile):g}"
+            f"_max{float(spectrum_max_after_normalization):g}"
+        )
     if energy_grid_mode == "native":
         return (
             f"data_rmax{r_max}_native_e{num_energy_points}"
-            f"_{spectrum_normalization}{e0_suffix}"
+            f"_{normalization_label}{e0_suffix}"
         )
     return (
         f"data_rmax{r_max}_emin{emin}_emax{emax}"
-        f"_e{num_energy_points}_{spectrum_normalization}{e0_suffix}"
+        f"_e{num_energy_points}_{normalization_label}{e0_suffix}"
     )
 
 
@@ -135,6 +146,8 @@ def xanes_processed_file_name(
     spectrum_normalization,
     energy_grid_mode="fixed",
     require_e0_in_grid=True,
+    spectrum_percentile=PER_SPECTRUM_PERCENTILE_DEFAULT,
+    spectrum_max_after_normalization=PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
 ):
     stem = _xanes_cache_stem(
         r_max,
@@ -144,6 +157,8 @@ def xanes_processed_file_name(
         spectrum_normalization,
         energy_grid_mode,
         require_e0_in_grid,
+        spectrum_percentile,
+        spectrum_max_after_normalization,
     )
     if dataset_backend == "on_disk":
         return f"{stem}.db"
@@ -238,6 +253,53 @@ def _positive_spectrum_scale(mu):
     return scale
 
 
+def normalize_per_spectrum_percentile(
+    mu,
+    *,
+    percentile=PER_SPECTRUM_PERCENTILE_DEFAULT,
+    max_after_normalization=PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
+):
+    """Normalize one non-negative spectrum by a robust percentile scale."""
+    percentile = float(percentile)
+    max_after_normalization = float(max_after_normalization)
+    if not (0.0 < percentile <= 100.0):
+        raise ValueError(f"spectrum_percentile must be in (0, 100], got {percentile}")
+    if max_after_normalization <= 0.0:
+        raise ValueError(
+            "spectrum_max_after_normalization must be positive, "
+            f"got {max_after_normalization}"
+        )
+
+    values = np.asarray(mu, dtype=float)
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        raise ValueError("spectrum has no finite intensities")
+    min_value = float(np.min(finite))
+    if min_value < -SPECTRUM_SCALE_EPS:
+        raise ValueError(
+            "per-spectrum scaling expects non-negative raw absorption intensities; "
+            f"minimum intensity is {min_value:.6g}"
+        )
+
+    scale = float(np.nanpercentile(finite, percentile))
+    if not np.isfinite(scale) or scale <= SPECTRUM_SCALE_EPS:
+        scale = float(np.nanmax(finite))
+    if not np.isfinite(scale) or scale <= SPECTRUM_SCALE_EPS:
+        raise ValueError("computed per-spectrum scale is non-positive")
+
+    normalized = values / scale
+    if not np.all(np.isfinite(normalized)):
+        raise ValueError("per-spectrum normalized intensities are not finite")
+    normalized_max = float(np.max(normalized))
+    if normalized_max > max_after_normalization:
+        raise ValueError(
+            "per-spectrum normalized intensity exceeds allowed maximum: "
+            f"max={normalized_max:.6g}, allowed={max_after_normalization:.6g}, "
+            f"percentile={percentile:g}, scale={scale:.6g}"
+        )
+    return normalized, scale
+
+
 def _record_skip(skip_counts, exc):
     skip_counts[str(exc)] += 1
 
@@ -253,6 +315,8 @@ def _print_skip_summary(skip_counts, context, limit=8):
 
 def _attach_spectrum_scaling(dataset):
     """Attach per-absorber spectrum scale statistics from processed graph fields."""
+    if getattr(dataset, "spectrum_normalization", None) != "per_element":
+        return
     if len(dataset) == 0:
         return
 
@@ -464,6 +528,8 @@ class XANESDataset(InMemoryDataset):
         require_e0_in_grid: bool = True,
         energy_grid_mode: str = "fixed",
         spectrum_normalization: str = "edge_step",
+        spectrum_percentile: float = PER_SPECTRUM_PERCENTILE_DEFAULT,
+        spectrum_max_after_normalization: float = PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
         normalize_e0: bool = True,
         transform=None,
         pre_transform=None,
@@ -498,7 +564,12 @@ class XANESDataset(InMemoryDataset):
                                     adequate number of points in the pre-edge and post-edge regions),
                                     `per_element` to divide raw intensities by one fixed scale per
                                     absorber element,
+                                    `per_spectrum` to divide each raw spectrum by its own robust
+                                    percentile scale and skip spike-like spectra,
                                     `none` to use intensities as stored.
+            spectrum_percentile: Percentile used by `per_spectrum`.
+            spectrum_max_after_normalization: Skip `per_spectrum` rows whose maximum normalized
+                                    intensity exceeds this value.
             normalize_e0: If True, z-score normalize E0 targets as a transform.
 
         OBS1: Because the dataset fits in memory, PyG just concatenates all graphs into a single, big, 
@@ -522,6 +593,8 @@ class XANESDataset(InMemoryDataset):
         self.e0_filter_range = e0_filter_range
         self.require_e0_in_grid = require_e0_in_grid
         self.spectrum_normalization = spectrum_normalization
+        self.spectrum_percentile = float(spectrum_percentile)
+        self.spectrum_max_after_normalization = float(spectrum_max_after_normalization)
         self.normalize_e0 = normalize_e0
         self._validate_spectrum_normalization()
         
@@ -600,12 +673,22 @@ class XANESDataset(InMemoryDataset):
         self.load(path)
 
     def _validate_spectrum_normalization(self):
-        valid = {"edge_step", "per_element", "none"}
-        if self.spectrum_normalization not in valid:
+        if self.spectrum_normalization not in SPECTRUM_NORMALIZATION_MODES:
             raise ValueError(
-                f"spectrum_normalization must be one of {sorted(valid)}, "
+                f"spectrum_normalization must be one of {sorted(SPECTRUM_NORMALIZATION_MODES)}, "
                 f"got {self.spectrum_normalization!r}"
             )
+        if self.spectrum_normalization == "per_spectrum":
+            if not (0.0 < self.spectrum_percentile <= 100.0):
+                raise ValueError(
+                    "spectrum_percentile must be in (0, 100], "
+                    f"got {self.spectrum_percentile}"
+                )
+            if self.spectrum_max_after_normalization <= 0.0:
+                raise ValueError(
+                    "spectrum_max_after_normalization must be positive, "
+                    f"got {self.spectrum_max_after_normalization}"
+                )
 
     def _validate_spectrum_grid(self, raw_e):
         if self.require_e0_in_grid and not (raw_e.min() <= 0.0 <= raw_e.max()):
@@ -688,14 +771,22 @@ class XANESDataset(InMemoryDataset):
     def _normalize_spectrum(self, E, mu, absorber_z=None):
         if self.spectrum_normalization == "edge_step":
             norm_xas, _ = self.normalize_xanes(E=E, mu=mu)
-            return norm_xas[:, 1]
+            return norm_xas[:, 1], None
         if self.spectrum_normalization == "per_element":
             if absorber_z is None:
                 raise ValueError("per-element spectrum scaling requires absorber_z")
             _positive_spectrum_scale(mu)
-            return np.asarray(mu, dtype=float) / self._spectrum_scale_for_z(absorber_z)
+            spectrum_scale = self._spectrum_scale_for_z(absorber_z)
+            return np.asarray(mu, dtype=float) / spectrum_scale, spectrum_scale
+        if self.spectrum_normalization == "per_spectrum":
+            normalized, spectrum_scale = normalize_per_spectrum_percentile(
+                mu,
+                percentile=self.spectrum_percentile,
+                max_after_normalization=self.spectrum_max_after_normalization,
+            )
+            return normalized, spectrum_scale
         if self.spectrum_normalization == "none":
-            return np.asarray(mu, dtype=float)
+            return np.asarray(mu, dtype=float), None
         raise RuntimeError("unreachable spectrum normalization mode")
 
     # ------------------------------------------------------------------
@@ -715,6 +806,8 @@ class XANESDataset(InMemoryDataset):
                 spectrum_normalization=self.spectrum_normalization,
                 energy_grid_mode=self.energy_grid_mode,
                 require_e0_in_grid=self.require_e0_in_grid,
+                spectrum_percentile=self.spectrum_percentile,
+                spectrum_max_after_normalization=self.spectrum_max_after_normalization,
             )
         ]
 
@@ -723,12 +816,14 @@ class XANESDataset(InMemoryDataset):
         self._validate_spectrum_grid(raw_e)
 
         absorber_z = None
-        spectrum_scale = None
         if self.spectrum_normalization == "per_element":
             absorber_z = absorber_z_from_row(row, atoms=atoms)
-            spectrum_scale = self._spectrum_scale_for_z(absorber_z)
 
-        norm_y = self._normalize_spectrum(E=raw_e, mu=raw_y, absorber_z=absorber_z)
+        norm_y, spectrum_scale = self._normalize_spectrum(
+            E=raw_e,
+            mu=raw_y,
+            absorber_z=absorber_z,
+        )
         if norm_y.shape[0] != raw_e.shape[0]:
             raise ValueError(
                 "normalization changed spectrum length; cannot align energy and intensity"
@@ -857,6 +952,8 @@ class XANESOnDiskDataset(OnDiskDataset):
         require_e0_in_grid: bool = True,
         energy_grid_mode: str = "fixed",
         spectrum_normalization: str = "edge_step",
+        spectrum_percentile: float = PER_SPECTRUM_PERCENTILE_DEFAULT,
+        spectrum_max_after_normalization: float = PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
         normalize_e0: bool = True,
         backend: str = "sqlite",
         transform=None,
@@ -878,6 +975,8 @@ class XANESOnDiskDataset(OnDiskDataset):
         self.e0_filter_range = e0_filter_range
         self.require_e0_in_grid = require_e0_in_grid
         self.spectrum_normalization = spectrum_normalization
+        self.spectrum_percentile = float(spectrum_percentile)
+        self.spectrum_max_after_normalization = float(spectrum_max_after_normalization)
         self.normalize_e0 = normalize_e0
         self._validate_spectrum_normalization()
 
@@ -913,6 +1012,8 @@ class XANESOnDiskDataset(OnDiskDataset):
             spectrum_normalization=self.spectrum_normalization,
             energy_grid_mode=self.energy_grid_mode,
             require_e0_in_grid=self.require_e0_in_grid,
+            spectrum_percentile=self.spectrum_percentile,
+            spectrum_max_after_normalization=self.spectrum_max_after_normalization,
         )
 
     def serialize(self, data: Data):

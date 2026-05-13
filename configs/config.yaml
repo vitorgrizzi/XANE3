@@ -62,7 +62,9 @@ data:
     on_disk_backend: "sqlite" # PyG OnDiskDataset backend
     r_max: 5.0 # maximum graph radius
     energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" keeps energy bounds and resamples length
-    spectrum_normalization: "per_element" # "edge_step", "per_element", or "none"
+    spectrum_normalization: "per_element" # "edge_step", "per_element", "per_spectrum", or "none"
+    spectrum_percentile: 99.0 # percentile scale for "per_spectrum" normalization
+    spectrum_max_after_normalization: 2.0 # skip "per_spectrum" rows whose normalized max exceeds this value
     e0_filter_range: null # [min_e0, max_e0] range to filter the dataset; null keeps all edges
     require_e0_in_grid: true # skip spectra whose relative-energy grid does not include 0 eV
 

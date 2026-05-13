@@ -54,6 +54,8 @@ def parse_cache_stem(stem):
     parsed = {}
     if "_per_element" in stem:
         parsed["spectrum_normalization"] = "per_element"
+    elif "_per_spectrum" in stem:
+        parsed["spectrum_normalization"] = "per_spectrum"
     elif "_edge_step" in stem:
         parsed["spectrum_normalization"] = "edge_step"
     elif "_none" in stem:
@@ -69,6 +71,16 @@ def parse_cache_stem(stem):
             parsed["num_energy_points"] = int(part.removeprefix("e"))
         elif part == "native":
             parsed["energy_grid_mode"] = "native"
+        elif part.startswith("p"):
+            try:
+                parsed["spectrum_percentile"] = float(part.removeprefix("p"))
+            except ValueError:
+                pass
+        elif part.startswith("max"):
+            try:
+                parsed["spectrum_max_after_normalization"] = float(part.removeprefix("max"))
+            except ValueError:
+                pass
         elif part == "e0in":
             parsed["require_e0_in_grid"] = True
         elif part == "e0any":
@@ -220,9 +232,11 @@ def parse_args():
     parser.add_argument("--energy-grid-mode", choices=["fixed", "native"], default=None)
     parser.add_argument(
         "--spectrum-normalization",
-        choices=["edge_step", "per_element", "none"],
+        choices=["edge_step", "per_element", "per_spectrum", "none"],
         default=None,
     )
+    parser.add_argument("--spectrum-percentile", type=float, default=None)
+    parser.add_argument("--spectrum-max-after-normalization", type=float, default=None)
     parser.add_argument(
         "--allow-e0-outside-grid",
         action="store_true",
@@ -252,6 +266,16 @@ def main():
         args.spectrum_normalization
         or inferred.get("spectrum_normalization", "per_element")
     )
+    spectrum_percentile = (
+        args.spectrum_percentile
+        if args.spectrum_percentile is not None
+        else inferred.get("spectrum_percentile", 99.0)
+    )
+    spectrum_max_after_normalization = (
+        args.spectrum_max_after_normalization
+        if args.spectrum_max_after_normalization is not None
+        else inferred.get("spectrum_max_after_normalization", 2.0)
+    )
     require_e0_in_grid = not args.allow_e0_outside_grid
     if "require_e0_in_grid" in inferred and not args.allow_e0_outside_grid:
         require_e0_in_grid = inferred["require_e0_in_grid"]
@@ -275,6 +299,8 @@ def main():
         preprocess=False,
         require_e0_in_grid=require_e0_in_grid,
         spectrum_normalization=spectrum_normalization,
+        spectrum_percentile=spectrum_percentile,
+        spectrum_max_after_normalization=spectrum_max_after_normalization,
         normalize_e0=False,
     )
 

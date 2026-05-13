@@ -109,6 +109,8 @@ def main():
         e0_filter_range=data_config.get('e0_filter_range', None),
         require_e0_in_grid=data_config.get('require_e0_in_grid', True),
         spectrum_normalization=data_config.get('spectrum_normalization', 'edge_step'),
+        spectrum_percentile=data_config.get('spectrum_percentile', 99.0),
+        spectrum_max_after_normalization=data_config.get('spectrum_max_after_normalization', 2.0),
         normalize_e0=model_config.get('pred_E0', False),
     )
     if processed_file_name is not None:

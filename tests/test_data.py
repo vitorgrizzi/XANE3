@@ -19,6 +19,7 @@ from src.data.dataset import (
     XANESDataset,
     XANESOnDiskDataset,
     absorber_z_tensor,
+    normalize_per_spectrum_percentile,
     unscale_spectra,
 )
 
@@ -108,6 +109,30 @@ def _make_native_grid_test_db(db_path: str):
         e5 = np.linspace(5.0, 42.0, 100)
         y5 = 0.2 + np.exp(-((e5 - 22.0) ** 2) / 70.0)
         db.write(atoms, data={"xanes": np.column_stack([e5, y5])}, absorber_z=26)
+
+
+def _make_per_spectrum_guard_test_db(db_path: str):
+    with connect(db_path, append=False) as db:
+        atoms = Atoms(
+            "Fe4",
+            scaled_positions=[
+                [0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0],
+                [0.5, 0.0, 0.5],
+                [0.0, 0.5, 0.5],
+            ],
+            cell=[4.0, 4.0, 4.0],
+            pbc=True,
+        )
+        atoms.set_tags(np.array([1, 0, 0, 0]))
+
+        energy = np.linspace(-5.0, 35.0, 100)
+        valid = 0.2 + np.exp(-((energy - 10.0) ** 2) / 50.0)
+        spiky = np.ones_like(energy)
+        spiky[-1] = 100.0
+
+        db.write(atoms, data={"xanes": np.column_stack([energy, valid])}, absorber_z=26)
+        db.write(atoms, data={"xanes": np.column_stack([energy, spiky])}, absorber_z=26)
 
 
 def _make_bad_first_scale_test_db(db_path: str):
@@ -318,6 +343,52 @@ def test_per_element_scale_skips_invalid_first_element():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_per_spectrum_percentile_guard_skips_spikes():
+    normalized, scale = normalize_per_spectrum_percentile(
+        np.array([1.0, 1.0, 1.0, 1.1]),
+        percentile=99.0,
+        max_after_normalization=2.0,
+    )
+    assert scale > 0.0
+    assert normalized.max() <= 2.0
+
+    tmp = os.path.abspath(os.path.join(".tmp_tests", "xanes_per_spectrum_guard"))
+    if os.path.exists(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    db_path = os.path.join(tmp, "test.db")
+    root = os.path.join(tmp, "dataset_root")
+
+    try:
+        _make_per_spectrum_guard_test_db(db_path)
+
+        dataset = XANESDataset(
+            root=root,
+            db_path=db_path,
+            r_max=5.0,
+            emin=-5.0,
+            emax=35.0,
+            num_energy_points=100,
+            spectrum_normalization="per_spectrum",
+            spectrum_percentile=99.0,
+            spectrum_max_after_normalization=2.0,
+        )
+
+        assert len(dataset) == 1
+        sample = dataset[0]
+        assert hasattr(sample, "spectrum_scale")
+        assert sample.y.max().item() <= 2.0
+        assert torch.allclose(
+            unscale_spectra(sample, sample.y),
+            sample.y * sample.spectrum_scale.view(1, 1),
+        )
+
+    finally:
+        if "dataset" in locals() and hasattr(dataset, "close"):
+            dataset.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_xanes_on_disk_dataset():
     tmp = os.path.abspath(os.path.join(".tmp_tests", "xanes_on_disk_dataset"))
     if os.path.exists(tmp):
@@ -439,5 +510,6 @@ if __name__ == "__main__":
     test_absorber_z_tensor_requires_graph_field()
     test_xanes_dataset()
     test_per_element_scale_skips_invalid_first_element()
+    test_per_spectrum_percentile_guard_skips_spikes()
     test_xanes_on_disk_dataset()
     test_xanes_on_disk_dataset_native_energy_grid()

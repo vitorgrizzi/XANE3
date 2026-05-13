@@ -88,6 +88,7 @@ Spectrum normalization is configurable:
 
 - `edge_step` uses pre-edge subtraction and post-edge scaling. This is best for wide FDMNES spectra with enough range before and after the edge.
 - `per_element` divides each raw spectrum by one fixed robust scale for its absorber element. This keeps absorption non-negative and preserves comparisons between spectra of the same element while giving the optimizer a stable target range.
+- `per_spectrum` divides each raw spectrum by its own robust percentile scale. It preserves spectral shape while removing absolute-amplitude variation, and skips spike-like rows whose normalized maximum exceeds `spectrum_max_after_normalization`.
 - `none` uses stored intensities directly.
 
 Multi-absorber rows are supported: if more than one atom is tagged, the model sees a multi-atom `absorber_mask` and learns the row-level target spectrum. This is the expected representation for averaged spectra.
@@ -195,6 +196,18 @@ For FDMNES data with wide spectra, use `spectrum_normalization: "edge_step"` and
 ```bash
 python tests/audit_db.py --db /path/to/mp_xanes_data.db --target_emin -5.0 --target_emax 45.0 --max_rows 1000
 ```
+
+For MP-style datasets with rare amplitude outliers, `per_spectrum` is the more shape-focused option:
+
+```yaml
+data:
+  preprocessing:
+    spectrum_normalization: "per_spectrum"
+    spectrum_percentile: 99.0
+    spectrum_max_after_normalization: 2.0
+```
+
+This divides each target by its own 99th-percentile intensity and rejects rows whose normalized maximum is above `2.0`, rather than clipping the spectrum.
 
 The default model trains an E0 prediction head and writes checkpoints that can place standalone predictions on an absolute energy axis:
 
@@ -395,7 +408,7 @@ For standalone structure inference there is no stored row `E0`, so absolute-axis
 
 For checkpoints trained with `data.preprocessing.energy_grid_mode: "native"`, inference uses the checkpoint's global `model.emin` to `model.emax` grid by default for both Gaussian and direct readouts. You can pass an explicit output grid with `--emin` and `--emax`; the requested range must fall inside the checkpoint's configured span. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length. Direct readout remains tied to the checkpoint's processed bin count and configured span.
 
-The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. For `per_element` checkpoints, the per-Z spectrum scales are stored as model buffers; validation and inference plots multiply predictions and targets back to raw absorption units. Database inference uses the checkpoint normalization when preparing comparison targets, so `edge_step` checkpoints are compared against edge-step-normalized targets while `per_element` and `none` checkpoints are plotted in raw absorption units.
+The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. For `per_element` checkpoints, the per-Z spectrum scales are stored as model buffers; validation and inference plots multiply predictions and targets back to raw absorption units. For `per_spectrum` processed graph samples, the per-graph scale is stored as `data.spectrum_scale` and can be used for plotting that same cached sample in raw units. Standalone structure inference has no known per-spectrum target scale, so predictions remain in normalized shape units unless you apply an external scale. Database inference uses the checkpoint normalization when preparing comparison targets, so `edge_step` checkpoints are compared against edge-step-normalized targets, `per_spectrum` checkpoints are compared against per-spectrum percentile-normalized targets, and `per_element` / `none` checkpoints are plotted in raw absorption units.
 
 Single structure prediction:
 

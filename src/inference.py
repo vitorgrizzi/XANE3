@@ -17,7 +17,13 @@ matplotlib.use('Agg') # Set non-interactive backend to prevent hanging on headle
 import matplotlib.pyplot as plt
 from ase.io import read
 from src.model import XANES_E3GNN
-from src.data import XANESDataset, absorber_z_tensor, atoms_to_graph, unscale_spectra
+from src.data import (
+    XANESDataset,
+    absorber_z_tensor,
+    atoms_to_graph,
+    normalize_per_spectrum_percentile,
+    unscale_spectra,
+)
 
 
 DEFAULT_INFERENCE_CONFIG = {
@@ -30,6 +36,8 @@ PREPROCESSING_DATA_KEYS = (
     "r_max",
     "energy_grid_mode",
     "spectrum_normalization",
+    "spectrum_percentile",
+    "spectrum_max_after_normalization",
     "filter_multiple_absorbers",
     "e0_filter_range",
     "require_e0_in_grid",
@@ -305,11 +313,24 @@ def prediction_grid_for_sample(
 def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMALIZATION):
     if isinstance(spectrum_normalization, dict):
         mode = checkpoint_spectrum_normalization(spectrum_normalization)
+        percentile = spectrum_normalization.get("spectrum_percentile", 99.0)
+        max_after_normalization = spectrum_normalization.get(
+            "spectrum_max_after_normalization", 2.0
+        )
     else:
         mode = spectrum_normalization or DEFAULT_SPECTRUM_NORMALIZATION
+        percentile = 99.0
+        max_after_normalization = 2.0
 
     if mode == "edge_step":
         norm_xas, _ = XANESDataset.normalize_xanes(E=E, mu=mu)
+    elif mode == "per_spectrum":
+        norm_mu, _ = normalize_per_spectrum_percentile(
+            mu,
+            percentile=percentile,
+            max_after_normalization=max_after_normalization,
+        )
+        norm_xas = np.column_stack([E, norm_mu])
     elif mode in {"per_element", "none"}:
         norm_xas = np.column_stack([E, mu])
     else:
@@ -570,7 +591,7 @@ def main():
                                     idx = np.argsort(target[:, 0])
                                     E_raw, mu_raw = target[idx, 0], target[idx, 1]
                                     target = normalize_target_xanes(
-                                        E_raw, mu_raw, model.spectrum_normalization
+                                        E_raw, mu_raw, data_config
                                     )
                                     if e0_plot is not None:
                                         target = target.copy()
