@@ -1,5 +1,6 @@
 """Audit target-scale statistics for configured train/validation splits."""
 import argparse
+import heapq
 import os
 from collections import Counter
 
@@ -122,10 +123,12 @@ def masked_row_mean(values, mask):
     return (values * mask.to(values.dtype)).sum(dim=-1) / counts.to(values.dtype)
 
 
-def audit_split(dataset, indices, split_name, energy_grid, energy_grid_mode, max_samples=None):
+def audit_split(dataset, indices, split_name, energy_grid, energy_grid_mode, max_samples=None, top_k=10):
     if max_samples is not None:
         indices = indices[:max_samples]
 
+    top_rows = []
+    row_zero_mse = []
     zero_mse_sum = 0.0
     abs_sum = 0.0
     mean_sum = 0.0
@@ -149,15 +152,26 @@ def audit_split(dataset, indices, split_name, energy_grid, energy_grid_mode, max
         zero_mse = masked_row_mean(target_y.pow(2), mask)
         abs_y = masked_row_mean(target_y.abs(), mask)
         mean_y = masked_row_mean(target_y, mask)
+        row_mse = float(zero_mse.reshape(-1)[0].item())
+        row_zero_mse.append(row_mse)
+        row_y_max = float(target_y[mask].max().item())
+        row_y_min = float(target_y[mask].min().item())
+        z_abs = int(absorber_z_tensor(data).reshape(-1)[0].item())
+        if top_k > 0:
+            item = (row_mse, int(idx), z_abs, row_y_min, row_y_max)
+            if len(top_rows) < top_k:
+                heapq.heappush(top_rows, item)
+            else:
+                heapq.heappushpop(top_rows, item)
 
-        zero_mse_sum += float(zero_mse.sum().item())
+        zero_mse_sum += row_mse
         abs_sum += float(abs_y.sum().item())
         mean_sum += float(mean_y.sum().item())
         valid_frac_sum += float(mask.float().mean(dim=-1).sum().item())
         valid_points_sum += float(mask.sum(dim=-1).sum().item())
-        y_min = min(y_min, float(target_y[mask].min().item()))
-        y_max = max(y_max, float(target_y[mask].max().item()))
-        z_counts.update(str(int(z)) for z in absorber_z_tensor(data).tolist())
+        y_min = min(y_min, row_y_min)
+        y_max = max(y_max, row_y_max)
+        z_counts.update([str(z_abs)])
 
         energy = getattr(data, "energy", None)
         if energy is not None:
@@ -165,10 +179,17 @@ def audit_split(dataset, indices, split_name, energy_grid, energy_grid_mode, max
             e_max_sum += float(energy.reshape(-1)[-1].item())
 
     n = max(1, len(indices))
+    quantiles = torch.tensor(row_zero_mse).quantile(
+        torch.tensor([0.5, 0.9, 0.99, 0.999])
+    )
     return {
         "split": split_name,
         "n": len(indices),
         "zero_pred_mse": zero_mse_sum / n,
+        "zero_mse_p50": float(quantiles[0].item()),
+        "zero_mse_p90": float(quantiles[1].item()),
+        "zero_mse_p99": float(quantiles[2].item()),
+        "zero_mse_p999": float(quantiles[3].item()),
         "mean_abs_y": abs_sum / n,
         "mean_y": mean_sum / n,
         "valid_frac": valid_frac_sum / n,
@@ -178,6 +199,7 @@ def audit_split(dataset, indices, split_name, energy_grid, energy_grid_mode, max
         "y_min": y_min,
         "y_max": y_max,
         "z_counts": ",".join(f"{z}:{z_counts[z]}" for z in sorted(z_counts, key=int)),
+        "top_rows": sorted(top_rows, reverse=True),
     }
 
 
@@ -185,6 +207,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/config.yaml")
     parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--top-k", type=int, default=10)
     return parser.parse_args()
 
 
@@ -198,7 +221,8 @@ def main():
         raise ValueError("No configured split files found in data.*_indices_path")
 
     print(
-        "split\tn\tzero_pred_mse\tmean_abs_y\tmean_y\tvalid_frac\t"
+        "split\tn\tzero_pred_mse\tzero_mse_p50\tzero_mse_p90\t"
+        "zero_mse_p99\tzero_mse_p999\tmean_abs_y\tmean_y\tvalid_frac\t"
         "valid_points\tenergy_min\tenergy_max\ty_min\ty_max\tz_counts"
     )
     for split_name, path in splits.items():
@@ -209,14 +233,21 @@ def main():
             energy_grid,
             energy_grid_mode,
             max_samples=args.max_samples,
+            top_k=args.top_k,
         )
         print(
             f"{stats['split']}\t{stats['n']}\t{stats['zero_pred_mse']:.6f}\t"
+            f"{stats['zero_mse_p50']:.6f}\t{stats['zero_mse_p90']:.6f}\t"
+            f"{stats['zero_mse_p99']:.6f}\t{stats['zero_mse_p999']:.6f}\t"
             f"{stats['mean_abs_y']:.6f}\t{stats['mean_y']:.6f}\t"
             f"{stats['valid_frac']:.6f}\t{stats['valid_points']:.2f}\t"
             f"{stats['energy_min']:.4f}\t{stats['energy_max']:.4f}\t"
             f"{stats['y_min']:.6f}\t{stats['y_max']:.6f}\t{stats['z_counts']}"
         )
+        if args.top_k > 0:
+            print(f"# top_{args.top_k}_{stats['split']}: row_zero_mse\tidx\tabsorber_z\ty_min\ty_max")
+            for row_mse, idx, z_abs, y_min, y_max in stats["top_rows"]:
+                print(f"# {row_mse:.6f}\t{idx}\t{z_abs}\t{y_min:.6f}\t{y_max:.6f}")
 
 
 if __name__ == "__main__":
