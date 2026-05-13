@@ -23,7 +23,7 @@ class ModelConfig:
     emax: float = 50.0
     num_energy_points: int = 150
     spectrum_readout: str = "gaussian"
-    readout_moe_num_experts: int = 0
+    readout_moe_num_experts: int = 1
     equivariance_backend: str = "e3nn"
 
 

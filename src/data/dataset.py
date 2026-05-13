@@ -55,13 +55,12 @@ class E0Normalization:
         self.count_by_z = torch.as_tensor(count_by_z, dtype=torch.long)
 
     def __call__(self, data):
-        if hasattr(data, 'E0') and data.E0 is not None:
-            z_abs = int(absorber_z_tensor(data).item())
-            if z_abs >= self.count_by_z.numel() or self.count_by_z[z_abs].item() == 0:
-                raise ValueError(f"missing E0 normalization statistics for absorber Z={z_abs}")
-            mean = self.mean_by_z[z_abs].to(device=data.E0.device, dtype=data.E0.dtype)
-            std = self.std_by_z[z_abs].to(device=data.E0.device, dtype=data.E0.dtype)
-            data.E0 = (data.E0 - mean) / std
+        z_abs = int(absorber_z_tensor(data).item())
+        if z_abs >= self.count_by_z.numel() or self.count_by_z[z_abs].item() == 0:
+            raise ValueError(f"missing E0 normalization statistics for absorber Z={z_abs}")
+        mean = self.mean_by_z[z_abs].to(device=data.E0.device, dtype=data.E0.dtype)
+        std = self.std_by_z[z_abs].to(device=data.E0.device, dtype=data.E0.dtype)
+        data.E0 = (data.E0 - mean) / std
         return data
 
     def __repr__(self) -> str:
@@ -315,23 +314,15 @@ def _print_skip_summary(skip_counts, context, limit=8):
 
 def _attach_spectrum_scaling(dataset):
     """Attach per-absorber spectrum scale statistics from processed graph fields."""
-    if getattr(dataset, "spectrum_normalization", None) != "per_element":
+    if dataset.spectrum_normalization != "per_element":
         return
     if len(dataset) == 0:
-        return
-
-    first = dataset.get(0)
-    if not hasattr(first, "spectrum_scale") or first.spectrum_scale is None:
         return
 
     scales_by_z = {}
     max_z = 0
     for idx in range(len(dataset)):
         data = dataset.get(idx)
-        if not hasattr(data, "spectrum_scale") or data.spectrum_scale is None:
-            raise ValueError(
-                "processed dataset mixes graphs with and without spectrum_scale"
-            )
         z_abs = int(absorber_z_tensor(data).item())
         scale = float(data.spectrum_scale.reshape(-1)[0])
         if not np.isfinite(scale) or scale <= SPECTRUM_SCALE_EPS:
@@ -360,15 +351,12 @@ def spectrum_scale_tensor(data, model=None):
 
     if (
         model is None
-        or not hasattr(model, "spectrum_scale_by_z")
-        or getattr(model, "spectrum_normalization", None) != "per_element"
+        or model.spectrum_normalization != "per_element"
     ):
         return None
 
     z_abs = absorber_z_tensor(data).to(model.spectrum_scale_by_z.device)
-    count_by_z = getattr(model, "spectrum_scale_count_by_z", None)
-    if count_by_z is None:
-        return None
+    count_by_z = model.spectrum_scale_count_by_z
     if z_abs.max().item() >= model.spectrum_scale_by_z.numel():
         missing = z_abs[z_abs >= model.spectrum_scale_by_z.numel()].detach().cpu().unique().tolist()
         raise ValueError(f"missing spectrum scale for absorber Z values: {missing}")
@@ -455,10 +443,6 @@ def _attach_e0_normalization(dataset):
     """
 
     if len(dataset) == 0:
-        return
-
-    first = dataset.get(0)
-    if not hasattr(first, "E0") or first.E0 is None:
         return
 
     # Do a first pass over the dataset and store the E0s for each element Z
@@ -759,11 +743,6 @@ class XANESDataset(InMemoryDataset):
         return scale_by_z, count_by_z
 
     def _spectrum_scale_for_z(self, absorber_z):
-        if (
-            not hasattr(self, "spectrum_scale_by_z")
-            or not hasattr(self, "spectrum_scale_count_by_z")
-        ):
-            raise RuntimeError("per-element spectrum scales have not been initialized")
         if absorber_z >= self.spectrum_scale_by_z.numel() or self.spectrum_scale_count_by_z[absorber_z].item() == 0:
             raise ValueError(f"missing per-element spectrum scale for absorber Z={absorber_z}")
         return float(self.spectrum_scale_by_z[absorber_z])

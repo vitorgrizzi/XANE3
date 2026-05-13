@@ -67,24 +67,6 @@ def energy_grid_mode_from_data_config(data_config):
     return energy_grid_mode
 
 
-def resolve_batch_energy_grid(
-    data,
-    fallback_energy_grid,
-    model=None,
-    accelerator=None,
-    energy_grid_mode="fixed",
-):
-    """Resolve the energy grid for the current readout and preprocessing mode."""
-    if energy_grid_mode == "native":
-        if getattr(data, "energy", None) is None:
-            raise ValueError(
-                "Native-grid training requires batches to carry data.energy. "
-                "Regenerate the processed cache with energy_grid_mode='native'."
-            )
-        return fallback_energy_grid
-    return fallback_energy_grid
-
-
 def spectrum_targets_for_loss(
     model,
     data,
@@ -102,13 +84,7 @@ def spectrum_targets_for_loss(
     if energy_grid_mode != "native":
         return data.y, None
 
-    native_energy = getattr(data, "energy", None)
-    if native_energy is None:
-        raise ValueError(
-            "Native-grid training requires data.energy to build the target mask. "
-            "Regenerate the processed cache with energy_grid_mode='native'."
-        )
-
+    native_energy = data.energy
     target_y, target_mask = align_spectrum_to_grid(
         native_energy.to(device=data.y.device, dtype=data.y.dtype),
         data.y,
@@ -324,13 +300,6 @@ def e0_mae_ev(model, pred_e0, true_e0, data, accelerator):
         return torch.zeros((), device=accelerator.device)
 
     unwrapped_model = accelerator.unwrap_model(model)
-    if (
-        not hasattr(unwrapped_model, "e0_mean_by_z")
-        or not hasattr(unwrapped_model, "e0_std_by_z")
-        or not hasattr(unwrapped_model, "e0_count_by_z")
-    ):
-        return torch.zeros((), device=pred_e0.device)
-
     z_abs = absorber_z_tensor(data).to(device=pred_e0.device)
     e0_mean_by_z = unwrapped_model.e0_mean_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
     e0_std_by_z = unwrapped_model.e0_std_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
@@ -356,11 +325,10 @@ def is_backend_tensor_product_state_key(key):
 
 
 def load_model_weights(model, state_dict):
-    """Load checkpoint weights while allowing newly added spectrum scale buffers."""
+    """Load checkpoint weights while ignoring deterministic backend helper buffers."""
     result = model.load_state_dict(state_dict, strict=False)
-    allowed_missing = {"spectrum_scale_by_z", "spectrum_scale_count_by_z"}
     unexpected = set(result.unexpected_keys)
-    missing = set(result.missing_keys) - allowed_missing
+    missing = set(result.missing_keys)
     missing = {key for key in missing if not is_backend_tensor_product_state_key(key)}
     unexpected = {key for key in unexpected if not is_backend_tensor_product_state_key(key)}
     if missing or unexpected:
@@ -372,9 +340,6 @@ def load_model_weights(model, state_dict):
 
 def copy_spectrum_scales_to_model(model, dataset):
     """Copy per-element spectrum scales from the processed dataset into model buffers."""
-    if not hasattr(model, "spectrum_scale_by_z"):
-        return
-
     model.spectrum_scale_by_z.fill_(1.0)
     model.spectrum_scale_count_by_z.zero_()
     if not (
@@ -407,13 +372,7 @@ def validate(model, loader, criterion, device, energy_grid, accelerator, data_co
     with torch.no_grad():
         for data in loader:
             data = data.to(device)
-            batch_energy_grid = resolve_batch_energy_grid(
-                data,
-                energy_grid,
-                model,
-                accelerator,
-                energy_grid_mode=energy_grid_mode,
-            )
+            batch_energy_grid = energy_grid
             spectra_pred, e0_pred = model(data, batch_energy_grid, return_spectra=True)
             target_y, target_mask = spectrum_targets_for_loss(
                 model,
@@ -631,13 +590,7 @@ def train_epoch(
         batch_data = batch_data.to(device)
         optimizer.zero_grad(set_to_none=True) # erases gradients from previous step (pytorch accumulates gradients by default)
 
-        batch_energy_grid = resolve_batch_energy_grid(
-            batch_data,
-            energy_grid,
-            model,
-            accelerator,
-            energy_grid_mode=energy_grid_mode,
-        )
+        batch_energy_grid = energy_grid
         spectra_pred, e0_pred = model(batch_data, batch_energy_grid, return_spectra=True)
         target_y, target_mask = spectrum_targets_for_loss(
             model,
@@ -1150,13 +1103,13 @@ def main(cfg: DictConfig):
         global_bg=cfg.model.get('global_bg', True),
         spectrum_readout=cfg.model.get('spectrum_readout', 'gaussian'),
         pred_E0=cfg.model.get('pred_E0', False),
-        readout_moe_num_experts=cfg.model.get('readout_moe_num_experts', 0),
+        readout_moe_num_experts=cfg.model.get('readout_moe_num_experts', 1),
         equivariance_backend=cfg.model.get('equivariance_backend', 'e3nn'),
     ).to(device)
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
     copy_spectrum_scales_to_model(model, dataset)
     
-    if cfg.model.get('pred_E0', False) and hasattr(dataset, 'e0_mean_by_z'):
+    if cfg.model.get('pred_E0', False):
         n_stats = dataset.e0_mean_by_z.numel()
         if n_stats > model.e0_mean_by_z.numel():
             raise ValueError(

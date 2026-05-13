@@ -15,7 +15,7 @@ model:
   global_bg: true # whether to use a global background for the edge step if "gaussian" readout
   basis_scales: [0.1, 0.5, 1.0, 2.0, 4.0] # intial variances of readout Gaussian basis functions if "gaussian" readout
   num_basis: 200  # number of Gaussian basis functions if "gaussian" readout
-  readout_moe_num_experts: 4 # number of absorber-Z-routed readout experts; 0 disables the residual MoE adapter
+  readout_moe_num_experts: 4 # number of absorber-Z-routed readout experts; 1 is a single shared readout MLP
   pred_E0: true # whether to predict absolute edge energy
   emin: -5.0 # minimum relative energy, -30 for inhouse FDMNES data; MP XAS windows are often short
   emax: 45.0 # maximum relative energy, 100 for inhouse FDMNES data; choose from DB audit coverage

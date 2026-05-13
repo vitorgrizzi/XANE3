@@ -83,8 +83,7 @@ def is_backend_tensor_product_state_key(key):
 
 def load_model_weights(model, state_dict):
     result = model.load_state_dict(state_dict, strict=False)
-    allowed_missing = {"spectrum_scale_by_z", "spectrum_scale_count_by_z"}
-    missing = set(result.missing_keys) - allowed_missing
+    missing = set(result.missing_keys)
     unexpected = set(result.unexpected_keys)
     missing = {key for key in missing if not is_backend_tensor_product_state_key(key)}
     unexpected = {key for key in unexpected if not is_backend_tensor_product_state_key(key)}
@@ -137,10 +136,10 @@ def load_model(checkpoint_path, device):
         num_energy_points=model_config['num_energy_points'],
         dropout=model_config['dropout'],
         global_bg=model_config['global_bg'],
-        spectrum_readout=model_config.get('spectrum_readout', 'gaussian'),
-        pred_E0=model_config.get('pred_E0', False),
-        readout_moe_num_experts=model_config.get('readout_moe_num_experts', 0),
-        equivariance_backend=model_config.get('equivariance_backend', 'e3nn'),
+        spectrum_readout=model_config['spectrum_readout'],
+        pred_E0=model_config['pred_E0'],
+        readout_moe_num_experts=model_config['readout_moe_num_experts'],
+        equivariance_backend=model_config['equivariance_backend'],
     )
     
     load_model_weights(model, state_dict)
@@ -157,12 +156,6 @@ def unnormalize_predicted_e0(model, e0_pred, data):
     """Convert a normalized predicted E0 tensor to eV when the model predicts E0."""
     if e0_pred is None:
         return None
-    if (
-        not hasattr(model, "e0_mean_by_z")
-        or not hasattr(model, "e0_std_by_z")
-        or not hasattr(model, "e0_count_by_z")
-    ):
-        return float(e0_pred.item())
 
     z_abs = int(absorber_z_tensor(data).item())
     if z_abs >= model.e0_mean_by_z.numel() or model.e0_count_by_z[z_abs].item() == 0:
@@ -289,7 +282,7 @@ def prediction_grid_for_sample(
     checkpoint_default_grid=None,
 ):
     """Resolve the relative grid used for prediction."""
-    energy_grid_mode = (data_config or {}).get("energy_grid_mode", "fixed")
+    energy_grid_mode = data_config["energy_grid_mode"]
     if energy_grid_mode != "native":
         return explicit_energy_grid
 
@@ -469,7 +462,7 @@ def main():
         parser.error(str(exc))
     if explicit_energy_grid is not None:
         num_e_points = len(explicit_energy_grid)
-        if model_config.get("spectrum_readout", "gaussian") == "direct":
+        if model_config["spectrum_readout"] == "direct":
             if num_e_points != int(default_num_e_points) or not np.allclose(
                 [explicit_energy_grid[0], explicit_energy_grid[-1]],
                 [model_config["emin"], model_config["emax"]],
@@ -483,7 +476,7 @@ def main():
                     f"{default_num_e_points} points."
                 )
     elif (
-        model_config.get("spectrum_readout", "gaussian") == "direct"
+        model_config["spectrum_readout"] == "direct"
         and args.num_energy_points is not None
         and int(args.num_energy_points) != int(default_num_e_points)
     ):
