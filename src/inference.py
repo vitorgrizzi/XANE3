@@ -24,6 +24,11 @@ from src.data import (
     normalize_per_spectrum_percentile,
     unscale_spectra,
 )
+from src.data.core_levels import (
+    core_level_id_from_label,
+    core_level_id_from_row,
+    normalize_core_level_mapping,
+)
 
 
 DEFAULT_INFERENCE_CONFIG = {
@@ -41,6 +46,7 @@ PREPROCESSING_DATA_KEYS = (
     "filter_multiple_absorbers",
     "e0_filter_range",
     "require_e0_in_grid",
+    "core_level_to_id",
 )
 
 
@@ -53,16 +59,6 @@ def inference_e0_source(inference_config):
             "'predicted' or 'stored'."
         )
     return e0_source
-
-
-def checkpoint_spectrum_normalization(data_config, checkpoint=None):
-    if checkpoint is not None and checkpoint.get("spectrum_normalization") is not None:
-        return checkpoint["spectrum_normalization"]
-    preprocess_config = ((data_config or {}).get("preprocessing") or {})
-    return preprocess_config.get(
-        "spectrum_normalization",
-        (data_config or {}).get("spectrum_normalization", DEFAULT_SPECTRUM_NORMALIZATION),
-    )
 
 
 def flatten_checkpoint_data_config(data_config, spectrum_normalization):
@@ -104,15 +100,13 @@ def load_model(checkpoint_path, device):
     # Check if this is a training checkpoint (dict) or a raw state_dict
     if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
         state_dict = checkpoint['model_state_dict']
-        model_config = checkpoint.get('model_config')
-        data_config = checkpoint.get('data_config')
-        spectrum_normalization = checkpoint_spectrum_normalization(
-            data_config, checkpoint
-        )
+        model_config = checkpoint['model_config']
+        data_config = checkpoint['data_config']
+        spectrum_normalization = checkpoint['spectrum_normalization']
         data_config = flatten_checkpoint_data_config(data_config, spectrum_normalization)
         inference_config = {
             **DEFAULT_INFERENCE_CONFIG,
-            **(checkpoint.get('inference_config') or {}),
+            **checkpoint['inference_config'],
         }
     else:
         raise ValueError("Provided checkpoint is not a valid training dictionary or is missing configuration blocks.")
@@ -139,10 +133,13 @@ def load_model(checkpoint_path, device):
         spectrum_readout=model_config['spectrum_readout'],
         pred_E0=model_config['pred_E0'],
         readout_moe_num_experts=model_config['readout_moe_num_experts'],
+        num_core_levels=model_config['num_core_levels'],
+        core_level_emb_dim=model_config['core_level_emb_dim'],
         equivariance_backend=model_config['equivariance_backend'],
     )
     
     load_model_weights(model, state_dict)
+    model.core_level_to_id = normalize_core_level_mapping(data_config["core_level_to_id"])
     model.spectrum_normalization = spectrum_normalization
     model.data_config = data_config
     model.inference_config = inference_config
@@ -305,11 +302,11 @@ def prediction_grid_for_sample(
 
 def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMALIZATION):
     if isinstance(spectrum_normalization, dict):
-        mode = checkpoint_spectrum_normalization(spectrum_normalization)
-        percentile = spectrum_normalization.get("spectrum_percentile", 99.0)
-        max_after_normalization = spectrum_normalization.get(
-            "spectrum_max_after_normalization", 2.0
-        )
+        mode = spectrum_normalization["spectrum_normalization"]
+        percentile = spectrum_normalization["spectrum_percentile"]
+        max_after_normalization = spectrum_normalization[
+            "spectrum_max_after_normalization"
+        ]
     else:
         mode = spectrum_normalization or DEFAULT_SPECTRUM_NORMALIZATION
         percentile = 99.0
@@ -331,10 +328,17 @@ def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMAL
     return norm_xas
 
 
-def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None):
+def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None, core_level_id=None):
     """Predicts the spectrum for an ASE Atoms object."""
     # Convert Atoms to PyG Data
     data = atoms_to_graph(atoms, r_max=r_max)
+    if model.num_core_levels > 0:
+        if core_level_id is None:
+            raise ValueError(
+                "This checkpoint requires core_level conditioning. Pass --core_level "
+                "for structure inference, or use database rows with edge/core_level metadata."
+            )
+        data.core_level = torch.tensor([int(core_level_id)], dtype=torch.long)
     
     # Add dummy batch attribute
     data.batch = torch.zeros(data.num_nodes, dtype=torch.long)
@@ -416,6 +420,7 @@ def main():
     parser.add_argument("--output", type=str, default="prediction.png", help="Path to save the plot or NPZ results")
     parser.add_argument("--tag_absorbers", type=int, nargs='+', help="Specific indices of absorber atoms (set tag=1)")
     parser.add_argument("--absorber_z", type=int, help="Atomic number (Z) of absorbers to auto-tag")
+    parser.add_argument("--core_level", type=str, help="Spectroscopy core level for structure inference, e.g. K, L1, L2, or L3")
     parser.add_argument("--emin", type=float, help="Minimum relative energy for an explicit inference grid")
     parser.add_argument("--emax", type=float, help="Maximum relative energy for an explicit inference grid")
     parser.add_argument("--num_energy_points", type=int, help="Number of points for the inference grid")
@@ -431,6 +436,18 @@ def main():
 
     print(f"Loading model from {args.checkpoint}...")
     model, model_config, data_config, inference_config = load_model(args.checkpoint, device)
+    structure_core_level_id = None
+    if model.num_core_levels > 0:
+        if args.structure and args.core_level is None:
+            parser.error("This checkpoint requires --core_level for structure inference.")
+        if args.core_level is not None:
+            try:
+                structure_core_level_id = core_level_id_from_label(
+                    args.core_level,
+                    model.core_level_to_id,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
     
     # Configuration aliases
     r_max = data_config['r_max']
@@ -502,7 +519,13 @@ def main():
                 checkpoint_default_grid=checkpoint_default_grid,
             )
             energies, intensities, e0_pred = predict(
-                model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
+                model,
+                atoms,
+                r_max,
+                device,
+                num_e_points,
+                energy_grid=prediction_grid,
+                core_level_id=structure_core_level_id,
             )
             energies_plot, e0_plot, e0_plot_source = resolve_structure_energy_axis(
                 energies,
@@ -550,9 +573,21 @@ def main():
                         allowed_bounds=checkpoint_energy_bounds,
                         checkpoint_default_grid=checkpoint_default_grid,
                     )
+                    core_level_id = None
+                    if model.num_core_levels > 0:
+                        core_level_id = core_level_id_from_row(
+                            row,
+                            model.core_level_to_id,
+                        )
 
                     energies, intensities, e0_pred = predict(
-                        model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
+                        model,
+                        atoms,
+                        r_max,
+                        device,
+                        num_e_points,
+                        energy_grid=prediction_grid,
+                        core_level_id=core_level_id,
                     )
                     row_e0 = row.get('E0', None)
                     energies_plot, e0_plot = resolve_energy_axis(

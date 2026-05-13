@@ -32,6 +32,8 @@ class XANES_E3GNN(nn.Module):
                  spectrum_readout="gaussian",
                  pred_E0=False,
                  readout_moe_num_experts=1,
+                 num_core_levels=0,
+                 core_level_emb_dim=8,
                  equivariance_backend="e3nn"):
         super().__init__()
         spectrum_readout = str(spectrum_readout).lower()
@@ -56,6 +58,8 @@ class XANES_E3GNN(nn.Module):
         self.num_energy_points = num_energy_points
         self.max_z = max_z
         self.readout_moe_num_experts = int(readout_moe_num_experts)
+        self.num_core_levels = int(num_core_levels or 0)
+        self.core_level_emb_dim = int(core_level_emb_dim or 0)
         self.register_buffer('spectrum_scale_by_z', torch.ones(max_z + 1))
         self.register_buffer('spectrum_scale_count_by_z', torch.zeros(max_z + 1, dtype=torch.long))
         
@@ -66,6 +70,16 @@ class XANES_E3GNN(nn.Module):
         
         # 1. Embeddings & Irreps
         self.embedding = AtomicEmbedding(max_z, mul_0)
+        if self.num_core_levels > 0:
+            self.core_level_embedding = nn.Embedding(self.num_core_levels, self.core_level_emb_dim)
+            self.core_level_to_node = nn.Sequential(
+                nn.Linear(self.core_level_emb_dim, mul_0),
+                nn.SiLU(),
+                nn.Linear(mul_0, mul_0),
+            )
+        else:
+            self.core_level_embedding = None
+            self.core_level_to_node = None
         
         # Define hidden irreps dynamically based on lmax and provided multiplicities
         hidden_list = [(mul_0, "0e")]
@@ -119,6 +133,8 @@ class XANES_E3GNN(nn.Module):
         # 4. Readout Head
         # Dynamically compute readout dimension based on active irreps
         readout_dim = mul_0 + mul_0 + mul_0 # s_a + context + initial absorber embedding
+        if self.num_core_levels > 0:
+            readout_dim += self.core_level_emb_dim
         if lmax >= 1 and mul_1 > 0:
             readout_dim += mul_1
         if lmax >= 2 and mul_2 > 0:
@@ -164,21 +180,6 @@ class XANES_E3GNN(nn.Module):
                 n_basis=num_basis, emin=emin, emax=emax, scales_ratios=basis_scales, global_bg=global_bg
             )
 
-    def _absorber_z_by_graph(self, data, z, mask, batch, num_graphs):
-        stored_z = getattr(data, "absorber_z", None)
-        if stored_z is None:
-            raise ValueError(
-                "data is missing absorber_z; rebuild the processed graph cache with "
-                "the current preprocessing code."
-            )
-        z_abs = stored_z.to(device=z.device).long().view(-1)
-        if z_abs.numel() != num_graphs:
-            raise ValueError(
-                "data.absorber_z must contain one value per graph in the batch, "
-                f"got {z_abs.numel()} values for {num_graphs} graphs"
-            )
-        return z_abs
-        
     def forward(self, data, energy_grid=None, return_spectra=False):
         """
         Args:
@@ -197,10 +198,20 @@ class XANES_E3GNN(nn.Module):
         pos = data.pos # (N, 3)
         edge_index = data.edge_index # (2, N_edges)
         batch = data.batch # (N,)
+        mask = data.absorber_mask # [N], `True` for absorber and False for non-absorber atoms
+        num_graphs = int(batch.max()) + 1
         
         # Embed
-        h = self.embedding(z) # (N, mul_0)
-        h0 = h # for later use in E0 prediction
+        h_atomic = self.embedding(z) # (N, mul_0)
+        h = h_atomic
+        core_level_emb = None
+        if self.num_core_levels > 0:
+            core_level = data.core_level.to(device=batch.device).long().view(-1)
+            core_level_emb = self.core_level_embedding(core_level)
+            core_level_node = self.core_level_to_node(core_level_emb)
+            h = h_atomic.clone()
+            h[mask] = h[mask] + core_level_node[batch[mask]]
+        h0 = h_atomic # direct absorber identity from the unconditioned atomic embedding
         
         # Edge attributes  (PBC-aware)
         edge_src, edge_dst = edge_index # edge_src and edge_dst are of shape (N_edges,)
@@ -221,7 +232,6 @@ class XANES_E3GNN(nn.Module):
             # and passed through all layers (they are constant). Only `x` changes.
 
         # Dynamic slicing and feature extraction
-        mask = data.absorber_mask # [N], `True` for absorber and False for non-absorber atoms
         current_idx = 0
         s_node = None # node/atom scalar features
         v_node = None # node/atom vector features
@@ -242,7 +252,6 @@ class XANES_E3GNN(nn.Module):
 
         # Aggregate features across absorbers per graph
         batch_abs = batch[mask]
-        num_graphs = int(batch.max()) + 1
         n_abs = scatter_add(torch.ones_like(batch_abs, dtype=torch.float), batch_abs, dim=0, dim_size=num_graphs).clamp(min=1).unsqueeze(1)
         
         # Invariant norms per atom/node
@@ -255,6 +264,9 @@ class XANES_E3GNN(nn.Module):
         # Direct absorber-identity signal from the initial atomic embedding.
         z_abs0 = scatter_add(h0[mask], batch_abs, dim=0, dim_size=num_graphs) / n_abs
         readout_parts.append(z_abs0)
+
+        if core_level_emb is not None:
+            readout_parts.append(core_level_emb)
         
         # Finding absorbers context from attention pooling
         c = self.pooling(h, mask, batch) 
@@ -276,7 +288,7 @@ class XANES_E3GNN(nn.Module):
         z_readout = torch.cat(readout_parts, dim=1) 
 
         # Predict either Gaussian basis coefficients or direct per-bin intensities
-        z_abs = self._absorber_z_by_graph(data, z, mask, batch, num_graphs)
+        z_abs = data.absorber_z.to(device=z.device).long().view(-1)
         readout = self.readout_moe(z_readout, z_abs)
         
         # Predict edge energy offset if requested

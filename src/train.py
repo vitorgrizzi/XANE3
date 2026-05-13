@@ -12,6 +12,7 @@ from accelerate import Accelerator
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
 from src.data.dataset import align_spectrum_to_grid, absorber_z_tensor, build_xanes_dataset
+from src.data.core_levels import core_level_num_classes, normalize_core_level_mapping
 from src.visualization import generate_validation_plots
 
 def normalize_mixed_precision(value):
@@ -37,6 +38,29 @@ def configure_torch_backends(allow_tf32):
         torch.backends.cuda.matmul.allow_tf32 = allow_tf32
     if hasattr(torch.backends, "cudnn"):
         torch.backends.cudnn.allow_tf32 = allow_tf32
+
+
+def resolve_core_level_config(model_cfg, preprocess_cfg):
+    """Resolve and validate the model/data core-level contract."""
+    core_level_to_id = normalize_core_level_mapping(preprocess_cfg["core_level_to_id"])
+    num_core_levels = int(model_cfg["num_core_levels"] or 0)
+    if core_level_to_id is None:
+        if num_core_levels > 0:
+            raise ValueError(
+                "model.num_core_levels > 0 requires data.preprocessing.core_level_to_id "
+                "so processed graphs and checkpoints can interpret core_level ids."
+            )
+        return None, 0
+
+    required_classes = core_level_num_classes(core_level_to_id)
+    if num_core_levels == 0:
+        num_core_levels = required_classes
+    elif num_core_levels < required_classes:
+        raise ValueError(
+            "model.num_core_levels is smaller than the configured core_level_to_id "
+            f"mapping requires ({num_core_levels} < {required_classes})."
+        )
+    return core_level_to_id, num_core_levels
     return allow_tf32
 
 
@@ -714,8 +738,8 @@ def run_training(
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch']
-        global_step = checkpoint.get('global_step', 0)
-        best_val_loss = checkpoint.get('best_val_loss', float('inf'))
+        global_step = checkpoint['global_step']
+        best_val_loss = checkpoint['best_val_loss']
         if accelerator.is_main_process:
             print(f"Resuming training from epoch {start_epoch + 1}, step {global_step}")
 
@@ -998,6 +1022,7 @@ def main(cfg: DictConfig):
 
     # 3. Data Loading
     preprocess_cfg = cfg.data.get('preprocessing', {})
+    core_level_to_id, num_core_levels = resolve_core_level_config(cfg.model, preprocess_cfg)
     db_path = (
         resolve_data_path(preprocess_cfg.get('db_path'), root_path)
         if preprocess_cfg.get('db_path')
@@ -1034,6 +1059,7 @@ def main(cfg: DictConfig):
         "spectrum_normalization": preprocess_cfg.get('spectrum_normalization', 'edge_step'),
         "spectrum_percentile": preprocess_cfg.get('spectrum_percentile', 99.0),
         "spectrum_max_after_normalization": preprocess_cfg.get('spectrum_max_after_normalization', 2.0),
+        "core_level_to_id": core_level_to_id,
         "normalize_e0": cfg.model.get('pred_E0', False),
     }
     if processed_file_name is not None:
@@ -1104,6 +1130,8 @@ def main(cfg: DictConfig):
         spectrum_readout=cfg.model.get('spectrum_readout', 'gaussian'),
         pred_E0=cfg.model.get('pred_E0', False),
         readout_moe_num_experts=cfg.model.get('readout_moe_num_experts', 1),
+        num_core_levels=num_core_levels,
+        core_level_emb_dim=cfg.model.core_level_emb_dim,
         equivariance_backend=cfg.model.get('equivariance_backend', 'e3nn'),
     ).to(device)
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
@@ -1178,12 +1206,18 @@ def main(cfg: DictConfig):
         'final_val_size': len(final_val_dataset) if final_val_dataset is not None else 0,
     }
     
+    model_config = OmegaConf.to_container(cfg.model, resolve=True)
+    model_config["num_core_levels"] = num_core_levels
+    data_config = OmegaConf.to_container(cfg.data, resolve=True)
+    if core_level_to_id is not None:
+        data_config["preprocessing"]["core_level_to_id"] = core_level_to_id
+
     # Run Training
     run_training(
         model, train_loader, val_loader, config, accelerator,
         final_val_loader=final_val_loader,
-        model_config=OmegaConf.to_container(cfg.model, resolve=True),
-        data_config=OmegaConf.to_container(cfg.data, resolve=True),
+        model_config=model_config,
+        data_config=data_config,
         inference_config=OmegaConf.to_container(cfg.get('inference', {}), resolve=True),
     )
 

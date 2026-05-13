@@ -101,6 +101,7 @@ def build_dataset_from_config(cfg):
         spectrum_max_after_normalization=preprocess_cfg.get(
             "spectrum_max_after_normalization", 2.0
         ),
+        core_level_to_id=preprocess_cfg["core_level_to_id"],
         normalize_e0=cfg.model.get("pred_E0", False),
     )
     if processed_file_name is not None:

@@ -76,9 +76,9 @@ Training data is an ASE SQLite database. Each database row should contain:
 - An ASE `Atoms` object with cell and PBC information.
 - Absorber atoms marked with `tag == 1`.
 - An unnormalized XANES array stored in `row.data["xanes"]` with shape `(N, 2)`, where column 0 is energy and column 1 is intensity.
-- Searchable metadata such as `source`, `absorber_z`, `n_atoms`, and `E0`.
+- Searchable metadata such as `source`, `absorber_z`, spectroscopic `edge` / `core_level`, `n_atoms`, and `E0`.
 
-`XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `y`, and `E0`. With `energy_grid_mode: "fixed"`, spectra are interpolated onto the configured relative-energy grid and rows that do not cover that grid are skipped. With `energy_grid_mode: "native"`, each row keeps its own min/max energy bounds as `data.energy`; rows that do not already have `num_energy_points` samples are resampled within their own bounds, so rows do not need to share the same min/max energy.
+`XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `absorber_z`, optional `core_level`, `y`, and `E0`. With `energy_grid_mode: "fixed"`, spectra are interpolated onto the configured relative-energy grid and rows that do not cover that grid are skipped. With `energy_grid_mode: "native"`, each row keeps its own min/max energy bounds as `data.energy`; rows that do not already have `num_energy_points` samples are resampled within their own bounds, so rows do not need to share the same min/max energy.
 
 `E0` is stored in raw absolute eV in the processed graph. When `model.pred_E0: true`, the dataset attaches a per-absorber-element E0 normalization transform during training, the model learns the normalized target, and the checkpoint stores the per-Z E0 mean/std needed to convert predictions back to physical eV. When `model.pred_E0: false`, the dataset skips that E0-statistics scan.
 
@@ -152,6 +152,16 @@ grid; each row keeps its own energy bounds in `data.energy`. During native-grid
 training, the model is evaluated on the configured global `model.emin` to
 `model.emax` grid and row targets are masked outside their stored support.
 
+To train across multiple spectroscopic core levels, first inspect the raw ASE DB:
+
+```bash
+python src/data/scan_core_levels.py --db_path /path/to/mp_xanes_data.db
+```
+
+Then set `data.preprocessing.core_level_to_id` in the config. When this mapping
+is present, preprocessing stores a strict graph-level `core_level` id and the
+model uses it both on the absorber node input and in the graph readout.
+
 ## Train
 
 Edit `configs/config.yaml` so the model span and data block match the processed graph cache:
@@ -160,6 +170,8 @@ Edit `configs/config.yaml` so the model span and data block match the processed 
 model:
   max_z: 100
   pred_E0: true
+  num_core_levels: 4
+  core_level_emb_dim: 8
   emin: -5.0
   emax: 45.0
   num_energy_points: 180
@@ -175,6 +187,11 @@ data:
     r_max: 5.0
     energy_grid_mode: "native"
     spectrum_normalization: "per_element"
+    core_level_to_id:
+      K: 0
+      L1: 1
+      L2: 2
+      L3: 3
     e0_filter_range: null
     require_e0_in_grid: true
 ```
@@ -413,13 +430,13 @@ The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches
 Single structure prediction:
 
 ```bash
-python src/inference.py --checkpoint best_model.pt --structure structure.cif --absorber_z 26 --output prediction.png
+python src/inference.py --checkpoint best_model.pt --structure structure.cif --absorber_z 26 --core_level K --output prediction.png
 ```
 
 For a native-grid checkpoint, choose the standalone output range explicitly:
 
 ```bash
-python src/inference.py --checkpoint best_model.pt --structure structure.cif --absorber_z 26 --emin -5.0 --emax 40.0 --de 0.56 --output prediction.png
+python src/inference.py --checkpoint best_model.pt --structure structure.cif --absorber_z 26 --core_level K --emin -5.0 --emax 40.0 --de 0.56 --output prediction.png
 ```
 
 Use `--absorber_z` to tag all atoms with a given atomic number, or `--tag_absorbers` to tag explicit zero-based atom indices:

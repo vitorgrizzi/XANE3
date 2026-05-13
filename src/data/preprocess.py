@@ -5,8 +5,19 @@ Usage:
     python src/data/preprocess.py --db_path /path/to/db [other options]
 """
 import argparse
+import ast
+import json
 import os
 from src.data.dataset import build_xanes_dataset
+
+
+def parse_core_level_mapping(value):
+    if value is None:
+        return None
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return ast.literal_eval(value)
 
 def main():
     # 1. Setup Parser with defaults
@@ -61,6 +72,11 @@ def main():
         default=2.0,
         help="Skip per_spectrum rows whose normalized maximum exceeds this value.",
     )
+    parser.add_argument(
+        "--core_level_to_id",
+        type=parse_core_level_mapping,
+        help='JSON/Python dict mapping core levels to ids, e.g. \'{"K": 0, "L1": 1}\'.',
+    )
     
     # Filtering
     parser.add_argument("--preprocess", action="store_true", help="Force reprocessing.")
@@ -92,6 +108,7 @@ def main():
     print(f"Grid Mode:    {args.energy_grid_mode}")
     print(f"Energy Grid:  {args.emin} to {args.emax} ({args.num_energy_points} pts)")
     print(f"Normalization:{args.spectrum_normalization}")
+    print(f"Core levels:  {args.core_level_to_id}")
     if args.spectrum_normalization == "per_spectrum":
         print(f"Spectrum p:   {args.spectrum_percentile:g}")
         print(f"Spectrum max: {args.spectrum_max_after_normalization:g}")
@@ -115,6 +132,7 @@ def main():
         spectrum_normalization=args.spectrum_normalization,
         spectrum_percentile=args.spectrum_percentile,
         spectrum_max_after_normalization=args.spectrum_max_after_normalization,
+        core_level_to_id=args.core_level_to_id,
         normalize_e0=False,
     )
     

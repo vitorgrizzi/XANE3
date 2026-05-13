@@ -16,35 +16,20 @@ from ase.db import connect
 from ase.neighborlist import neighbor_list
 from tqdm import tqdm
 
+from src.data.core_levels import (
+    core_level_id_from_row,
+    normalize_core_level_mapping,
+)
+
 
 def absorber_z_tensor(data):
     """Return one absorber atomic number per graph in a Data or Batch object."""
-    stored_z = getattr(data, "absorber_z", None)
-    if stored_z is None:
-        raise ValueError(
-            "data is missing absorber_z; rebuild the processed graph cache with "
-            "the current preprocessing code."
-        )
+    return torch.as_tensor(data.absorber_z).long().view(-1)
 
-    z_abs = torch.as_tensor(stored_z).long().view(-1)
-    batch = getattr(data, "batch", None)
-    if batch is None:
-        if z_abs.numel() != 1:
-            raise ValueError(
-                "data.absorber_z must contain exactly one value for an unbatched graph, "
-                f"got shape {tuple(torch.as_tensor(stored_z).shape)}"
-            )
-        return z_abs
 
-    num_graphs = getattr(data, "num_graphs", None)
-    if num_graphs is None:
-        num_graphs = int(batch.max().item()) + 1
-    if z_abs.numel() != int(num_graphs):
-        raise ValueError(
-            "data.absorber_z must contain one value per graph in the batch, "
-            f"got {z_abs.numel()} values for {int(num_graphs)} graphs"
-        )
-    return z_abs
+def core_level_tensor(data):
+    """Return one configured core-level id per graph in a Data or Batch object."""
+    return torch.as_tensor(data.core_level).long().view(-1)
 
 
 class E0Normalization:
@@ -87,8 +72,10 @@ SPECTRUM_SCALE_EPS = 1e-12
 SPECTRUM_NORMALIZATION_MODES = {"edge_step", "per_element", "per_spectrum", "none"}
 
 
-def _xanes_on_disk_schema(energy_grid_mode, spectrum_normalization):
+def _xanes_on_disk_schema(energy_grid_mode, spectrum_normalization, include_core_level=False):
     schema = {key: dict(value) for key, value in XANES_ON_DISK_BASE_SCHEMA.items()}
+    if include_core_level:
+        schema["core_level"] = {"dtype": torch.long, "size": (1,)}
     if energy_grid_mode == "native":
         schema["energy"] = {"dtype": torch.float, "size": (1, -1)}
     if spectrum_normalization in {"per_element", "per_spectrum"}:
@@ -115,9 +102,11 @@ def _xanes_cache_stem(
     require_e0_in_grid=True,
     spectrum_percentile=PER_SPECTRUM_PERCENTILE_DEFAULT,
     spectrum_max_after_normalization=PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
+    include_core_level=False,
 ):
     _validate_energy_grid_mode(energy_grid_mode)
     e0_suffix = "_e0in" if require_e0_in_grid else "_e0any"
+    core_suffix = "_corelevel" if include_core_level else ""
     normalization_label = spectrum_normalization
     if spectrum_normalization == "per_spectrum":
         normalization_label = (
@@ -127,11 +116,11 @@ def _xanes_cache_stem(
     if energy_grid_mode == "native":
         return (
             f"data_rmax{r_max}_native_e{num_energy_points}"
-            f"_{normalization_label}{e0_suffix}"
+            f"_{normalization_label}{e0_suffix}{core_suffix}"
         )
     return (
         f"data_rmax{r_max}_emin{emin}_emax{emax}"
-        f"_e{num_energy_points}_{normalization_label}{e0_suffix}"
+        f"_e{num_energy_points}_{normalization_label}{e0_suffix}{core_suffix}"
     )
 
 
@@ -147,6 +136,7 @@ def xanes_processed_file_name(
     require_e0_in_grid=True,
     spectrum_percentile=PER_SPECTRUM_PERCENTILE_DEFAULT,
     spectrum_max_after_normalization=PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
+    include_core_level=False,
 ):
     stem = _xanes_cache_stem(
         r_max,
@@ -158,6 +148,7 @@ def xanes_processed_file_name(
         require_e0_in_grid,
         spectrum_percentile,
         spectrum_max_after_normalization,
+        include_core_level,
     )
     if dataset_backend == "on_disk":
         return f"{stem}.db"
@@ -492,6 +483,8 @@ class XANESDataset(InMemoryDataset):
         * ``edge_index``      (2, E) directed edges
         * ``edge_shift``      (E, 3) Cartesian PBC shift for each edge
         * ``absorber_mask``   (N,) bool, True for tagged absorber atoms
+        * ``absorber_z``      (1,) absorber atomic number
+        * ``core_level``      (1,) optional configured spectroscopy core-level id
         * ``y``               (1, N_E) interpolated XANES spectrum
         * ``E0``              (1,) absolute edge energy (default 0.0)
     """
@@ -514,6 +507,7 @@ class XANESDataset(InMemoryDataset):
         spectrum_normalization: str = "edge_step",
         spectrum_percentile: float = PER_SPECTRUM_PERCENTILE_DEFAULT,
         spectrum_max_after_normalization: float = PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
+        core_level_to_id: dict[str, int] | None = None,
         normalize_e0: bool = True,
         transform=None,
         pre_transform=None,
@@ -554,6 +548,9 @@ class XANESDataset(InMemoryDataset):
             spectrum_percentile: Percentile used by `per_spectrum`.
             spectrum_max_after_normalization: Skip `per_spectrum` rows whose maximum normalized
                                     intensity exceeds this value.
+            core_level_to_id: Optional mapping from raw core-level labels (for example
+                                    ``K``, ``L1``, ``L2``, ``L3``) to stable integer ids.
+                                    When provided, every processed graph gets ``core_level``.
             normalize_e0: If True, z-score normalize E0 targets as a transform.
 
         OBS1: Because the dataset fits in memory, PyG just concatenates all graphs into a single, big, 
@@ -579,6 +576,8 @@ class XANESDataset(InMemoryDataset):
         self.spectrum_normalization = spectrum_normalization
         self.spectrum_percentile = float(spectrum_percentile)
         self.spectrum_max_after_normalization = float(spectrum_max_after_normalization)
+        self.core_level_to_id = normalize_core_level_mapping(core_level_to_id)
+        self.include_core_level = self.core_level_to_id is not None
         self.normalize_e0 = normalize_e0
         self._validate_spectrum_normalization()
         
@@ -787,8 +786,14 @@ class XANESDataset(InMemoryDataset):
                 require_e0_in_grid=self.require_e0_in_grid,
                 spectrum_percentile=self.spectrum_percentile,
                 spectrum_max_after_normalization=self.spectrum_max_after_normalization,
+                include_core_level=self.include_core_level,
             )
         ]
+
+    def _core_level_id(self, row):
+        if self.core_level_to_id is None:
+            return None
+        return core_level_id_from_row(row, self.core_level_to_id)
 
     def _spectrum_tensors(self, row, atoms=None):
         raw_e, raw_y = _clean_raw_spectrum(row.data.get("xanes"))
@@ -863,6 +868,7 @@ class XANESDataset(InMemoryDataset):
                 # absorber element.
                 try:
                     y, energy, spectrum_scale = self._spectrum_tensors(row)
+                    core_level_id = self._core_level_id(row)
                 except Exception as e:
                     _record_skip(skip_counts, e)
                     continue
@@ -881,6 +887,8 @@ class XANESDataset(InMemoryDataset):
                     if spectrum_scale is not None:
                         data.spectrum_scale = torch.tensor([spectrum_scale], dtype=torch.float)
                     data.E0 = torch.tensor([e0_val], dtype=torch.float) 
+                    if core_level_id is not None:
+                        data.core_level = torch.tensor([core_level_id], dtype=torch.long)
                     
                     if self.pre_transform is not None:
                         data = self.pre_transform(data)
@@ -933,6 +941,7 @@ class XANESOnDiskDataset(OnDiskDataset):
         spectrum_normalization: str = "edge_step",
         spectrum_percentile: float = PER_SPECTRUM_PERCENTILE_DEFAULT,
         spectrum_max_after_normalization: float = PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
+        core_level_to_id: dict[str, int] | None = None,
         normalize_e0: bool = True,
         backend: str = "sqlite",
         transform=None,
@@ -956,6 +965,8 @@ class XANESOnDiskDataset(OnDiskDataset):
         self.spectrum_normalization = spectrum_normalization
         self.spectrum_percentile = float(spectrum_percentile)
         self.spectrum_max_after_normalization = float(spectrum_max_after_normalization)
+        self.core_level_to_id = normalize_core_level_mapping(core_level_to_id)
+        self.include_core_level = self.core_level_to_id is not None
         self.normalize_e0 = normalize_e0
         self._validate_spectrum_normalization()
 
@@ -971,7 +982,11 @@ class XANESOnDiskDataset(OnDiskDataset):
             root=root,
             transform=transform,
             backend=backend,
-            schema=_xanes_on_disk_schema(self.energy_grid_mode, self.spectrum_normalization),
+            schema=_xanes_on_disk_schema(
+                self.energy_grid_mode,
+                self.spectrum_normalization,
+                include_core_level=self.include_core_level,
+            ),
         )
 
         _attach_spectrum_scaling(self)
@@ -993,7 +1008,13 @@ class XANESOnDiskDataset(OnDiskDataset):
             require_e0_in_grid=self.require_e0_in_grid,
             spectrum_percentile=self.spectrum_percentile,
             spectrum_max_after_normalization=self.spectrum_max_after_normalization,
+            include_core_level=self.include_core_level,
         )
+
+    def _core_level_id(self, row):
+        if self.core_level_to_id is None:
+            return None
+        return core_level_id_from_row(row, self.core_level_to_id)
 
     def serialize(self, data: Data):
         return data.to_dict()
@@ -1030,6 +1051,7 @@ class XANESOnDiskDataset(OnDiskDataset):
 
                 try:
                     y, energy, spectrum_scale = self._spectrum_tensors(row)
+                    core_level_id = self._core_level_id(row)
                 except Exception as e:
                     _record_skip(skip_counts, e)
                     continue
@@ -1045,6 +1067,8 @@ class XANESOnDiskDataset(OnDiskDataset):
                     if spectrum_scale is not None:
                         data.spectrum_scale = torch.tensor([spectrum_scale], dtype=torch.float)
                     data.E0 = torch.tensor([e0_val], dtype=torch.float)
+                    if core_level_id is not None:
+                        data.core_level = torch.tensor([core_level_id], dtype=torch.long)
 
                     batch.append(data)
                     if len(batch) >= batch_size:

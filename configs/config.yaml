@@ -16,6 +16,8 @@ model:
   basis_scales: [0.1, 0.5, 1.0, 2.0, 4.0] # intial variances of readout Gaussian basis functions if "gaussian" readout
   num_basis: 200  # number of Gaussian basis functions if "gaussian" readout
   readout_moe_num_experts: 4 # number of absorber-Z-routed readout experts; 1 is a single shared readout MLP
+  num_core_levels: 4 # size of the spectroscopy core-level embedding table, e.g. K/L1/L2/L3
+  core_level_emb_dim: 8 # learned core-level token width; projected to node scalars and concatenated to z_readout
   pred_E0: true # whether to predict absolute edge energy
   emin: -5.0 # minimum relative energy, -30 for inhouse FDMNES data; MP XAS windows are often short
   emax: 45.0 # maximum relative energy, 100 for inhouse FDMNES data; choose from DB audit coverage
@@ -65,6 +67,11 @@ data:
     spectrum_normalization: "per_element" # "edge_step", "per_element", "per_spectrum", or "none"
     spectrum_percentile: 99.0 # percentile scale for "per_spectrum" normalization
     spectrum_max_after_normalization: 2.0 # skip "per_spectrum" rows whose normalized max exceeds this value
+    core_level_to_id: # stable spectroscopy core-level ids; discover labels with src/data/scan_core_levels.py
+      K: 0
+      L1: 1
+      L2: 2
+      L3: 3
     e0_filter_range: null # [min_e0, max_e0] range to filter the dataset; null keeps all edges
     require_e0_in_grid: true # skip spectra whose relative-energy grid does not include 0 eV
 

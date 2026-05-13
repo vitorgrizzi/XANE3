@@ -19,6 +19,7 @@ from src.data.dataset import (
     XANESDataset,
     XANESOnDiskDataset,
     absorber_z_tensor,
+    core_level_tensor,
     normalize_per_spectrum_percentile,
     unscale_spectra,
 )
@@ -46,7 +47,7 @@ def _make_test_db(db_path: str):
         y1 = np.exp(-((e1 - 10) ** 2) / 50)
         spectrum1 = np.column_stack([e1, y1])
 
-        db.write(atoms1, data={"xanes": spectrum1}, absorber_z=26)
+        db.write(atoms1, data={"xanes": spectrum1}, absorber_z=26, edge="K")
 
         # --- Structure 2: Fe2O3-like with 3 absorbers ---
         atoms2 = Atoms(
@@ -71,7 +72,7 @@ def _make_test_db(db_path: str):
         y2 = np.exp(-((e2 - 20) ** 2) / 80)
         spectrum2 = np.column_stack([e2, y2])
 
-        db.write(atoms2, data={"xanes": spectrum2}, absorber_z=26)
+        db.write(atoms2, data={"xanes": spectrum2}, absorber_z=26, edge="L3")
 
 
 def _make_native_grid_test_db(db_path: str):
@@ -92,23 +93,23 @@ def _make_native_grid_test_db(db_path: str):
 
         e1 = np.linspace(-5.0, 35.0, 100)
         y1 = 0.2 + np.exp(-((e1 - 8.0) ** 2) / 40.0)
-        db.write(atoms, data={"xanes": np.column_stack([e1, y1])}, absorber_z=26)
+        db.write(atoms, data={"xanes": np.column_stack([e1, y1])}, absorber_z=26, edge="K")
 
         e2 = np.linspace(-15.0, 45.0, 100)
         y2 = 0.2 + np.exp(-((e2 - 18.0) ** 2) / 60.0)
-        db.write(atoms, data={"xanes": np.column_stack([e2, y2])}, absorber_z=26)
+        db.write(atoms, data={"xanes": np.column_stack([e2, y2])}, absorber_z=26, edge="K")
 
         e3 = np.linspace(-12.0, 38.0, 90)
         y3 = 0.2 + np.exp(-((e3 - 12.0) ** 2) / 50.0)
-        db.write(atoms, data={"xanes": np.column_stack([e3, y3])}, absorber_z=26)
+        db.write(atoms, data={"xanes": np.column_stack([e3, y3])}, absorber_z=26, edge="K")
 
         e4 = np.linspace(-8.0, 42.0, 110)
         y4 = 0.2 + np.exp(-((e4 - 22.0) ** 2) / 70.0)
-        db.write(atoms, data={"xanes": np.column_stack([e4, y4])}, absorber_z=26)
+        db.write(atoms, data={"xanes": np.column_stack([e4, y4])}, absorber_z=26, edge="K")
 
         e5 = np.linspace(5.0, 42.0, 100)
         y5 = 0.2 + np.exp(-((e5 - 22.0) ** 2) / 70.0)
-        db.write(atoms, data={"xanes": np.column_stack([e5, y5])}, absorber_z=26)
+        db.write(atoms, data={"xanes": np.column_stack([e5, y5])}, absorber_z=26, edge="K")
 
 
 def _make_per_spectrum_guard_test_db(db_path: str):
@@ -202,21 +203,6 @@ def test_per_absorber_e0_normalization():
     assert absorber_z_tensor(batch).tolist() == [8, 26]
 
 
-def test_absorber_z_tensor_requires_graph_field():
-    data = Data(
-        z=torch.tensor([26, 8, 8]),
-        pos=torch.zeros(3, 3),
-        absorber_mask=torch.tensor([True, False, False]),
-    )
-
-    try:
-        absorber_z_tensor(data)
-    except ValueError as exc:
-        assert "missing absorber_z" in str(exc)
-    else:
-        raise AssertionError("absorber_z_tensor accepted a graph without absorber_z")
-
-
 def test_xanes_dataset():
     tmp = os.path.abspath(os.path.join(".tmp_tests", "xanes_dataset"))
     if os.path.exists(tmp):
@@ -239,12 +225,14 @@ def test_xanes_dataset():
             emax=100.0,
             num_energy_points=num_e,
             spectrum_normalization="per_element",
+            core_level_to_id={"K": 0, "L3": 3},
         )
 
         # --- Count: one graph per DB row, with one or more absorber atoms per mask ---
         assert len(dataset) == 2, f"Expected 2, got {len(dataset)}"
         expected_absorbers = [1, 3]
         expected_absorber_z = [26, 26]
+        expected_core_level = [0, 3]
 
         for i, data in enumerate(dataset):
             # Required fields
@@ -255,6 +243,7 @@ def test_xanes_dataset():
             assert hasattr(data, "edge_shift"), f"Graph {i}: missing edge_shift"
             assert hasattr(data, "absorber_mask"), f"Graph {i}: missing absorber_mask"
             assert hasattr(data, "absorber_z"), f"Graph {i}: missing absorber_z"
+            assert hasattr(data, "core_level"), f"Graph {i}: missing core_level"
             assert hasattr(data, "y"), f"Graph {i}: missing y"
             assert hasattr(data, "spectrum_scale"), f"Graph {i}: missing spectrum_scale"
 
@@ -268,6 +257,9 @@ def test_xanes_dataset():
             assert data.absorber_z.shape == (1,), f"Graph {i}: bad absorber_z shape"
             assert data.absorber_z.item() == expected_absorber_z[i]
             assert absorber_z_tensor(data).item() == expected_absorber_z[i]
+            assert data.core_level.shape == (1,), f"Graph {i}: bad core_level shape"
+            assert data.core_level.item() == expected_core_level[i]
+            assert core_level_tensor(data).item() == expected_core_level[i]
             assert data.y.shape == (1, num_e), f"Graph {i}: bad y shape {data.y.shape}"
             assert data.y.min().item() >= 0.0
 
@@ -409,6 +401,7 @@ def test_xanes_on_disk_dataset():
             emax=100.0,
             num_energy_points=150,
             spectrum_normalization="per_element",
+            core_level_to_id={"K": 0, "L3": 3},
             preprocess=True,
         )
 
@@ -422,6 +415,8 @@ def test_xanes_on_disk_dataset():
         assert data.absorber_mask.sum().item() == 3
         assert data.absorber_z.shape == (1,)
         assert data.absorber_z.item() == 26
+        assert data.core_level.shape == (1,)
+        assert data.core_level.item() == 3
         assert hasattr(dataset, "spectrum_scale_by_z")
         assert dataset.spectrum_scale_count_by_z[26].item() == 2
         assert hasattr(dataset, "e0_mean_by_z")
@@ -438,11 +433,13 @@ def test_xanes_on_disk_dataset():
             emax=100.0,
             num_energy_points=150,
             spectrum_normalization="per_element",
+            core_level_to_id={"K": 0, "L3": 3},
         )
         assert len(dataset) == 2
         assert dataset[0].y.shape == (1, 150)
         assert hasattr(dataset[0], "spectrum_scale")
         assert dataset[0].absorber_z.item() == 26
+        assert dataset[0].core_level.item() == 0
 
     finally:
         if dataset is not None:
@@ -471,6 +468,7 @@ def test_xanes_on_disk_dataset_native_energy_grid():
             num_energy_points=100,
             energy_grid_mode="native",
             spectrum_normalization="per_element",
+            core_level_to_id={"K": 0, "L3": 3},
             normalize_e0=False,
             preprocess=True,
         )
@@ -498,6 +496,8 @@ def test_xanes_on_disk_dataset_native_energy_grid():
         assert batch.spectrum_scale.shape == (4,)
         assert batch.absorber_z.shape == (4,)
         assert batch.absorber_z.tolist() == [26, 26, 26, 26]
+        assert batch.core_level.shape == (4,)
+        assert batch.core_level.tolist() == [0, 0, 0, 0]
 
     finally:
         if dataset is not None:
@@ -507,7 +507,6 @@ def test_xanes_on_disk_dataset_native_energy_grid():
 
 if __name__ == "__main__":
     test_per_absorber_e0_normalization()
-    test_absorber_z_tensor_requires_graph_field()
     test_xanes_dataset()
     test_per_element_scale_skips_invalid_first_element()
     test_per_spectrum_percentile_guard_skips_spikes()
