@@ -7,6 +7,9 @@ from .dataset import (
     core_level_tensor,
     align_spectrum_to_grid,
     normalize_per_spectrum_percentile,
+    normalize_pred_e0_target,
+    pred_e0_target_attr,
+    pred_e0_target_tensor,
     spectrum_scale_tensor,
     unscale_spectra,
 )
@@ -23,6 +26,9 @@ __all__ = [
     "CORE_LEVEL_TO_ID",
     "canonical_core_level_label",
     "normalize_per_spectrum_percentile",
+    "normalize_pred_e0_target",
+    "pred_e0_target_attr",
+    "pred_e0_target_tensor",
     "spectrum_scale_tensor",
     "unscale_spectra",
 ]

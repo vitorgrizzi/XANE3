@@ -23,6 +23,8 @@ class ModelConfig:
     emax: float = 50.0
     num_energy_points: int = 150
     spectrum_readout: str = "gaussian"
+    pred_E0: bool = False
+    pred_E0_target: str = "E0"
     readout_moe_num_experts: int = 1
     num_core_levels: int = 0
     core_level_emb_dim: int = 8
@@ -83,6 +85,8 @@ def build_from_configs(model_cfg: ModelConfig, train_cfg: TrainingConfig):
         emax=model_cfg.emax,
         num_energy_points=model_cfg.num_energy_points,
         spectrum_readout=model_cfg.spectrum_readout,
+        pred_E0=model_cfg.pred_E0,
+        pred_E0_target=model_cfg.pred_E0_target,
         readout_moe_num_experts=model_cfg.readout_moe_num_experts,
         num_core_levels=model_cfg.num_core_levels,
         core_level_emb_dim=model_cfg.core_level_emb_dim,

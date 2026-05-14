@@ -31,28 +31,38 @@ class XANES_E3GNN(nn.Module):
                  global_bg=True,
                  spectrum_readout="gaussian",
                  pred_E0=False,
+                 pred_E0_target="E0",
                  readout_moe_num_experts=1,
                  num_core_levels=0,
                  core_level_emb_dim=8,
                  equivariance_backend="e3nn"):
         super().__init__()
+
         spectrum_readout = str(spectrum_readout).lower()
-        valid_readouts = {"gaussian", "direct"}
-        if spectrum_readout not in valid_readouts:
+        if spectrum_readout not in {"gaussian", "direct"}:
             raise ValueError(
-                f"spectrum_readout must be one of {sorted(valid_readouts)}, got {spectrum_readout!r}"
+                f"spectrum_readout must be one of {['gaussian', 'direct']}, got {spectrum_readout!r}"
             )
-        equivariance_backend = str(equivariance_backend).lower()
-        valid_equivariance_backends = {"e3nn", "cueq"}
-        if equivariance_backend not in valid_equivariance_backends:
+
+        self.equivariance_backend = str(equivariance_backend).lower()
+        if self.equivariance_backend not in {"e3nn", "cueq"}:
             raise ValueError(
                 "equivariance_backend must be one of "
-                f"{sorted(valid_equivariance_backends)}, got {equivariance_backend!r}"
+                f"{['cueq', 'e3nn']}, got {self.equivariance_backend!r}"
             )
-        if num_energy_points < 2:
-            raise ValueError("num_energy_points must be at least 2")
+
+        if pred_E0_target.lower() not in {"e0", "energy_origin"}:
+            raise ValueError(
+                "pred_E0_target must be either 'E0' or 'energy_origin', "
+                f"got {pred_E0_target!r}"
+            )
+        self.pred_E0_target = "E0" if pred_E0_target.lower() == "e0" else "energy_origin"
+        self.register_buffer(
+            'pred_E0_target_id',
+            torch.tensor(0 if self.pred_E0_target == "E0" else 1, dtype=torch.long),
+        )
+        
         self.spectrum_readout = spectrum_readout
-        self.equivariance_backend = equivariance_backend
         self.emin = emin
         self.emax = emax
         self.num_energy_points = num_energy_points
@@ -60,8 +70,9 @@ class XANES_E3GNN(nn.Module):
         self.readout_moe_num_experts = int(readout_moe_num_experts)
         self.num_core_levels = int(num_core_levels or 0)
         self.core_level_emb_dim = int(core_level_emb_dim or 0)
-        self.register_buffer('spectrum_scale_by_z', torch.ones(max_z + 1))
-        self.register_buffer('spectrum_scale_count_by_z', torch.zeros(max_z + 1, dtype=torch.long))
+        scale_shape = (max_z + 1, max(1, self.num_core_levels))
+        self.register_buffer('spectrum_scale_by_z_core', torch.ones(scale_shape))
+        self.register_buffer('spectrum_scale_count_by_z_core', torch.zeros(scale_shape, dtype=torch.long))
         
         # Store multiplicities for use in forward()
         self.mul_0 = mul_0
@@ -157,21 +168,18 @@ class XANES_E3GNN(nn.Module):
 
         self.pred_E0 = pred_E0
         if self.pred_E0:
-            # Predict an E0 z-score from a Z-shared readout, which is then rescaled by the
-            # element-specific mean and standard deviation to its physically meaningful
-            # value. Think of this as predicting an E0 score given a chemical environment,
-            # and then converting it to an absolute energy value using the mean and
-            # standard deviation of the element's E0 values in the dataset.
+            # Predict the configured scalar target as a z-score and convert it
+            # back with per-(Z, core-level) statistics stored in the checkpoint.
             e0_readout_dim = readout_dim
             self.e0_readout = nn.Sequential(
                 nn.Linear(e0_readout_dim, e0_readout_dim // 2),
                 nn.SiLU(),
                 nn.Linear(e0_readout_dim // 2, 1)
             )
-            # Per-absorber statistics are updated in train.py and stored in checkpoints.
-            self.register_buffer('e0_mean_by_z', torch.zeros(max_z + 1))
-            self.register_buffer('e0_std_by_z', torch.ones(max_z + 1))
-            self.register_buffer('e0_count_by_z', torch.zeros(max_z + 1, dtype=torch.long))
+            stat_shape = (max_z + 1, max(1, self.num_core_levels))
+            self.register_buffer('e0_mean_by_z_core', torch.zeros(stat_shape))
+            self.register_buffer('e0_std_by_z_core', torch.ones(stat_shape))
+            self.register_buffer('e0_count_by_z_core', torch.zeros(stat_shape, dtype=torch.long))
 
         # Basis
         self.basis = None
@@ -291,7 +299,7 @@ class XANES_E3GNN(nn.Module):
         z_abs = data.absorber_z.to(device=z.device).long().view(-1)
         readout = self.readout_moe(z_readout, z_abs)
         
-        # Predict edge energy offset if requested
+        # Predict the configured absolute-energy scalar if requested.
         e0 = None
         if self.pred_E0:
             # Disconnects the E0 head from the rest of the network

@@ -8,6 +8,7 @@ import argparse
 import ast
 import json
 import os
+from src.data.core_levels import CORE_LEVEL_TO_ID
 from src.data.dataset import build_xanes_dataset
 
 
@@ -18,6 +19,16 @@ def parse_core_level_mapping(value):
         return json.loads(value)
     except json.JSONDecodeError:
         return ast.literal_eval(value)
+
+
+def parse_optional_string(value):
+    if value is None:
+        return None
+    value = str(value).strip()
+    if value.lower() in {"", "none", "null"}:
+        return None
+    return value
+
 
 def main():
     # 1. Setup Parser with defaults
@@ -75,7 +86,27 @@ def main():
     parser.add_argument(
         "--core_level_to_id",
         type=parse_core_level_mapping,
+        default=CORE_LEVEL_TO_ID,
         help='JSON/Python dict mapping core levels to ids, e.g. \'{"K": 0, "L1": 1}\'.',
+    )
+    parser.add_argument(
+        "--core_level",
+        type=parse_optional_string,
+        default=None,
+        help=(
+            "Constant core level to assign to every raw row, e.g. K or L3. "
+            "Use this for single-edge databases without per-row metadata."
+        ),
+    )
+    parser.add_argument(
+        "--core_level_key",
+        type=parse_optional_string,
+        default="core_level",
+        help=(
+            "ASE row metadata key containing per-row core labels when "
+            "row-wise labels should be used. Set to null when using --core_level "
+            "as a constant label."
+        ),
     )
     
     # Filtering
@@ -104,11 +135,13 @@ def main():
     print(f"Backend:      {args.dataset_backend}")
     print(f"R Max:        {args.rmax}")
     print(f"E0 Range:     {args.e0_filter_range}")
-    print(f"Require E0:   {not args.allow_missing_e0_in_grid}")
+    print(f"Require 0 eV in relative grid: {not args.allow_missing_e0_in_grid}")
     print(f"Grid Mode:    {args.energy_grid_mode}")
     print(f"Energy Grid:  {args.emin} to {args.emax} ({args.num_energy_points} pts)")
     print(f"Normalization:{args.spectrum_normalization}")
     print(f"Core levels:  {args.core_level_to_id}")
+    print(f"Core level:   {args.core_level}")
+    print(f"Core key:     {args.core_level_key}")
     if args.spectrum_normalization == "per_spectrum":
         print(f"Spectrum p:   {args.spectrum_percentile:g}")
         print(f"Spectrum max: {args.spectrum_max_after_normalization:g}")
@@ -133,6 +166,8 @@ def main():
         spectrum_percentile=args.spectrum_percentile,
         spectrum_max_after_normalization=args.spectrum_max_after_normalization,
         core_level_to_id=args.core_level_to_id,
+        core_level=args.core_level,
+        core_level_key=args.core_level_key,
         normalize_e0=False,
     )
     

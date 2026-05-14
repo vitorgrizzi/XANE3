@@ -118,7 +118,7 @@ class SpectrumLoss(nn.Module):
                         allow_empty_rows=True,
                     )
 
-        # E0 Loss (L1)
+        # Scalar absolute-energy loss (L1)
         loss_e0 = torch.zeros_like(loss_0)
         if pred_e0 is not None and true_e0 is not None:
             loss_e0 = self.l1(pred_e0, true_e0)

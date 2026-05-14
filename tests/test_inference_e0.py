@@ -35,7 +35,7 @@ def test_resolve_energy_axis_stored_e0():
     energies, e0 = resolve_energy_axis(
         grid,
         {"energy_axis": "absolute", "e0_source": "stored"},
-        row_e0=20.0,
+        row_energy_origin_abs=20.0,
         predicted_e0=10.0,
     )
 
@@ -48,10 +48,10 @@ def test_resolve_energy_axis_stored_requires_row_e0():
         lambda: resolve_energy_axis(
             np.array([-1.0, 0.0, 1.0]),
             {"energy_axis": "absolute", "e0_source": "stored"},
-            row_e0=None,
+            row_energy_origin_abs=None,
             predicted_e0=10.0,
         ),
-        "model.pred_E0=true",
+        "energy_origin_abs",
     )
 
 
@@ -60,7 +60,7 @@ def test_resolve_energy_axis_rejects_unknown_e0_source():
         lambda: resolve_energy_axis(
             np.array([-1.0, 0.0, 1.0]),
             {"energy_axis": "absolute", "e0_source": "bad_source"},
-            row_e0=20.0,
+            row_energy_origin_abs=20.0,
         ),
         "Expected one of 'predicted' or 'stored'",
     )

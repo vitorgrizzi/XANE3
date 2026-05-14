@@ -1,7 +1,8 @@
 """Core-level labels for spectroscopy targets.
 
-The raw MP database calls these absorption ``edge`` labels, but the model uses
-``core_level`` to avoid confusing them with graph edges.
+Processed graph caches store the model-facing ``core_level`` id explicitly.
+Raw ASE databases can either provide per-row core labels through a configured
+metadata key or receive one constant core label during preprocessing.
 """
 
 CORE_LEVEL_TO_ID = {
@@ -10,9 +11,6 @@ CORE_LEVEL_TO_ID = {
     "L2": 2,
     "L3": 3,
 }
-
-CORE_LEVEL_ROW_KEYS = ("core_level", "edge", "absorption_edge")
-
 
 def canonical_core_level_label(value):
     """Normalize common raw core-level strings to stable labels."""
@@ -74,32 +72,21 @@ def core_level_num_classes(mapping):
     return max(mapping.values()) + 1
 
 
-def raw_core_level_from_row(row):
-    """Read the raw core-level label from ASE row metadata or row.data."""
-    for key in CORE_LEVEL_ROW_KEYS:
-        value = row.get(key, None)
-        if value is not None:
-            return value
-
-    row_data = getattr(row, "data", None) or {}
-    for key in CORE_LEVEL_ROW_KEYS:
-        value = row_data.get(key)
-        if value is not None:
-            return value
-
-    raise ValueError(
-        "row is missing core-level metadata; expected one of "
-        f"{', '.join(CORE_LEVEL_ROW_KEYS)}"
-    )
+def raw_core_level_from_row(row, key="core_level"):
+    """Read a raw core-level label from the configured ASE row metadata key."""
+    value = row.get(key, None)
+    if value is None:
+        raise ValueError(f"row is missing required {key!r} core-level metadata")
+    return value
 
 
-def core_level_id_from_row(row, mapping):
+def core_level_id_from_row(row, mapping, key="core_level"):
     """Map a raw row core-level label to its configured integer id."""
     mapping = normalize_core_level_mapping(mapping)
     if mapping is None:
         raise ValueError("core_level_to_id mapping is required")
 
-    raw_label = raw_core_level_from_row(row)
+    raw_label = raw_core_level_from_row(row, key=key)
     return core_level_id_from_label(raw_label, mapping)
 
 

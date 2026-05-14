@@ -11,7 +11,14 @@ import wandb
 from accelerate import Accelerator
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
-from src.data.dataset import align_spectrum_to_grid, absorber_z_tensor, build_xanes_dataset
+from src.data.dataset import (
+    align_spectrum_to_grid,
+    absorber_z_tensor,
+    build_xanes_dataset,
+    core_level_tensor,
+    normalize_pred_e0_target,
+    pred_e0_target_tensor,
+)
 from src.data.core_levels import core_level_num_classes, normalize_core_level_mapping
 from src.visualization import generate_validation_plots
 
@@ -45,12 +52,10 @@ def resolve_core_level_config(model_cfg, preprocess_cfg):
     core_level_to_id = normalize_core_level_mapping(preprocess_cfg["core_level_to_id"])
     num_core_levels = int(model_cfg["num_core_levels"] or 0)
     if core_level_to_id is None:
-        if num_core_levels > 0:
-            raise ValueError(
-                "model.num_core_levels > 0 requires data.preprocessing.core_level_to_id "
-                "so processed graphs and checkpoints can interpret core_level ids."
-            )
-        return None, 0
+        raise ValueError(
+            "data.preprocessing.core_level_to_id is required so processed graphs "
+            "and checkpoints can interpret core_level ids."
+        )
 
     required_classes = core_level_num_classes(core_level_to_id)
     if num_core_levels == 0:
@@ -324,22 +329,30 @@ def e0_mae_ev(model, pred_e0, true_e0, data, accelerator):
         return torch.zeros((), device=accelerator.device)
 
     unwrapped_model = accelerator.unwrap_model(model)
+    target_label = unwrapped_model.pred_E0_target
     z_abs = absorber_z_tensor(data).to(device=pred_e0.device)
-    e0_mean_by_z = unwrapped_model.e0_mean_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
-    e0_std_by_z = unwrapped_model.e0_std_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
-    e0_count_by_z = unwrapped_model.e0_count_by_z.to(device=pred_e0.device)
-    if z_abs.max().item() >= e0_mean_by_z.numel():
-        missing = z_abs[z_abs >= e0_mean_by_z.numel()].detach().cpu().unique().tolist()
-        raise ValueError(f"missing E0 normalization statistics for absorber Z values: {missing}")
-    if torch.any(e0_count_by_z[z_abs] == 0):
-        missing = z_abs[e0_count_by_z[z_abs] == 0].detach().cpu().unique().tolist()
-        raise ValueError(f"missing E0 normalization statistics for absorber Z values: {missing}")
+    core_level = core_level_tensor(data).to(device=pred_e0.device)
+    e0_mean = unwrapped_model.e0_mean_by_z_core.to(device=pred_e0.device, dtype=pred_e0.dtype)
+    e0_std = unwrapped_model.e0_std_by_z_core.to(device=pred_e0.device, dtype=pred_e0.dtype)
+    e0_count = unwrapped_model.e0_count_by_z_core.to(device=pred_e0.device)
+    if torch.any(e0_count[z_abs, core_level] == 0):
+        missing = torch.stack([z_abs, core_level], dim=1)[
+            e0_count[z_abs, core_level] == 0
+        ].detach().cpu().unique(dim=0).tolist()
+        raise ValueError(
+            f"missing {target_label} normalization statistics for Z/core pairs: {missing}"
+        )
 
-    e0_mean = e0_mean_by_z[z_abs].view(-1, 1)
-    e0_std = e0_std_by_z[z_abs].view(-1, 1)
+    e0_mean = e0_mean[z_abs, core_level].view(-1, 1)
+    e0_std = e0_std[z_abs, core_level].view(-1, 1)
     pred_e0_ev = pred_e0 * e0_std + e0_mean
     true_e0_ev = true_e0 * e0_std + e0_mean
     return torch.mean(torch.abs(pred_e0_ev - true_e0_ev))
+
+
+def model_pred_e0_target(model, accelerator):
+    unwrapped_model = accelerator.unwrap_model(model)
+    return normalize_pred_e0_target(unwrapped_model.pred_E0_target)
 
 
 def is_backend_tensor_product_state_key(key):
@@ -360,26 +373,35 @@ def load_model_weights(model, state_dict):
             "checkpoint state dict does not match model architecture; "
             f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
         )
+    expected = 0 if model.pred_E0_target == "E0" else 1
+    actual = int(model.pred_E0_target_id.item())
+    if actual != expected:
+        raise RuntimeError(
+            "checkpoint scalar target does not match model.pred_E0_target: "
+            f"state_id={actual}, config={model.pred_E0_target!r}"
+        )
 
 
 def copy_spectrum_scales_to_model(model, dataset):
-    """Copy per-element spectrum scales from the processed dataset into model buffers."""
-    model.spectrum_scale_by_z.fill_(1.0)
-    model.spectrum_scale_count_by_z.zero_()
-    if not (
-        hasattr(dataset, "spectrum_scale_by_z")
-        and hasattr(dataset, "spectrum_scale_count_by_z")
-    ):
+    """Copy per-(absorber Z, core level) spectrum scales into model buffers."""
+    model.spectrum_scale_by_z_core.fill_(1.0)
+    model.spectrum_scale_count_by_z_core.zero_()
+    if model.spectrum_normalization != "per_element":
         return
 
-    n_stats = dataset.spectrum_scale_by_z.numel()
-    if n_stats > model.spectrum_scale_by_z.numel():
+    stat_shape = dataset.spectrum_scale_by_z_core.shape
+    if (
+        stat_shape[0] > model.spectrum_scale_by_z_core.shape[0]
+        or stat_shape[1] > model.spectrum_scale_by_z_core.shape[1]
+    ):
         raise ValueError(
-            "spectrum scale statistics contain absorber Z values above "
-            f"model.max_z={model.max_z}. Increase model.max_z."
+            "spectrum scale statistics exceed the model table shape. "
+            f"dataset={tuple(stat_shape)}, model={tuple(model.spectrum_scale_by_z_core.shape)}"
         )
-    model.spectrum_scale_by_z[:n_stats].copy_(dataset.spectrum_scale_by_z)
-    model.spectrum_scale_count_by_z[:n_stats].copy_(dataset.spectrum_scale_count_by_z)
+    z_slice = slice(0, stat_shape[0])
+    core_slice = slice(0, stat_shape[1])
+    model.spectrum_scale_by_z_core[z_slice, core_slice].copy_(dataset.spectrum_scale_by_z_core)
+    model.spectrum_scale_count_by_z_core[z_slice, core_slice].copy_(dataset.spectrum_scale_count_by_z_core)
 
 
 def validate(model, loader, criterion, device, energy_grid, accelerator, data_config):
@@ -405,7 +427,7 @@ def validate(model, loader, criterion, device, energy_grid, accelerator, data_co
                 accelerator,
                 energy_grid_mode=energy_grid_mode,
             )
-            true_e0 = data.E0.view(-1, 1)
+            true_e0 = pred_e0_target_tensor(data, model_pred_e0_target(model, accelerator))
             loss, mse, grad_loss, lap_loss, e0_loss = criterion(
                 spectra_pred,
                 target_y,
@@ -436,8 +458,8 @@ def format_metric_line(label, metrics):
     loss, mse, grad, lap, e0, e0_mae_ev_value = metrics
     return (
         f"{label}: loss={loss:.6f}, mse={mse:.6f}, "
-        f"grad={grad:.6f}, lap={lap:.6f}, e0_loss={e0:.6f}, "
-        f"e0_mae_ev={e0_mae_ev_value:.4f}"
+        f"grad={grad:.6f}, lap={lap:.6f}, scalar_loss={e0:.6f}, "
+        f"scalar_mae_ev={e0_mae_ev_value:.4f}"
     )
 
 
@@ -623,7 +645,10 @@ def train_epoch(
             accelerator,
             energy_grid_mode=energy_grid_mode,
         )
-        true_e0 = batch_data.E0.view(-1, 1)
+        true_e0 = pred_e0_target_tensor(
+            batch_data,
+            model_pred_e0_target(model, accelerator),
+        )
         loss, mse, grad_loss, lap_loss, e0_loss = criterion(
             spectra_pred,
             target_y,
@@ -804,11 +829,12 @@ def run_training(
                 f.write(f"Train Graphs: {config.get('train_size', 'unknown')}\n")
                 f.write(f"Validation Graphs: {config.get('val_size', 'unknown')}\n")
                 f.write(f"Final Validation Graphs: {config.get('final_val_size', 0)}\n")
+                f.write(f"Scalar Target: {config.get('pred_E0_target', 'E0')}\n")
                 f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
-                f.write("E0 Loss columns are lambda_e0-weighted per-absorber normalized L1; E0 MAE eV columns are unnormalized absolute errors.\n")
+                f.write("Scalar loss columns are lambda_e0-weighted per-(Z, core-level) normalized L1; scalar MAE eV columns are unnormalized absolute errors.\n")
                 f.write("-" * 40 + "\n")
-                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0 Loss':<12} {'V E0 Loss':<12} {'T E0 MAE (eV)':<13} {'V E0 MAE (eV)':<13} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T Scalar Loss':<13} {'V Scalar Loss':<13} {'T Scalar MAE':<13} {'V Scalar MAE':<13} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
                 f.write("-" * 214 + "\n")
         elif log_path and start_epoch > 0:
             with open(log_path, 'a') as f:
@@ -1023,6 +1049,7 @@ def main(cfg: DictConfig):
     # 3. Data Loading
     preprocess_cfg = cfg.data.get('preprocessing', {})
     core_level_to_id, num_core_levels = resolve_core_level_config(cfg.model, preprocess_cfg)
+    pred_E0_target = normalize_pred_e0_target(cfg.model.get("pred_E0_target", "E0"))
     db_path = (
         resolve_data_path(preprocess_cfg.get('db_path'), root_path)
         if preprocess_cfg.get('db_path')
@@ -1060,7 +1087,10 @@ def main(cfg: DictConfig):
         "spectrum_percentile": preprocess_cfg.get('spectrum_percentile', 99.0),
         "spectrum_max_after_normalization": preprocess_cfg.get('spectrum_max_after_normalization', 2.0),
         "core_level_to_id": core_level_to_id,
+        "core_level": preprocess_cfg.get("core_level", None),
+        "core_level_key": preprocess_cfg.get("core_level_key", "core_level"),
         "normalize_e0": cfg.model.get('pred_E0', False),
+        "pred_E0_target": pred_E0_target,
     }
     if processed_file_name is not None:
         dataset_kwargs["processed_file_name"] = processed_file_name
@@ -1129,27 +1159,34 @@ def main(cfg: DictConfig):
         global_bg=cfg.model.get('global_bg', True),
         spectrum_readout=cfg.model.get('spectrum_readout', 'gaussian'),
         pred_E0=cfg.model.get('pred_E0', False),
+        pred_E0_target=pred_E0_target,
         readout_moe_num_experts=cfg.model.get('readout_moe_num_experts', 1),
         num_core_levels=num_core_levels,
         core_level_emb_dim=cfg.model.core_level_emb_dim,
         equivariance_backend=cfg.model.get('equivariance_backend', 'e3nn'),
     ).to(device)
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
+    model.pred_E0_target = pred_E0_target
     copy_spectrum_scales_to_model(model, dataset)
     
     if cfg.model.get('pred_E0', False):
-        n_stats = dataset.e0_mean_by_z.numel()
-        if n_stats > model.e0_mean_by_z.numel():
+        stat_shape = dataset.e0_mean_by_z_core.shape
+        if (
+            stat_shape[0] > model.e0_mean_by_z_core.shape[0]
+            or stat_shape[1] > model.e0_mean_by_z_core.shape[1]
+        ):
             raise ValueError(
-                "E0 normalization statistics contain absorber Z values above "
-                f"model.max_z={cfg.model.max_z}. Increase model.max_z."
+                "scalar-target normalization statistics exceed the model table shape. "
+                f"dataset={tuple(stat_shape)}, model={tuple(model.e0_mean_by_z_core.shape)}"
             )
-        model.e0_mean_by_z.zero_()
-        model.e0_std_by_z.fill_(1.0)
-        model.e0_count_by_z.zero_()
-        model.e0_mean_by_z[:n_stats].copy_(dataset.e0_mean_by_z)
-        model.e0_std_by_z[:n_stats].copy_(dataset.e0_std_by_z)
-        model.e0_count_by_z[:n_stats].copy_(dataset.e0_count_by_z)
+        z_slice = slice(0, stat_shape[0])
+        core_slice = slice(0, stat_shape[1])
+        model.e0_mean_by_z_core.zero_()
+        model.e0_std_by_z_core.fill_(1.0)
+        model.e0_count_by_z_core.zero_()
+        model.e0_mean_by_z_core[z_slice, core_slice].copy_(dataset.e0_mean_by_z_core)
+        model.e0_std_by_z_core[z_slice, core_slice].copy_(dataset.e0_std_by_z_core)
+        model.e0_count_by_z_core[z_slice, core_slice].copy_(dataset.e0_count_by_z_core)
 
     
     # Optimization & Criterion parameters
@@ -1201,6 +1238,7 @@ def main(cfg: DictConfig):
         'fade_steps': cfg.training.get('fade_steps'),
         'mixed_precision': mixed_precision,
         'allow_tf32': allow_tf32,
+        'pred_E0_target': pred_E0_target,
         'train_size': len(train_dataset),
         'val_size': len(val_dataset),
         'final_val_size': len(final_val_dataset) if final_val_dataset is not None else 0,
@@ -1208,9 +1246,11 @@ def main(cfg: DictConfig):
     
     model_config = OmegaConf.to_container(cfg.model, resolve=True)
     model_config["num_core_levels"] = num_core_levels
+    model_config["pred_E0_target"] = pred_E0_target
     data_config = OmegaConf.to_container(cfg.data, resolve=True)
-    if core_level_to_id is not None:
-        data_config["preprocessing"]["core_level_to_id"] = core_level_to_id
+    data_config["preprocessing"]["core_level_to_id"] = core_level_to_id
+    data_config["preprocessing"]["core_level"] = preprocess_cfg.get("core_level", None)
+    data_config["preprocessing"]["core_level_key"] = preprocess_cfg.get("core_level_key", "core_level")
 
     # Run Training
     run_training(

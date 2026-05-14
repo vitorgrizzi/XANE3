@@ -2,6 +2,7 @@
 
 Example:
     python src/data/scan_core_levels.py --db_path /path/to/mp_xanes_data.db
+    python src/data/scan_core_levels.py --db_path /path/to/legacy.db --core_level_key edge
 """
 
 import argparse
@@ -16,7 +17,7 @@ from src.data.core_levels import (
 )
 
 
-def scan_core_levels(db_path):
+def scan_core_levels(db_path, core_level_key="core_level"):
     raw_counts = Counter()
     canonical_counts = Counter()
     raw_by_canonical = defaultdict(Counter)
@@ -26,7 +27,7 @@ def scan_core_levels(db_path):
         n_rows = db.count()
         for row in db.select():
             try:
-                raw = raw_core_level_from_row(row)
+                raw = raw_core_level_from_row(row, key=core_level_key)
                 canonical = canonical_core_level_label(raw)
             except ValueError:
                 missing += 1
@@ -38,11 +39,15 @@ def scan_core_levels(db_path):
     return n_rows, raw_counts, canonical_counts, raw_by_canonical, missing
 
 
-def print_report(db_path):
-    n_rows, raw_counts, canonical_counts, raw_by_canonical, missing = scan_core_levels(db_path)
+def print_report(db_path, core_level_key="core_level"):
+    n_rows, raw_counts, canonical_counts, raw_by_canonical, missing = scan_core_levels(
+        db_path,
+        core_level_key=core_level_key,
+    )
 
     print(f"Rows scanned: {n_rows}")
-    print(f"Rows missing core-level metadata: {missing}")
+    print(f"Core-level metadata key: {core_level_key}")
+    print(f"Rows missing core-level metadata under that key: {missing}")
     print()
     print("Canonical core levels:")
     for label, count in sorted(canonical_counts.items()):
@@ -66,8 +71,13 @@ def print_report(db_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db_path", "--db", required=True, help="Path to an ASE SQLite database")
+    parser.add_argument(
+        "--core_level_key",
+        default="core_level",
+        help="ASE row metadata key containing per-row core labels, e.g. core_level or edge.",
+    )
     args = parser.parse_args()
-    print_report(args.db_path)
+    print_report(args.db_path, core_level_key=args.core_level_key)
 
 
 if __name__ == "__main__":

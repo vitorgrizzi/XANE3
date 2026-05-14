@@ -18,7 +18,8 @@ model:
   readout_moe_num_experts: 4 # number of absorber-Z-routed readout experts; 1 is a single shared readout MLP
   num_core_levels: 4 # size of the spectroscopy core-level embedding table, e.g. K/L1/L2/L3
   core_level_emb_dim: 8 # learned core-level token width; projected to node scalars and concatenated to z_readout
-  pred_E0: true # whether to predict absolute edge energy
+  pred_E0: true # whether to predict an absolute energy scalar for absolute-axis reconstruction
+  pred_E0_target: "energy_origin" # "E0" requires physical E0 for every graph; "energy_origin" uses energy_origin_abs/emin
   emin: -5.0 # minimum relative energy, -30 for inhouse FDMNES data; MP XAS windows are often short
   emax: 45.0 # maximum relative energy, 100 for inhouse FDMNES data; choose from DB audit coverage
   num_energy_points: 180 # number of energy points, must match the processed cache suffix (e.g. e180)
@@ -32,7 +33,7 @@ training:
   weight_decay: 0.01 # weight decay
   lambda_grad: 11.0 # gradient regularization strength
   lambda_lap: 8.0 # laplacian (2nd derivative) regularization strength
-  lambda_e0: 0.01 # regularization factor for the E0 L1 loss
+  lambda_e0: 0.01 # regularization factor for the selected absolute-energy scalar L1 loss
   use_loss_annealing: true # gradually turn on laplacian/derivative losses
   warmup_epochs: 20 # number of epochs to train with pure MSE loss when training by epochs
   fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties when training by epochs
@@ -72,12 +73,14 @@ data:
       L1: 1
       L2: 2
       L3: 3
+    core_level: null # constant label for single-edge raw DBs; set core_level_key null when using this
+    core_level_key: "core_level" # row metadata key for mixed-edge raw DBs; set null when using core_level
     e0_filter_range: null # [min_e0, max_e0] range to filter the dataset; null keeps all edges
     require_e0_in_grid: true # skip spectra whose relative-energy grid does not include 0 eV
 
 inference:
   energy_axis: "absolute" # "relative" or "absolute"
-  e0_source: "predicted" # "predicted" by default; use "stored" for samples with trusted E0 values
+  e0_source: "predicted" # "predicted" by default; use "stored" for row energy_origin_abs values
   batch_size: 24 # validation batch size per process; null falls back to training.batch_size
   num_workers: 4 # validation DataLoader workers per process; null falls back to data.num_workers
 

@@ -21,6 +21,7 @@ from src.data import (
     XANESDataset,
     absorber_z_tensor,
     atoms_to_graph,
+    core_level_tensor,
     normalize_per_spectrum_percentile,
     unscale_spectra,
 )
@@ -47,6 +48,8 @@ PREPROCESSING_DATA_KEYS = (
     "e0_filter_range",
     "require_e0_in_grid",
     "core_level_to_id",
+    "core_level",
+    "core_level_key",
 )
 
 
@@ -87,6 +90,13 @@ def load_model_weights(model, state_dict):
         raise RuntimeError(
             "checkpoint state dict does not match model architecture; "
             f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+        )
+    expected = 0 if model.pred_E0_target == "E0" else 1
+    actual = int(model.pred_E0_target_id.item())
+    if actual != expected:
+        raise RuntimeError(
+            "checkpoint scalar target does not match model.pred_E0_target: "
+            f"state_id={actual}, config={model.pred_E0_target!r}"
         )
 
 
@@ -132,6 +142,7 @@ def load_model(checkpoint_path, device):
         global_bg=model_config['global_bg'],
         spectrum_readout=model_config['spectrum_readout'],
         pred_E0=model_config['pred_E0'],
+        pred_E0_target=model_config['pred_E0_target'],
         readout_moe_num_experts=model_config['readout_moe_num_experts'],
         num_core_levels=model_config['num_core_levels'],
         core_level_emb_dim=model_config['core_level_emb_dim'],
@@ -140,6 +151,8 @@ def load_model(checkpoint_path, device):
     
     load_model_weights(model, state_dict)
     model.core_level_to_id = normalize_core_level_mapping(data_config["core_level_to_id"])
+    model.core_level = data_config.get("core_level", None)
+    model.core_level_key = data_config.get("core_level_key", "core_level")
     model.spectrum_normalization = spectrum_normalization
     model.data_config = data_config
     model.inference_config = inference_config
@@ -150,25 +163,30 @@ def load_model(checkpoint_path, device):
 
 
 def unnormalize_predicted_e0(model, e0_pred, data):
-    """Convert a normalized predicted E0 tensor to eV when the model predicts E0."""
+    """Convert a normalized predicted scalar target tensor back to eV."""
     if e0_pred is None:
         return None
 
+    target_label = model.pred_E0_target
     z_abs = int(absorber_z_tensor(data).item())
-    if z_abs >= model.e0_mean_by_z.numel() or model.e0_count_by_z[z_abs].item() == 0:
-        raise ValueError(f"missing E0 normalization statistics for absorber Z={z_abs}")
-    mean = model.e0_mean_by_z[z_abs].item()
-    std = model.e0_std_by_z[z_abs].item()
+    core_level = int(core_level_tensor(data).item())
+    if model.e0_count_by_z_core[z_abs, core_level].item() == 0:
+        raise ValueError(
+            f"missing {target_label} normalization statistics for "
+            f"absorber Z={z_abs}, core_level={core_level}"
+        )
+    mean = model.e0_mean_by_z_core[z_abs, core_level].item()
+    std = model.e0_std_by_z_core[z_abs, core_level].item()
     return (e0_pred.item() * std) + mean
 
 
 def resolve_energy_axis(
     energy_grid,
     inference_config,
-    row_e0=None,
+    row_energy_origin_abs=None,
     predicted_e0=None,
 ):
-    """Return the requested plotting/saving energy axis and the E0 value used."""
+    """Return the requested plotting/saving energy axis and absolute origin used."""
     cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
     e0_source = inference_e0_source(cfg)
     if cfg.get("energy_axis") != "absolute":
@@ -179,19 +197,22 @@ def resolve_energy_axis(
             return energy_grid + predicted_e0, predicted_e0
         raise ValueError(
             "inference requested e0_source='predicted', but the checkpoint does "
-            "not provide predicted E0. Train with model.pred_E0=true, use "
+            "not provide a predicted absolute-energy scalar. Train with "
+            "model.pred_E0=true, use "
             "energy_axis='relative', or use e0_source='stored' for DB rows that "
-            "carry trustworthy E0 metadata."
+            "carry energy_origin_abs metadata."
         )
 
-    if row_e0 is not None:
-        row_e0 = float(row_e0)
-        return energy_grid + row_e0, row_e0
+    if row_energy_origin_abs is not None:
+        row_energy_origin_abs = float(row_energy_origin_abs)
+        if not np.isfinite(row_energy_origin_abs):
+            raise ValueError("stored energy_origin_abs must be finite for absolute-axis inference")
+        return energy_grid + row_energy_origin_abs, row_energy_origin_abs
 
     raise ValueError(
         "inference requested e0_source='stored', but this sample does not carry "
-        "stored E0 metadata. Use e0_source='predicted' with a checkpoint trained "
-        "with model.pred_E0=true, or set energy_axis='relative'."
+        "stored energy_origin_abs metadata. Use e0_source='predicted' with a "
+        "checkpoint trained with model.pred_E0=true, or set energy_axis='relative'."
     )
 
 
@@ -201,10 +222,10 @@ def resolve_structure_energy_axis(
     predicted_e0=None,
 ):
     """
-    Resolve the energy axis for standalone structures that have no stored row E0.
+    Resolve the energy axis for standalone structures that have no stored row origin.
 
-    Standalone structures do not carry stored E0 metadata, so absolute-axis
-    inference requires a checkpoint with a predicted E0 head.
+    Standalone structures do not carry stored energy-origin metadata, so
+    absolute-axis inference requires a checkpoint with a predicted scalar head.
     """
     energies, e0 = resolve_energy_axis(
         energy_grid,
@@ -533,7 +554,7 @@ def main():
                 predicted_e0=e0_pred,
             )
             if e0_plot is not None:
-                title = f"Predicted XANES (E0 {e0_plot_source}: {e0_plot:.2f} eV): {os.path.basename(args.structure)}"
+                title = f"Predicted XANES (energy origin {e0_plot_source}: {e0_plot:.2f} eV): {os.path.basename(args.structure)}"
             else:
                 title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
                 
@@ -575,10 +596,17 @@ def main():
                     )
                     core_level_id = None
                     if model.num_core_levels > 0:
-                        core_level_id = core_level_id_from_row(
-                            row,
-                            model.core_level_to_id,
-                        )
+                        if model.core_level is not None:
+                            core_level_id = core_level_id_from_label(
+                                model.core_level,
+                                model.core_level_to_id,
+                            )
+                        else:
+                            core_level_id = core_level_id_from_row(
+                                row,
+                                model.core_level_to_id,
+                                key=model.core_level_key,
+                            )
 
                     energies, intensities, e0_pred = predict(
                         model,
@@ -589,20 +617,25 @@ def main():
                         energy_grid=prediction_grid,
                         core_level_id=core_level_id,
                     )
-                    row_e0 = row.get('E0', None)
+                    row_energy_origin_abs = row.get('energy_origin_abs')
                     energies_plot, e0_plot = resolve_energy_axis(
                         energies,
                         inference_config,
-                        row_e0=row_e0,
+                        row_energy_origin_abs=row_energy_origin_abs,
                         predicted_e0=e0_pred,
                     )
                     if e0_pred is not None:
-                        res_dict['E0_pred'] = e0_pred
+                        pred_key = (
+                            "E0_pred"
+                            if model.pred_E0_target == "E0"
+                            else "energy_origin_abs_pred"
+                        )
+                        res_dict[pred_key] = e0_pred
                     if e0_plot is not None:
                         e0_plot_source = e0_label(inference_config)
-                        title = f"Predicted XANES (E0 {e0_plot_source}: {e0_plot:.2f} eV): DB ID {row.id}"
-                        res_dict['E0'] = e0_plot
-                        res_dict['E0_source'] = e0_plot_source
+                        title = f"Predicted XANES (energy origin {e0_plot_source}: {e0_plot:.2f} eV): DB ID {row.id}"
+                        res_dict['energy_origin_abs'] = e0_plot
+                        res_dict['energy_origin_source'] = e0_plot_source
                     else:
                         title = f"Predicted XANES Spectrum: DB ID {row.id}"
                         

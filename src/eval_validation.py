@@ -112,7 +112,10 @@ def main():
         spectrum_percentile=data_config.get('spectrum_percentile', 99.0),
         spectrum_max_after_normalization=data_config.get('spectrum_max_after_normalization', 2.0),
         core_level_to_id=data_config['core_level_to_id'],
+        core_level=data_config.get('core_level', None),
+        core_level_key=data_config.get('core_level_key', 'core_level'),
         normalize_e0=model_config['pred_E0'],
+        pred_E0_target=model_config['pred_E0_target'],
     )
     if processed_file_name is not None:
         dataset_kwargs["processed_file_name"] = processed_file_name
