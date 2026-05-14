@@ -24,7 +24,7 @@ class ModelConfig:
     num_energy_points: int = 150
     spectrum_readout: str = "gaussian"
     pred_E0: bool = False
-    pred_E0_target: str = "E0"
+    pred_E0_target: str = "energy_origin"
     readout_moe_num_experts: int = 1
     num_core_levels: int = 0
     core_level_emb_dim: int = 8
@@ -100,7 +100,7 @@ def build_from_configs(model_cfg: ModelConfig, train_cfg: TrainingConfig):
         normalize_derivative_losses=train_cfg.normalize_derivative_losses,
         derivative_reference_de=train_cfg.derivative_reference_de,
     )
-    energy_grid = torch.linspace(model_cfg.emin, model_cfg.emax, model_cfg.num_energy_points)
+    energy_grid = torch.linspace(model.emin, model.emax, model_cfg.num_energy_points)
 
     config = {
         'lr': train_cfg.lr,

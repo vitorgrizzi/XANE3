@@ -233,8 +233,10 @@ def extract_absolute_relative_mu_table(arr, *, allow_short=False):
 
     e0_values = abs_e - rel_e
     e0_val = float(np.nanmedian(e0_values))
-    x_arr, y_arr = clean_spectrum_arrays(rel_e, mu)
-    return np.column_stack([x_arr, y_arr]), e0_val, e0_val
+    energy_origin_abs = float(np.nanmin(abs_e))
+    energy = abs_e - energy_origin_abs
+    x_arr, y_arr = clean_spectrum_arrays(energy, mu)
+    return np.column_stack([x_arr, y_arr]), e0_val, energy_origin_abs
 
 
 def median_energy_for_block(block):

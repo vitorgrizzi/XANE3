@@ -78,11 +78,16 @@ Training data is an ASE SQLite database. Each database row should contain:
 - An unnormalized XANES array stored in `row.data["xanes"]` with shape `(N, 2)`, where column 0 is energy and column 1 is intensity.
 - Searchable metadata such as `source`, `absorber_z`, spectroscopic `edge` / `core_level`, `n_atoms`, always-present `energy_origin_abs`, and optional physical `E0`.
 
-`XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `absorber_z`, `core_level`, `y`, `energy_origin_abs`, and `E0`. With `energy_grid_mode: "fixed"`, spectra are interpolated onto the configured relative-energy grid and rows that do not cover that grid are skipped. With `energy_grid_mode: "native"`, each row keeps its own min/max energy bounds as `data.energy`; rows that do not already have `num_energy_points` samples are resampled within their own bounds, so rows do not need to share the same min/max energy.
+Older ASE DBs, processed graph caches, and checkpoints from before the current
+`energy_origin_abs` / `core_level` / `energy_support_count_by_z_core` schema are
+not supported. Regenerate the DB, processed cache, and model checkpoint when
+the schema changes.
 
-`energy_origin_abs` is stored in raw absolute eV for every processed graph and is the scalar added back to the relative spectrum grid for absolute-axis reconstruction. `E0` is the physical/reference edge energy and is finite only when the source provides it. When `model.pred_E0: true`, `model.pred_E0_target` chooses the learned scalar: `"E0"` requires finite `data.E0` for every graph, while `"energy_origin"` uses `data.energy_origin_abs` and works for absolute-only L-edge rows. The checkpoint stores the selected target kind plus the `(Z, core_level)` mean/std table needed to convert predictions back to eV.
+`XANESDataset` and `XANESOnDiskDataset` normalize the spectrum during graph processing and convert each database row into one PyG `Data` graph with `z`, `pos`, `cell`, `edge_index`, `edge_shift`, `absorber_mask`, `absorber_z`, `core_level`, `y`, `energy_origin_abs`, and `E0`. `model.pred_E0_target` defines the spectrum coordinate system: `"E0"` uses `absolute_energy - E0`, while `"energy_origin"` uses `absolute_energy - energy_origin_abs`. With `energy_grid_mode: "fixed"`, spectra are interpolated onto the configured active grid and rows that do not cover that grid are skipped. With `energy_grid_mode: "native"`, each row keeps its own min/max energy bounds as `data.energy`; rows that do not already have `num_energy_points` samples are resampled within their own bounds, so rows do not need to share the same min/max energy.
 
-By default preprocessing also skips rows whose relative-energy grid does not include `0 eV`, since those spectra do not contain the stored energy origin after shifting.
+`energy_origin_abs` is stored in raw absolute eV for every processed graph and is the first/minimum absolute energy point used as the local zero. `E0` is the physical/reference edge energy and is finite only when the source provides it. When `model.pred_E0: true`, `model.pred_E0_target` chooses the learned scalar: `"E0"` requires finite `data.E0` for every graph, while `"energy_origin"` uses `data.energy_origin_abs` and works for absolute-only L-edge rows. The checkpoint stores the selected target kind plus the `(Z, core_level)` mean/std table needed to convert predictions back to eV. It also stores a training-split energy-support count table with shape `(Z, core_level, energy_bin)`, used by native-grid inference to mask bins that were never supervised for that absorber/core pair.
+
+By default preprocessing also skips rows whose active spectrum grid does not include `0 eV`.
 
 Spectrum normalization is configurable:
 
@@ -123,7 +128,7 @@ The MP assembly script writes the same ASE DB structure used by the FDMNES path.
 python src/data/assemble_mp_dataset.py --api_key YOUR_MP_API_KEY --output_path /path/to/output_dir --db_name mp_xanes_data.db --edge K --spectrum_type XANES
 ```
 
-For the full Figshare archive from the MP paper, read the local JSON/TGZ directly instead of using the API. This is the preferred path for the published database because the K-edge JSON already contains `mp_id`, `xas_id`, `structure`, `edge`, `absorbing_atom`, and the full `(100, 6)` spectrum table. The script stores column 1 as the native relative-energy grid, column 3 as the absorption target, and both `E0` and `energy_origin_abs` as `median(absolute_energy - relative_energy)`. The L-edge release JSON uses `mp-id`/`name` metadata and stores each L2 or L3 record as absolute energy plus intensity. For those two-row records, the assembler subtracts the minimum sampled absolute energy and stores that value as `energy_origin_abs`; no physical `E0` is written for those rows. For local JSON archives with per-row edge labels, `--edge all` reads each row's own `edge` value. The ASE DB row also stores required `core_level`, display `edge`, `absorbing_element`, `absorbing_atom`, and atom tags marking the absorber site or sites:
+For the full Figshare archive from the MP paper, read the local JSON/TGZ directly instead of using the API. This is the preferred path for the published database because the K-edge JSON already contains `mp_id`, `xas_id`, `structure`, `edge`, `absorbing_atom`, and the full `(100, 6)` spectrum table. The script stores column 3 as the absorption target and shifts every spectrum onto a local zero-based energy grid by subtracting the minimum sampled absolute energy. That minimum absolute energy is written as `energy_origin_abs`. For K-edge rows, physical `E0` is also written as `median(absolute_energy - FEFF_relative_energy)`, so `E0` and `energy_origin_abs` are separate unless the first sampled grid point is exactly the edge. The L-edge release JSON uses `mp-id`/`name` metadata and stores each L2 or L3 record as absolute energy plus intensity. For those two-row records, the same local-origin convention is used and no physical `E0` is written. For local JSON archives with per-row edge labels, `--edge all` reads each row's own `edge` value. The ASE DB row also stores required `core_level`, display `edge`, `absorbing_element`, `absorbing_atom`, and atom tags marking the absorber site or sites:
 
 ```bash
 python src/data/assemble_mp_dataset.py --input_json /path/to/xas.json.tgz --output_path /path/to/output_dir --db_name mp_xanes_data.db --edge K --spectrum_type XANES
@@ -139,14 +144,14 @@ Useful options:
 - `--chunk_size 1000` controls MP API pagination size.
 - If `absorbing_index` is absent in the MP record, all atoms with the absorbing element are tagged. This keeps averaged MP spectra as multi-absorber training examples.
 
-For local Figshare records, the native relative-energy column is used directly when present. Absolute-only L-edge rows are shifted onto a local relative grid by subtracting `energy_origin_abs`, which lets them train with `model.pred_E0_target: "energy_origin"` even though physical `E0` is unavailable.
+For local Figshare records, the stored DB spectrum energy is always `absolute_energy - energy_origin_abs`, so mixed K/L training can learn spectra on a common local `[0, span]` grid. `model.pred_E0_target: "energy_origin"` predicts that local absolute offset; `model.pred_E0_target: "E0"` predicts the physical edge and requires finite `E0` on every row.
 
 ## Preprocess Graphs
 
 Training can build the PyG cache automatically, but explicit preprocessing is recommended before large distributed runs. The default backend is PyG `OnDiskDataset`, which stores the processed graphs in a SQLite cache instead of loading the whole graph dataset into CPU memory:
 
 ```bash
-python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root /path/to/graph_cache_root --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 180 --energy_grid_mode native --spectrum_normalization per_element --core_level_to_id '{"K": 0, "L1": 1, "L2": 2, "L3": 3}' --preprocess
+python src/data/preprocess.py --db_path /path/to/mp_xanes_data.db --root /path/to/graph_cache_root --dataset_backend on_disk --rmax 5.0 --emin -5.0 --emax 45.0 --num_energy_points 180 --energy_grid_mode native --spectrum_normalization per_element --pred_E0_target energy_origin --core_level_to_id '{"K": 0, "L1": 1, "L2": 2, "L3": 3}' --preprocess
 ```
 
 Core labels come from exactly one source. Use `core_level_key` for row-wise
@@ -168,13 +173,19 @@ preprocessing at that key:
 python src/data/preprocess.py --db_path /path/to/mixed_edges.db --root /path/to/graph_cache_root --core_level_key edge --preprocess
 ```
 
-The cache is written under `<root>/processed/`. In native-grid preprocessing,
-`emin` and `emax` are not used to filter the dataset or define the stored row
-grid; each row keeps its own energy bounds in `data.energy`. They are still
-included in the cache filename because they define the global model grid used
-during native-grid training and validation. During native-grid training, the
-model is evaluated on the configured global `model.emin` to `model.emax` grid
-and row targets are masked outside their stored support.
+The cache is written under `<root>/processed/`. When `model.pred_E0_target` is
+`"energy_origin"`, the effective spectrum grid is `[0, emax - emin]`; the
+absolute values of `emin` and `emax` only define the span. When the target is
+`"E0"`, the grid is the usual E0-relative `[emin, emax]`. In native-grid
+preprocessing, the effective `emin` and `emax` do not filter the dataset or
+define each stored row grid; each row keeps its own energy bounds in
+`data.energy`. They are still included in the cache filename because they
+define the global model grid used during native-grid training and validation.
+During native-grid training, the model is evaluated on that global grid and row
+targets are masked outside their stored support. The trainer also counts support
+on that same global grid using only the training split, not validation or the
+full raw database. Those counts are saved in the checkpoint as
+`energy_support_count_by_z_core`.
 
 To train across multiple spectroscopic core levels, first inspect the raw ASE DB:
 
@@ -204,7 +215,7 @@ model:
 
 data:
   root: "/path/to/graph_cache_root"
-  dataset_path: "processed/data_rmax5.0_native_emin-5.0_emax45.0_e180_per_element_e0in_corelevel.db"
+  dataset_path: "processed/data_rmax5.0_native_emin0.0_emax50.0_e180_per_element_e0in_targetorigin_corelevel.db"
   preprocessing:
     enabled: false
     backend: "on_disk"
@@ -264,7 +275,7 @@ For large-dataset tuning, create fixed train/validation index splits from the
 processed on-disk cache instead of copying graph data:
 
 ```bash
-python src/data/make_splits.py --cache-db /path/to/processed/data_rmax5.0_native_emin-5.0_emax45.0_e180_per_element_e0in_corelevel.db --small-train-size 50000 --medium-train-size 150000 --val-tune-size 40000 --val-final-size 40000
+python src/data/make_splits.py --cache-db /path/to/processed/data_rmax5.0_native_emin0.0_emax50.0_e180_per_element_e0in_targetorigin_corelevel.db --small-train-size 50000 --medium-train-size 150000 --val-tune-size 40000 --val-final-size 40000
 ```
 
 The split builder stratifies by absorber-element/core-level label, atom-count quantile, and absolute-origin
@@ -282,10 +293,10 @@ model:
 
 data:
   root: "/path/to/graph_cache_root"
-  dataset_path: "processed/data_rmax5.0_native_emin-5.0_emax45.0_e180_per_element_e0in_corelevel.db"
-  train_indices_path: "processed/splits/data_rmax5.0_native_emin-5.0_emax45.0_e180_per_element_e0in_corelevel_seed42/train_all.txt"
-  val_indices_path: "processed/splits/data_rmax5.0_native_emin-5.0_emax45.0_e180_per_element_e0in_corelevel_seed42/val_tune.txt"
-  final_val_indices_path: "processed/splits/data_rmax5.0_native_emin-5.0_emax45.0_e180_per_element_e0in_corelevel_seed42/val_final.txt"
+  dataset_path: "processed/data_rmax5.0_native_emin0.0_emax50.0_e180_per_element_e0in_targetorigin_corelevel.db"
+  train_indices_path: "processed/splits/data_rmax5.0_native_emin0.0_emax50.0_e180_per_element_e0in_targetorigin_corelevel_seed42/train_all.txt"
+  val_indices_path: "processed/splits/data_rmax5.0_native_emin0.0_emax50.0_e180_per_element_e0in_targetorigin_corelevel_seed42/val_tune.txt"
+  final_val_indices_path: "processed/splits/data_rmax5.0_native_emin0.0_emax50.0_e180_per_element_e0in_targetorigin_corelevel_seed42/val_final.txt"
 ```
 
 `val_indices_path` is evaluated after every epoch and written to
@@ -417,8 +428,8 @@ Notes:
 - `training.batch_size` is per process/GPU. With four GPUs and `batch_size: 12`, each optimizer update sees a global batch of 48 graphs after all ranks finish their local batch.
 - `inference.batch_size` controls the validation loaders used after each epoch and for the final validation set. It falls back to `training.batch_size` when null.
 - `inference.num_workers` controls validation DataLoader workers per process. It falls back to `data.num_workers` when null.
-- With `data.preprocessing.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared relative-energy grid used for training.
-- With `data.preprocessing.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while `model.emin`, `model.emax`, and `model.num_energy_points` define the global prediction grid used during training and validation.
+- With `data.preprocessing.energy_grid_mode: "fixed"`, `model.emin`, `model.emax`, and `model.num_energy_points` define the shared active spectrum grid used for training.
+- With `data.preprocessing.energy_grid_mode: "native"`, `model.num_energy_points` defines each row's processed length, while the effective model grid defines the global prediction grid used during training and validation. For `pred_E0_target: "energy_origin"`, that effective grid is `[0, model.emax - model.emin]`.
 - `model.spectrum_readout: "gaussian"` predicts basis coefficients and evaluates them on the active prediction grid. `model.spectrum_readout: "direct"` predicts one intensity per processed energy bin; derivative losses use the same active prediction grid.
 - With `energy_grid_mode: "native"`, native targets are interpolated onto the global model grid during training and validation, and bins outside each sample's real energy support are masked out of the spectrum, gradient, and Laplacian losses. Fixed mode does not use this mask because every target already covers the shared grid.
 - Direct-readout checkpoints are tied to their processed bin count and configured relative-energy span for standalone inference.
@@ -445,11 +456,11 @@ inference:
   num_workers: null       # validation workers per process
 ```
 
-By default, absolute-axis inference uses the model-predicted scalar selected by `model.pred_E0_target`. For DB inference, set `e0_source: "stored"` to use the attached row `energy_origin_abs`. The inference config accepts only `"predicted"` or `"stored"`. If `"stored"` is requested and the sample has no row `energy_origin_abs`, inference raises and asks you to use a checkpoint trained with `model.pred_E0: true` or switch to a relative energy axis.
+By default, absolute-axis inference uses the model-predicted scalar selected by `model.pred_E0_target`. For DB inference, set `e0_source: "stored"` to use the matching attached row scalar: `E0` for E0-target checkpoints, or `energy_origin_abs` for energy-origin checkpoints. The inference config accepts only `"predicted"` or `"stored"`. If `"stored"` is requested and the sample lacks the required scalar, inference raises and asks you to use a checkpoint trained with `model.pred_E0: true` or switch to a relative energy axis.
 
-For standalone structure inference there is no stored row `energy_origin_abs`, so absolute-axis inference requires `model.pred_E0: true`. If the checkpoint does not provide a predicted scalar origin, inference raises instead of falling back to external edge references. If `energy_axis: "relative"`, outputs stay on the relative prediction grid.
+For standalone structure inference there is no stored row scalar, so absolute-axis inference requires `model.pred_E0: true`. If the checkpoint does not provide a predicted scalar origin, inference raises instead of falling back to external edge references. If `energy_axis: "relative"`, outputs stay on the active prediction grid.
 
-For checkpoints trained with `data.preprocessing.energy_grid_mode: "native"`, inference uses the checkpoint's global `model.emin` to `model.emax` grid by default for both Gaussian and direct readouts. You can pass an explicit output grid with `--emin` and `--emax`; the requested range must fall inside the checkpoint's configured span. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length. Direct readout remains tied to the checkpoint's processed bin count and configured span.
+For checkpoints trained with `data.preprocessing.energy_grid_mode: "native"`, inference uses the checkpoint's global `model.emin` to `model.emax` grid by default for both Gaussian and direct readouts. Predictions are masked with the checkpoint's training-split `energy_support_count_by_z_core`; unsupported bins are written as `NaN`, and DB `.npz` outputs also include `energy_support_count` and `energy_support_mask`. You can pass an explicit output grid with `--emin` and `--emax`; the requested range must fall inside the checkpoint's configured span. Support counts are then mapped from the checkpoint grid to the requested grid by nearest bin. Use `--de` to choose an approximate energy spacing, or `--num_energy_points` to force an exact output length. Direct readout remains tied to the checkpoint's processed bin count and configured span.
 
 The checkpoint also stores `spectrum_normalization`, and `load_model()` attaches it to the model as `model.spectrum_normalization`. For `per_element` checkpoints, the per-`(Z, core_level)` spectrum scales are stored as model buffers; validation and inference plots multiply predictions and targets back to raw absorption units. For `per_spectrum` processed graph samples, the per-graph scale is stored as `data.spectrum_scale` and can be used for plotting that same cached sample in raw units. Standalone structure inference has no known per-spectrum target scale, so predictions remain in normalized shape units unless you apply an external scale. Database inference uses the checkpoint normalization when preparing comparison targets, so `edge_step` checkpoints are compared against edge-step-normalized targets, `per_spectrum` checkpoints are compared against per-spectrum percentile-normalized targets, and `per_element` / `none` checkpoints are plotted in raw absorption units.
 
@@ -462,7 +473,7 @@ python src/inference.py --checkpoint best_model.pt --structure structure.cif --a
 For a native-grid checkpoint, choose the standalone output range explicitly:
 
 ```bash
-python src/inference.py --checkpoint best_model.pt --structure structure.cif --absorber_z 26 --core_level K --emin -5.0 --emax 40.0 --de 0.56 --output prediction.png
+python src/inference.py --checkpoint best_model.pt --structure structure.cif --absorber_z 26 --core_level K --emin 0.0 --emax 50.0 --de 0.56 --output prediction.png
 ```
 
 Use `--absorber_z` to tag all atoms with a given atomic number, or `--tag_absorbers` to tag explicit zero-based atom indices:

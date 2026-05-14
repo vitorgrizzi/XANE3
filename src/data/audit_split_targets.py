@@ -105,7 +105,7 @@ def build_dataset_from_config(cfg):
         core_level=preprocess_cfg.get("core_level", None),
         core_level_key=preprocess_cfg.get("core_level_key", "core_level"),
         normalize_e0=cfg.model.get("pred_E0", False),
-        pred_E0_target=cfg.model.get("pred_E0_target", "E0"),
+        pred_E0_target=cfg.model.get("pred_E0_target", "energy_origin"),
     )
     if processed_file_name is not None:
         kwargs["processed_file_name"] = processed_file_name

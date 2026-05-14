@@ -319,6 +319,7 @@ def test_energy_origin_target_allows_missing_physical_e0():
             spectrum_normalization="per_element",
             core_level_to_id={"L2": 2},
             normalize_e0=False,
+            pred_E0_target="energy_origin",
             preprocess=True,
         )
         sample = dataset.get(0)
@@ -343,8 +344,8 @@ def test_energy_origin_target_allows_missing_physical_e0():
 
         _assert_raises_contains(
             lambda: XANESDataset(
-                root=root,
-                db_path=None,
+                root=os.path.join(tmp, "e0_target_root"),
+                db_path=db_path,
                 r_max=5.0,
                 emin=0.0,
                 emax=40.0,
@@ -353,9 +354,77 @@ def test_energy_origin_target_allows_missing_physical_e0():
                 core_level_to_id={"L2": 2},
                 normalize_e0=True,
                 pred_E0_target="E0",
+                preprocess=True,
             ),
             "model.pred_E0_target='E0'",
         )
+
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_scalar_target_selects_spectrum_coordinate_system():
+    tmp = os.path.abspath(os.path.join(".tmp_tests", "xanes_scalar_target_grid"))
+    if os.path.exists(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    db_path = os.path.join(tmp, "test.db")
+
+    atoms = Atoms(
+        "Fe2",
+        scaled_positions=[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
+        cell=[4.0, 4.0, 4.0],
+        pbc=True,
+    )
+    atoms.set_tags(np.array([1, 0]))
+    local_energy = np.linspace(0.0, 50.0, 100)
+    y = 0.2 + np.exp(-((local_energy - 15.0) ** 2) / 40.0)
+
+    try:
+        with connect(db_path, append=False) as db:
+            db.write(
+                atoms,
+                data={"xanes": np.column_stack([local_energy, y])},
+                absorber_z=26,
+                core_level="K",
+                edge="K",
+                E0=1008.0,
+                energy_origin_abs=1000.0,
+            )
+
+        origin_dataset = XANESDataset(
+            root=os.path.join(tmp, "origin"),
+            db_path=db_path,
+            r_max=5.0,
+            emin=-5.0,
+            emax=45.0,
+            num_energy_points=100,
+            energy_grid_mode="native",
+            spectrum_normalization="per_element",
+            core_level_to_id={"K": 0},
+            normalize_e0=False,
+            pred_E0_target="energy_origin",
+            preprocess=True,
+        )
+        origin_sample = origin_dataset.get(0)
+        assert torch.allclose(origin_sample.energy[0, [0, -1]], torch.tensor([0.0, 50.0]))
+
+        e0_dataset = XANESDataset(
+            root=os.path.join(tmp, "e0"),
+            db_path=db_path,
+            r_max=5.0,
+            emin=-10.0,
+            emax=40.0,
+            num_energy_points=100,
+            energy_grid_mode="native",
+            spectrum_normalization="per_element",
+            core_level_to_id={"K": 0},
+            normalize_e0=False,
+            pred_E0_target="E0",
+            preprocess=True,
+        )
+        e0_sample = e0_dataset.get(0)
+        assert torch.allclose(e0_sample.energy[0, [0, -1]], torch.tensor([-8.0, 42.0]))
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -384,6 +453,7 @@ def test_constant_core_level_preprocessing_for_single_edge_raw_db():
             core_level="K",
             core_level_key=None,
             normalize_e0=False,
+            pred_E0_target="E0",
             preprocess=True,
         )
 
@@ -417,6 +487,7 @@ def test_core_level_key_takes_precedence_over_constant_core_level():
             core_level="K",
             core_level_key="edge",
             normalize_e0=False,
+            pred_E0_target="E0",
             preprocess=True,
         )
 
@@ -450,6 +521,7 @@ def test_core_level_key_missing_does_not_fall_back_to_constant_core_level():
                 core_level="K",
                 core_level_key="edge",
                 normalize_e0=False,
+                pred_E0_target="E0",
                 preprocess=True,
             ),
             "set core_level_key: null and core_level: 'K'",
@@ -481,6 +553,7 @@ def test_core_level_key_preprocessing_for_mixed_edge_raw_db():
             core_level_to_id={"K": 0, "L3": 3},
             core_level_key="edge",
             normalize_e0=False,
+            pred_E0_target="E0",
             preprocess=True,
         )
 
@@ -514,6 +587,7 @@ def test_xanes_dataset():
             num_energy_points=num_e,
             spectrum_normalization="per_element",
             core_level_to_id={"K": 0, "L3": 3},
+            pred_E0_target="E0",
         )
 
         # --- Count: one graph per DB row, with one or more absorber atoms per mask ---
@@ -613,6 +687,7 @@ def test_per_element_scale_skips_invalid_first_element():
             num_energy_points=100,
             spectrum_normalization="per_element",
             core_level_to_id={"K": 0, "L3": 3},
+            pred_E0_target="E0",
         )
 
         assert len(dataset) == 1
@@ -658,6 +733,7 @@ def test_per_spectrum_percentile_guard_skips_spikes():
             spectrum_percentile=99.0,
             spectrum_max_after_normalization=2.0,
             core_level_to_id={"K": 0, "L3": 3},
+            pred_E0_target="E0",
         )
 
         assert len(dataset) == 1
@@ -697,6 +773,7 @@ def test_xanes_on_disk_dataset():
             spectrum_normalization="per_element",
             core_level_to_id={"K": 0, "L3": 3},
             preprocess=True,
+            pred_E0_target="E0",
         )
 
         assert len(dataset) == 2, f"Expected 2, got {len(dataset)}"
@@ -732,6 +809,7 @@ def test_xanes_on_disk_dataset():
             num_energy_points=150,
             spectrum_normalization="per_element",
             core_level_to_id={"K": 0, "L3": 3},
+            pred_E0_target="E0",
         )
         assert len(dataset) == 2
         assert dataset[0].y.shape == (1, 150)
@@ -769,6 +847,7 @@ def test_xanes_on_disk_dataset_native_energy_grid():
             spectrum_normalization="per_element",
             core_level_to_id={"K": 0, "L3": 3},
             normalize_e0=False,
+            pred_E0_target="E0",
             preprocess=True,
         )
 
@@ -809,6 +888,7 @@ def test_xanes_on_disk_dataset_native_energy_grid():
 if __name__ == "__main__":
     test_per_absorber_e0_normalization()
     test_energy_origin_target_allows_missing_physical_e0()
+    test_scalar_target_selects_spectrum_coordinate_system()
     test_constant_core_level_preprocessing_for_single_edge_raw_db()
     test_core_level_key_takes_precedence_over_constant_core_level()
     test_core_level_key_missing_does_not_fall_back_to_constant_core_level()

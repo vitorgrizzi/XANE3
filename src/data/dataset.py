@@ -52,6 +52,32 @@ def pred_e0_target_attr(pred_E0_target):
     return "E0" if target == "E0" else "energy_origin_abs"
 
 
+def effective_energy_bounds(emin, emax, pred_E0_target):
+    target = normalize_pred_e0_target(pred_E0_target)
+    emin = float(emin)
+    emax = float(emax)
+    if emax <= emin:
+        raise ValueError(f"emax must be greater than emin, got {emin} to {emax}")
+    if target == "energy_origin":
+        return 0.0, emax - emin
+    return emin, emax
+
+
+def spectrum_energy_for_target(raw_e, e0_val, energy_origin_abs, pred_E0_target):
+    target = normalize_pred_e0_target(pred_E0_target)
+    raw_e = np.asarray(raw_e, dtype=float)
+    if target == "energy_origin":
+        return raw_e
+    if not np.isfinite(e0_val):
+        raise MissingScalarTargetError(
+            "model.pred_E0_target='E0' requires finite physical E0 metadata "
+            "to build an E0-relative spectrum grid."
+        )
+    if not np.isfinite(energy_origin_abs):
+        raise ValueError("energy_origin_abs must be finite to build an E0-relative grid")
+    return raw_e + float(energy_origin_abs) - float(e0_val)
+
+
 def pred_e0_target_tensor(data, pred_E0_target):
     target = normalize_pred_e0_target(pred_E0_target)
     value = data.E0 if target == "E0" else data.energy_origin_abs
@@ -123,6 +149,10 @@ class MissingCoreLevelKeyError(ValueError):
     """Configured row-wise core-level key is absent from the raw database."""
 
 
+class MissingScalarTargetError(ValueError):
+    """Configured scalar target is absent from the raw database."""
+
+
 def _xanes_on_disk_schema(energy_grid_mode, spectrum_normalization):
     schema = {key: dict(value) for key, value in XANES_ON_DISK_BASE_SCHEMA.items()}
     if energy_grid_mode == "native":
@@ -184,8 +214,12 @@ def _xanes_cache_stem(
     spectrum_max_after_normalization=PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
     core_level=None,
     core_level_key="core_level",
+    pred_E0_target="energy_origin",
 ):
     _validate_energy_grid_mode(energy_grid_mode)
+    target = normalize_pred_e0_target(pred_E0_target)
+    emin, emax = effective_energy_bounds(emin, emax, target)
+    target_suffix = "_targete0" if target == "E0" else "_targetorigin"
     e0_suffix = "_e0in" if require_e0_in_grid else "_e0any"
     core_level_key = _normalize_core_level_key(core_level_key)
     core_source_suffix = ""
@@ -204,11 +238,11 @@ def _xanes_cache_stem(
         return (
             f"data_rmax{r_max}_native_emin{emin}_emax{emax}"
             f"_e{num_energy_points}"
-            f"_{normalization_label}{e0_suffix}_corelevel{core_source_suffix}"
+            f"_{normalization_label}{e0_suffix}{target_suffix}_corelevel{core_source_suffix}"
         )
     return (
         f"data_rmax{r_max}_emin{emin}_emax{emax}"
-        f"_e{num_energy_points}_{normalization_label}{e0_suffix}_corelevel{core_source_suffix}"
+        f"_e{num_energy_points}_{normalization_label}{e0_suffix}{target_suffix}_corelevel{core_source_suffix}"
     )
 
 
@@ -226,6 +260,7 @@ def xanes_processed_file_name(
     spectrum_max_after_normalization=PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT,
     core_level=None,
     core_level_key="core_level",
+    pred_E0_target="energy_origin",
 ):
     stem = _xanes_cache_stem(
         r_max,
@@ -239,6 +274,7 @@ def xanes_processed_file_name(
         spectrum_max_after_normalization,
         core_level,
         core_level_key,
+        pred_E0_target,
     )
     if dataset_backend == "on_disk":
         return f"{stem}.db"
@@ -547,7 +583,7 @@ def _compose_transform(existing_transform, new_transform):
     return Compose([existing_transform, new_transform])
 
 
-def _attach_e0_normalization(dataset, pred_E0_target="E0"):
+def _attach_e0_normalization(dataset, pred_E0_target="energy_origin"):
     """
     Calculates per-absorber/core-level mean and standard deviation of the
     configured scalar target
@@ -624,7 +660,7 @@ class XANESDataset(InMemoryDataset):
         * ``absorber_z``      (1,) absorber atomic number
         * ``core_level``      (1,) configured spectroscopy core-level id
         * ``y``               (1, N_E) interpolated XANES spectrum
-        * ``energy_origin_abs`` (1,) absolute energy added to the stored relative grid
+        * ``energy_origin_abs`` (1,) absolute energy of the local zero point
         * ``E0``              (1,) physical/reference edge energy, NaN when unknown
     """
     
@@ -650,7 +686,7 @@ class XANESDataset(InMemoryDataset):
         core_level: str | None = None,
         core_level_key: str = "core_level",
         normalize_e0: bool = True,
-        pred_E0_target: str = "E0",
+        pred_E0_target: str = "energy_origin",
         transform=None,
         pre_transform=None,
     ):
@@ -660,8 +696,9 @@ class XANESDataset(InMemoryDataset):
             db_path: Path to the ASE SQLite database file.
             processed_path: Optional direct path to a .pt file. Overrides root/db logic if provided.
             r_max: Cutoff radius (Angstrom) for graph connectivity.
-            emin / emax: Define the relative-energy range over which the Gaussian centers are initially 
-                         distributed. In fixed-grid mode, they also define the shared interpolation grid.
+            emin / emax: Define the spectrum coordinate range. With pred_E0_target="E0",
+                         this is relative to physical E0. With pred_E0_target="energy_origin",
+                         only the span matters and the effective grid is [0, emax - emin].
             num_energy_points: Number of points in the processed energy grid. If a sample has more or
                                fewer points than `num_energy_points`, we interpolate to match it.
             energy_grid_mode: `fixed` interpolate every spectrum onto a shared grid [emin, emax] with 
@@ -679,7 +716,7 @@ class XANESDataset(InMemoryDataset):
                               `num_energy_points`.
             preprocess: If True, forces reprocessing of the dataset even if processed files exist.
             filter_multiple_absorbers: If True, only keep graphs with exactly one absorber atom.
-            require_e0_in_grid: If True, skip spectra whose relative-energy grid does not include 0 eV.
+            require_e0_in_grid: If True, skip spectra whose active spectrum grid does not include 0 eV.
             spectrum_normalization: `edge_step` for physical pre/post-edge normalization (requires 
                                     adequate number of points in the pre-edge and post-edge regions),
                                     `per_element` to divide raw intensities by one fixed scale per
@@ -711,13 +748,18 @@ class XANESDataset(InMemoryDataset):
         self.db_path = db_path
         self._processed_file_name = processed_file_name
         self.r_max = r_max
-        self.emin = emin
-        self.emax = emax
+        self.pred_E0_target = normalize_pred_e0_target(pred_E0_target)
+        self.e0_target_attr = pred_e0_target_attr(self.pred_E0_target)
+        self.emin, self.emax = effective_energy_bounds(
+            emin,
+            emax,
+            self.pred_E0_target,
+        )
         self.num_energy_points = num_energy_points
         self.energy_grid_mode = energy_grid_mode
         _validate_energy_grid_mode(self.energy_grid_mode)
         self.target_energy_grid = (
-            torch.linspace(emin, emax, num_energy_points)
+            torch.linspace(self.emin, self.emax, num_energy_points)
             if self.energy_grid_mode == "fixed"
             else None
         )
@@ -734,8 +776,6 @@ class XANESDataset(InMemoryDataset):
             _resolve_core_level_config(core_level, core_level_key, self.core_level_to_id)
         )
         self.normalize_e0 = normalize_e0
-        self.pred_E0_target = normalize_pred_e0_target(pred_E0_target)
-        self.e0_target_attr = pred_e0_target_attr(self.pred_E0_target)
         self._validate_spectrum_normalization()
         
         # 1. Direct path loading
@@ -833,7 +873,7 @@ class XANESDataset(InMemoryDataset):
     def _validate_spectrum_grid(self, raw_e):
         if self.require_e0_in_grid and not (raw_e.min() <= 0.0 <= raw_e.max()):
             raise ValueError(
-                "0 eV is outside the relative-energy grid; "
+                "0 eV is outside the active spectrum grid; "
                 f"range=[{raw_e.min():.3f}, {raw_e.max():.3f}] eV"
             )
 
@@ -857,7 +897,7 @@ class XANESDataset(InMemoryDataset):
             n_rows = db.count()
             for row in tqdm(db.select(), total=n_rows, desc="Computing spectrum scales"):
                 try:
-                    e0_val, _ = _row_energy_metadata(row)
+                    e0_val, energy_origin_abs = _row_energy_metadata(row)
                     if not _passes_e0_filter(e0_val, self.e0_filter_range):
                         continue
 
@@ -868,11 +908,17 @@ class XANESDataset(InMemoryDataset):
                     z_abs = absorber_z_from_row(row)
                     core_level = self._core_level_id(row)
                     raw_e, raw_y = _clean_raw_spectrum(row.data.get("xanes"))
+                    raw_e = spectrum_energy_for_target(
+                        raw_e,
+                        e0_val,
+                        energy_origin_abs,
+                        self.pred_E0_target,
+                    )
                     self._validate_spectrum_grid(raw_e)
                     scale = _positive_spectrum_scale(raw_y)
                     scales_by_pair.setdefault((z_abs, core_level), []).append(scale)
                 except Exception as exc:
-                    if isinstance(exc, MissingCoreLevelKeyError):
+                    if isinstance(exc, (MissingCoreLevelKeyError, MissingScalarTargetError)):
                         raise
                     _record_skip(skip_counts, exc)
 
@@ -952,6 +998,7 @@ class XANESDataset(InMemoryDataset):
                 spectrum_max_after_normalization=self.spectrum_max_after_normalization,
                 core_level=self.core_level,
                 core_level_key=self.core_level_key,
+                pred_E0_target=self.pred_E0_target,
             )
         ]
 
@@ -971,8 +1018,14 @@ class XANESDataset(InMemoryDataset):
             raise MissingCoreLevelKeyError(message)
         return core_level_id_from_row(row, self.core_level_to_id, key=self.core_level_key)
 
-    def _spectrum_tensors(self, row):
+    def _spectrum_tensors(self, row, e0_val, energy_origin_abs):
         raw_e, raw_y = _clean_raw_spectrum(row.data.get("xanes"))
+        raw_e = spectrum_energy_for_target(
+            raw_e,
+            e0_val,
+            energy_origin_abs,
+            self.pred_E0_target,
+        )
         self._validate_spectrum_grid(raw_e)
 
         absorber_z = None
@@ -1043,10 +1096,14 @@ class XANESDataset(InMemoryDataset):
                     e0_val, energy_origin_abs = _row_energy_metadata(row)
                     if not _passes_e0_filter(e0_val, self.e0_filter_range):
                         continue
-                    y, energy, spectrum_scale = self._spectrum_tensors(row)
+                    y, energy, spectrum_scale = self._spectrum_tensors(
+                        row,
+                        e0_val,
+                        energy_origin_abs,
+                    )
                     core_level_id = self._core_level_id(row)
                 except Exception as e:
-                    if isinstance(e, MissingCoreLevelKeyError):
+                    if isinstance(e, (MissingCoreLevelKeyError, MissingScalarTargetError)):
                         raise
                     _record_skip(skip_counts, e)
                     continue
@@ -1123,20 +1180,25 @@ class XANESOnDiskDataset(OnDiskDataset):
         core_level: str | None = None,
         core_level_key: str = "core_level",
         normalize_e0: bool = True,
-        pred_E0_target: str = "E0",
+        pred_E0_target: str = "energy_origin",
         backend: str = "sqlite",
         transform=None,
     ):
         self.db_path = db_path
         self._processed_file_name = processed_file_name
         self.r_max = r_max
-        self.emin = emin
-        self.emax = emax
+        self.pred_E0_target = normalize_pred_e0_target(pred_E0_target)
+        self.e0_target_attr = pred_e0_target_attr(self.pred_E0_target)
+        self.emin, self.emax = effective_energy_bounds(
+            emin,
+            emax,
+            self.pred_E0_target,
+        )
         self.num_energy_points = num_energy_points
         self.energy_grid_mode = energy_grid_mode
         _validate_energy_grid_mode(self.energy_grid_mode)
         self.target_energy_grid = (
-            torch.linspace(emin, emax, num_energy_points)
+            torch.linspace(self.emin, self.emax, num_energy_points)
             if self.energy_grid_mode == "fixed"
             else None
         )
@@ -1153,8 +1215,6 @@ class XANESOnDiskDataset(OnDiskDataset):
             _resolve_core_level_config(core_level, core_level_key, self.core_level_to_id)
         )
         self.normalize_e0 = normalize_e0
-        self.pred_E0_target = normalize_pred_e0_target(pred_E0_target)
-        self.e0_target_attr = pred_e0_target_attr(self.pred_E0_target)
         self._validate_spectrum_normalization()
 
         processed_file = self.processed_file_names
@@ -1196,6 +1256,7 @@ class XANESOnDiskDataset(OnDiskDataset):
             spectrum_max_after_normalization=self.spectrum_max_after_normalization,
             core_level=self.core_level,
             core_level_key=self.core_level_key,
+            pred_E0_target=self.pred_E0_target,
         )
 
     def _core_level_id(self, row):
@@ -1245,10 +1306,14 @@ class XANESOnDiskDataset(OnDiskDataset):
                     e0_val, energy_origin_abs = _row_energy_metadata(row)
                     if not _passes_e0_filter(e0_val, self.e0_filter_range):
                         continue
-                    y, energy, spectrum_scale = self._spectrum_tensors(row)
+                    y, energy, spectrum_scale = self._spectrum_tensors(
+                        row,
+                        e0_val,
+                        energy_origin_abs,
+                    )
                     core_level_id = self._core_level_id(row)
                 except Exception as e:
-                    if isinstance(e, MissingCoreLevelKeyError):
+                    if isinstance(e, (MissingCoreLevelKeyError, MissingScalarTargetError)):
                         raise
                     _record_skip(skip_counts, e)
                     continue

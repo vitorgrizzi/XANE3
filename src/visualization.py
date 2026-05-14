@@ -73,11 +73,12 @@ def _unnormalize_e0(value, data, dataset=None, model=None, prefer_model=False):
 
 
 def _stored_energy_origin(data, dataset=None, model=None):
-    value = data.energy_origin_abs.item()
-    if model.pred_E0_target == "energy_origin":
+    target = model.pred_E0_target
+    value = data.E0.item() if target == "E0" else data.energy_origin_abs.item()
+    if target in {"E0", "energy_origin"}:
         return _unnormalize_e0(value, data, dataset=dataset, model=model)
     if not np.isfinite(value):
-        raise ValueError("stored energy_origin_abs must be finite for absolute-axis plotting")
+        raise ValueError(f"stored {target} must be finite for absolute-axis plotting")
     return float(value)
 
 

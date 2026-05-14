@@ -5,7 +5,6 @@ import numpy as np
 import argparse
 import os
 
-from torch_geometric.data import DataLoader
 from src.inference import load_model
 from src.data.dataset import build_xanes_dataset
 from src.visualization import generate_validation_plots
@@ -20,18 +19,22 @@ def resolve_config_path(path, root_path):
 
 
 def resolved_dataset_from_config(data_config, db_override=None):
-    root_path = os.path.abspath(data_config.get('root', '.'))
-    preprocess_config = data_config.get('preprocessing') or data_config
+    if "preprocessing" in data_config:
+        raise ValueError(
+            "checkpoint data_config uses the old nested preprocessing layout. "
+            "Regenerate the checkpoint with the current flat data_config schema."
+        )
+    root_path = os.path.abspath(data_config["root"])
     db_path = (
         os.path.abspath(db_override)
         if db_override
-        else resolve_config_path(preprocess_config.get('db_path'), root_path)
+        else resolve_config_path(data_config["db_path"], root_path)
     )
     processed_path = None
     processed_file_name = None
-    dataset_backend = preprocess_config.get('backend', data_config.get('dataset_backend'))
+    dataset_backend = data_config["backend"]
 
-    dataset_path = data_config.get('dataset_path')
+    dataset_path = data_config["dataset_path"]
     if dataset_path:
         dataset_path = resolve_config_path(dataset_path, root_path)
         extension = os.path.splitext(dataset_path)[1].lower()
@@ -58,10 +61,7 @@ def resolved_dataset_from_config(data_config, db_override=None):
             raise ValueError(f"Unsupported data.dataset_path extension: {dataset_path}")
         db_path = None
 
-    if dataset_backend is None:
-        dataset_backend = 'in_memory' if processed_path else 'on_disk'
-
-    return root_path, db_path, processed_path, processed_file_name, dataset_backend, preprocess_config
+    return root_path, db_path, processed_path, processed_file_name, dataset_backend
 
 
 def main():
@@ -84,18 +84,19 @@ def main():
         processed_path,
         processed_file_name,
         dataset_backend,
-        preprocess_config,
     ) = resolved_dataset_from_config(data_config, args.db)
     
-    if db_path is None and data_config.get('dataset_path') is None:
-         db_path = "xanes_dataset.db"
-         print(f"Warning: db_path not found in config. Defaulting to {db_path}")
+    if db_path is None and data_config["dataset_path"] is None:
+        raise ValueError(
+            "checkpoint data_config has neither dataset_path nor db_path. "
+            "Regenerate the checkpoint with the current data schema."
+        )
 
-    dataset_source = data_config.get('dataset_path') or db_path
+    dataset_source = data_config["dataset_path"] or db_path
     print(f"Loading dataset from {dataset_source}...")
     dataset_kwargs = dict(
         dataset_backend=dataset_backend,
-        on_disk_backend=preprocess_config.get('on_disk_backend', 'sqlite'),
+        on_disk_backend=data_config["on_disk_backend"],
         root=root_path,
         db_path=db_path,
         processed_path=processed_path,
@@ -103,17 +104,17 @@ def main():
         emin=model_config['emin'],
         emax=model_config['emax'],
         num_energy_points=model_config['num_energy_points'],
-        energy_grid_mode=data_config.get('energy_grid_mode', 'fixed'),
+        energy_grid_mode=data_config["energy_grid_mode"],
         preprocess=False,
-        filter_multiple_absorbers=data_config.get('filter_multiple_absorbers', False),
-        e0_filter_range=data_config.get('e0_filter_range', None),
-        require_e0_in_grid=data_config.get('require_e0_in_grid', True),
-        spectrum_normalization=data_config.get('spectrum_normalization', 'edge_step'),
-        spectrum_percentile=data_config.get('spectrum_percentile', 99.0),
-        spectrum_max_after_normalization=data_config.get('spectrum_max_after_normalization', 2.0),
+        filter_multiple_absorbers=data_config["filter_multiple_absorbers"],
+        e0_filter_range=data_config["e0_filter_range"],
+        require_e0_in_grid=data_config["require_e0_in_grid"],
+        spectrum_normalization=data_config["spectrum_normalization"],
+        spectrum_percentile=data_config["spectrum_percentile"],
+        spectrum_max_after_normalization=data_config["spectrum_max_after_normalization"],
         core_level_to_id=data_config['core_level_to_id'],
-        core_level=data_config.get('core_level', None),
-        core_level_key=data_config.get('core_level_key', 'core_level'),
+        core_level=data_config["core_level"],
+        core_level_key=data_config["core_level_key"],
         normalize_e0=model_config['pred_E0'],
         pred_E0_target=model_config['pred_E0_target'],
     )

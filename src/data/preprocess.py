@@ -9,7 +9,7 @@ import ast
 import json
 import os
 from src.data.core_levels import CORE_LEVEL_TO_ID
-from src.data.dataset import build_xanes_dataset
+from src.data.dataset import build_xanes_dataset, effective_energy_bounds
 
 
 def parse_core_level_mapping(value):
@@ -108,6 +108,16 @@ def main():
             "as a constant label."
         ),
     )
+    parser.add_argument(
+        "--pred_E0_target",
+        choices=["E0", "energy_origin"],
+        default="energy_origin",
+        help=(
+            "Scalar target whose coordinate system defines the processed spectrum "
+            "grid. E0 uses an E0-relative grid; energy_origin uses a local "
+            "zero-based grid and treats only --emax - --emin as the span."
+        ),
+    )
     
     # Filtering
     parser.add_argument("--preprocess", action="store_true", help="Force reprocessing.")
@@ -117,7 +127,7 @@ def main():
         "--allow_missing_e0_in_grid",
         action="store_true",
         help=(
-            "Do not skip spectra whose relative-energy grid does not include "
+            "Do not skip spectra whose active spectrum grid does not include "
             "0 eV. By default those rows are filtered during preprocessing."
         ),
     )
@@ -135,9 +145,11 @@ def main():
     print(f"Backend:      {args.dataset_backend}")
     print(f"R Max:        {args.rmax}")
     print(f"E0 Range:     {args.e0_filter_range}")
-    print(f"Require 0 eV in relative grid: {not args.allow_missing_e0_in_grid}")
+    print(f"Require 0 eV in active grid: {not args.allow_missing_e0_in_grid}")
     print(f"Grid Mode:    {args.energy_grid_mode}")
-    print(f"Energy Grid:  {args.emin} to {args.emax} ({args.num_energy_points} pts)")
+    grid_emin, grid_emax = effective_energy_bounds(args.emin, args.emax, args.pred_E0_target)
+    print(f"Scalar target:{args.pred_E0_target}")
+    print(f"Energy Grid:  {grid_emin} to {grid_emax} ({args.num_energy_points} pts)")
     print(f"Normalization:{args.spectrum_normalization}")
     print(f"Core levels:  {args.core_level_to_id}")
     print(f"Core level:   {args.core_level}")
@@ -169,6 +181,7 @@ def main():
         core_level=args.core_level,
         core_level_key=args.core_level_key,
         normalize_e0=False,
+        pred_E0_target=args.pred_E0_target,
     )
     
     print(f"\nSuccessfully processed {len(dataset)} graphs.")

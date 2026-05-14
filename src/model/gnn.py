@@ -31,7 +31,7 @@ class XANES_E3GNN(nn.Module):
                  global_bg=True,
                  spectrum_readout="gaussian",
                  pred_E0=False,
-                 pred_E0_target="E0",
+                 pred_E0_target="energy_origin",
                  readout_moe_num_experts=1,
                  num_core_levels=0,
                  core_level_emb_dim=8,
@@ -63,6 +63,13 @@ class XANES_E3GNN(nn.Module):
         )
         
         self.spectrum_readout = spectrum_readout
+        emin = float(emin)
+        emax = float(emax)
+        if emax <= emin:
+            raise ValueError(f"emax must be greater than emin, got {emin} to {emax}")
+        if self.pred_E0_target == "energy_origin":
+            emax = emax - emin
+            emin = 0.0
         self.emin = emin
         self.emax = emax
         self.num_energy_points = num_energy_points
@@ -73,6 +80,11 @@ class XANES_E3GNN(nn.Module):
         scale_shape = (max_z + 1, max(1, self.num_core_levels))
         self.register_buffer('spectrum_scale_by_z_core', torch.ones(scale_shape))
         self.register_buffer('spectrum_scale_count_by_z_core', torch.zeros(scale_shape, dtype=torch.long))
+        support_shape = scale_shape + (self.num_energy_points,)
+        self.register_buffer(
+            'energy_support_count_by_z_core',
+            torch.zeros(support_shape, dtype=torch.long),
+        )
         
         # Store multiplicities for use in forward()
         self.mul_0 = mul_0
@@ -185,7 +197,7 @@ class XANES_E3GNN(nn.Module):
         self.basis = None
         if self.spectrum_readout == "gaussian":
             self.basis = MultiScaleGaussianBasis(
-                n_basis=num_basis, emin=emin, emax=emax, scales_ratios=basis_scales, global_bg=global_bg
+                n_basis=num_basis, emin=self.emin, emax=self.emax, scales_ratios=basis_scales, global_bg=global_bg
             )
 
     def forward(self, data, energy_grid=None, return_spectra=False):

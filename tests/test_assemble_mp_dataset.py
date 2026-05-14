@@ -23,18 +23,20 @@ def _structure_dict():
 def test_extract_k_edge_figshare_table():
     relative_energy = np.linspace(-5.0, 45.0, 100)
     e0 = 7112.0
+    absolute_energy = relative_energy + e0
+    energy_origin_abs = float(absolute_energy[0])
     table = np.zeros((100, 6))
-    table[:, 0] = relative_energy + e0
+    table[:, 0] = absolute_energy
     table[:, 1] = relative_energy
     table[:, 3] = 0.2 + np.exp(-((relative_energy - 12.0) ** 2) / 50.0)
 
-    spectrum, parsed_e0, energy_origin_abs = extract_spectrum({"edge": "K", "spectrum": table.tolist()})
+    spectrum, parsed_e0, parsed_energy_origin_abs = extract_spectrum({"edge": "K", "spectrum": table.tolist()})
 
     assert spectrum.shape == (100, 2)
-    assert np.allclose(spectrum[:, 0], relative_energy)
+    assert np.allclose(spectrum[:, 0], absolute_energy - energy_origin_abs)
     assert np.allclose(spectrum[:, 1], table[:, 3])
     assert parsed_e0 == e0
-    assert energy_origin_abs == e0
+    assert parsed_energy_origin_abs == energy_origin_abs
 
 
 def test_requested_edge_is_required():
@@ -142,9 +144,11 @@ def test_mixed_l_edge_figshare_records_can_use_each_record_edge():
 def test_extract_l_edge_absolute_relative_table_uses_relative_grid_and_e0():
     relative_energy = np.linspace(-8.0, 32.0, 100)
     e0 = 708.5
+    absolute_energy = relative_energy + e0
+    expected_energy_origin_abs = float(absolute_energy[0])
     table = np.column_stack(
         [
-            relative_energy + e0,
+            absolute_energy,
             relative_energy,
             0.1 + np.exp(-((relative_energy - 6.0) ** 2) / 20.0),
         ]
@@ -156,13 +160,13 @@ def test_extract_l_edge_absolute_relative_table_uses_relative_grid_and_e0():
         "spectrum": table.tolist(),
     }
 
-    spectrum, parsed_e0, energy_origin_abs = extract_spectrum(doc)
+    spectrum, parsed_e0, parsed_energy_origin_abs = extract_spectrum(doc)
 
     assert spectrum.shape == (100, 2)
-    assert np.allclose(spectrum[:, 0], relative_energy)
+    assert np.allclose(spectrum[:, 0], absolute_energy - expected_energy_origin_abs)
     assert np.allclose(spectrum[:, 1], table[:, 2])
     assert parsed_e0 == e0
-    assert energy_origin_abs == e0
+    assert parsed_energy_origin_abs == expected_energy_origin_abs
 
 
 def test_paired_l23_payload_selects_requested_edge_by_absolute_energy():
@@ -217,7 +221,9 @@ def test_paired_l23_payload_selects_requested_edge_by_absolute_energy():
     assert l3_items[0]["edge"] == "L3"
     assert l2_items[0]["E0"] == l2_e0
     assert l3_items[0]["E0"] == l3_e0
-    assert l2_items[0]["energy_origin_abs"] == l2_e0
-    assert l3_items[0]["energy_origin_abs"] == l3_e0
+    assert l2_items[0]["energy_origin_abs"] == l2[0, 0]
+    assert l3_items[0]["energy_origin_abs"] == l3[0, 0]
+    assert np.allclose(l2_items[0]["spectrum"][:, 0], l2[:, 0] - l2[0, 0])
+    assert np.allclose(l3_items[0]["spectrum"][:, 0], l3[:, 0] - l3[0, 0])
     assert np.allclose(l2_items[0]["spectrum"][:, 1], l2[:, 2])
     assert np.allclose(l3_items[0]["spectrum"][:, 1], l3[:, 2])

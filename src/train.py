@@ -77,20 +77,13 @@ def get_gpu_memory():
 
 
 def energy_grid_mode_from_data_config(data_config):
-    if data_config is None:
-        raise ValueError(
-            "data_config with preprocessing.energy_grid_mode is required for training"
-        )
-    preprocessing_config = data_config.get("preprocessing")
-    if preprocessing_config is None:
-        raise ValueError("data_config.preprocessing is required")
-    energy_grid_mode = preprocessing_config.get("energy_grid_mode")
-    if energy_grid_mode is None:
-        raise ValueError("data_config.preprocessing.energy_grid_mode is required")
+    if data_config is None or "energy_grid_mode" not in data_config:
+        raise ValueError("flat data_config.energy_grid_mode is required for training")
+    energy_grid_mode = data_config["energy_grid_mode"]
     energy_grid_mode = str(energy_grid_mode)
     if energy_grid_mode not in {"fixed", "native"}:
         raise ValueError(
-            "data_config.preprocessing.energy_grid_mode must be 'fixed' or "
+            "data_config.energy_grid_mode must be 'fixed' or "
             f"'native', got {energy_grid_mode!r}"
         )
     return energy_grid_mode
@@ -120,6 +113,95 @@ def spectrum_targets_for_loss(
         loss_energy_grid.to(device=data.y.device, dtype=data.y.dtype),
     )
     return target_y, target_mask
+
+
+def compute_energy_support_count_by_z_core(
+    dataset,
+    energy_grid,
+    energy_grid_mode,
+    max_z,
+    num_core_levels,
+):
+    """
+    Count which global energy bins are supervised in the training split.
+
+    The resulting tensor has shape [Z, core_level, energy_bin]. Fixed-grid
+    graphs support every bin by construction; native-grid graphs support only
+    bins inside their stored per-sample energy interval.
+    """
+    energy_grid_mode = str(energy_grid_mode)
+    if energy_grid_mode not in {"fixed", "native"}:
+        raise ValueError(
+            "energy_grid_mode must be 'fixed' or 'native', "
+            f"got {energy_grid_mode!r}"
+        )
+
+    energy_grid = torch.as_tensor(energy_grid, dtype=torch.float).detach().cpu().view(-1)
+    if energy_grid.numel() < 2:
+        raise ValueError("energy support grid must contain at least two points")
+
+    counts = torch.zeros(
+        int(max_z) + 1,
+        max(1, int(num_core_levels or 0)),
+        energy_grid.numel(),
+        dtype=torch.long,
+    )
+    for graph_idx in range(len(dataset)):
+        data = dataset[graph_idx]
+        z_abs = int(absorber_z_tensor(data).item())
+        core_level = int(core_level_tensor(data).item())
+        if z_abs < 0 or z_abs >= counts.size(0):
+            raise ValueError(
+                f"training graph {graph_idx} absorber Z={z_abs} exceeds "
+                f"model.max_z={counts.size(0) - 1}"
+            )
+        if core_level < 0 or core_level >= counts.size(1):
+            raise ValueError(
+                f"training graph {graph_idx} core_level={core_level} exceeds "
+                f"model.num_core_levels={counts.size(1)}"
+            )
+
+        if energy_grid_mode == "native":
+            if not hasattr(data, "energy"):
+                raise ValueError(
+                    "Native-grid training requires every graph in the training "
+                    "split to carry data.energy for support-count construction."
+                )
+            native_energy = torch.as_tensor(data.energy, dtype=torch.float).view(-1).cpu()
+            if native_energy.numel() < 2:
+                raise ValueError(
+                    f"training graph {graph_idx} native energy grid has fewer than two points"
+                )
+            valid = (energy_grid >= native_energy[0]) & (energy_grid <= native_energy[-1])
+            if not torch.any(valid):
+                raise ValueError(
+                    f"training graph {graph_idx} has no overlap with the model energy grid "
+                    f"[{float(energy_grid[0]):.3f}, {float(energy_grid[-1]):.3f}]"
+                )
+        else:
+            valid = torch.ones_like(energy_grid, dtype=torch.bool)
+
+        counts[z_abs, core_level] += valid.to(dtype=torch.long)
+
+    return counts
+
+
+def copy_energy_support_to_model(model, train_dataset, energy_grid, energy_grid_mode):
+    counts = compute_energy_support_count_by_z_core(
+        train_dataset,
+        energy_grid,
+        energy_grid_mode,
+        model.max_z,
+        model.num_core_levels,
+    )
+    if counts.shape != model.energy_support_count_by_z_core.shape:
+        raise ValueError(
+            "training energy-support counts do not match the model table shape. "
+            f"computed={tuple(counts.shape)}, model={tuple(model.energy_support_count_by_z_core.shape)}"
+        )
+    model.energy_support_count_by_z_core.copy_(
+        counts.to(device=model.energy_support_count_by_z_core.device)
+    )
 
 
 def load_index_file(path):
@@ -355,24 +437,9 @@ def model_pred_e0_target(model, accelerator):
     return normalize_pred_e0_target(unwrapped_model.pred_E0_target)
 
 
-def is_backend_tensor_product_state_key(key):
-    # InteractionBlock tensor products use external radial weights, so backend
-    # modules only contribute deterministic helper buffers to the state dict.
-    return ".tp." in key
-
-
 def load_model_weights(model, state_dict):
-    """Load checkpoint weights while ignoring deterministic backend helper buffers."""
-    result = model.load_state_dict(state_dict, strict=False)
-    unexpected = set(result.unexpected_keys)
-    missing = set(result.missing_keys)
-    missing = {key for key in missing if not is_backend_tensor_product_state_key(key)}
-    unexpected = {key for key in unexpected if not is_backend_tensor_product_state_key(key)}
-    if missing or unexpected:
-        raise RuntimeError(
-            "checkpoint state dict does not match model architecture; "
-            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
-        )
+    """Load only current-schema checkpoints."""
+    model.load_state_dict(state_dict, strict=True)
     expected = 0 if model.pred_E0_target == "E0" else 1
     actual = int(model.pred_E0_target_id.item())
     if actual != expected:
@@ -479,6 +546,12 @@ def parse_optional_nonnegative_int(value, name):
     if value < 0:
         raise ValueError(f"{name} must be >= 0 when set, got {value}")
     return value
+
+
+def require_config_keys(config, name, keys):
+    missing = [key for key in keys if key not in config]
+    if missing:
+        raise ValueError(f"{name} is missing required keys: {missing}")
 
 
 def resolve_step_annealing_config(config, steps_per_epoch):
@@ -829,7 +902,7 @@ def run_training(
                 f.write(f"Train Graphs: {config.get('train_size', 'unknown')}\n")
                 f.write(f"Validation Graphs: {config.get('val_size', 'unknown')}\n")
                 f.write(f"Final Validation Graphs: {config.get('final_val_size', 0)}\n")
-                f.write(f"Scalar Target: {config.get('pred_E0_target', 'E0')}\n")
+                f.write(f"Scalar Target: {config.get('pred_E0_target', 'energy_origin')}\n")
                 f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
                 f.write("Scalar loss columns are lambda_e0-weighted per-(Z, core-level) normalized L1; scalar MAE eV columns are unnormalized absolute errors.\n")
@@ -964,10 +1037,7 @@ def run_training(
                     'best_val_loss': best_val_loss,
                     'model_config': model_config,
                     'data_config': data_config,
-                    'spectrum_normalization': (
-                        ((data_config or {}).get('preprocessing') or {})
-                        .get('spectrum_normalization', 'edge_step')
-                    ),
+                    'spectrum_normalization': data_config["spectrum_normalization"],
                     'inference_config': inference_config,
                     'run_dir': config.get('run_dir'),
                 }, save_path)
@@ -1049,7 +1119,7 @@ def main(cfg: DictConfig):
     # 3. Data Loading
     preprocess_cfg = cfg.data.get('preprocessing', {})
     core_level_to_id, num_core_levels = resolve_core_level_config(cfg.model, preprocess_cfg)
-    pred_E0_target = normalize_pred_e0_target(cfg.model.get("pred_E0_target", "E0"))
+    pred_E0_target = normalize_pred_e0_target(cfg.model.get("pred_E0_target", "energy_origin"))
     db_path = (
         resolve_data_path(preprocess_cfg.get('db_path'), root_path)
         if preprocess_cfg.get('db_path')
@@ -1107,7 +1177,9 @@ def main(cfg: DictConfig):
         if final_val_dataset is not None:
             print(f"Final validation graphs: {len(final_val_dataset)}")
 
-    inference_cfg = cfg.get('inference') or {}
+    inference_cfg = cfg.inference
+    require_config_keys(inference_cfg, "inference", ("energy_axis", "e0_source"))
+    checkpoint_inference_config = OmegaConf.to_container(inference_cfg, resolve=True)
     inference_batch_size = parse_optional_positive_int(
         inference_cfg.get('batch_size'), "inference.batch_size"
     )
@@ -1168,6 +1240,13 @@ def main(cfg: DictConfig):
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
     model.pred_E0_target = pred_E0_target
     copy_spectrum_scales_to_model(model, dataset)
+    energy_grid = torch.linspace(model.emin, model.emax, cfg.model.num_energy_points).to(device)
+    copy_energy_support_to_model(
+        model,
+        train_dataset,
+        energy_grid.detach().cpu(),
+        preprocess_cfg.get('energy_grid_mode', 'fixed'),
+    )
     
     if cfg.model.get('pred_E0', False):
         stat_shape = dataset.e0_mean_by_z_core.shape
@@ -1204,7 +1283,6 @@ def main(cfg: DictConfig):
         ),
         derivative_reference_de=derivative_reference_de,
     )
-    energy_grid = torch.linspace(cfg.model.emin, cfg.model.emax, cfg.model.num_energy_points).to(device)
     
     config = {
         'lr': cfg.training.lr,
@@ -1245,12 +1323,36 @@ def main(cfg: DictConfig):
     }
     
     model_config = OmegaConf.to_container(cfg.model, resolve=True)
+    model_config["emin"] = float(model.emin)
+    model_config["emax"] = float(model.emax)
     model_config["num_core_levels"] = num_core_levels
     model_config["pred_E0_target"] = pred_E0_target
-    data_config = OmegaConf.to_container(cfg.data, resolve=True)
-    data_config["preprocessing"]["core_level_to_id"] = core_level_to_id
-    data_config["preprocessing"]["core_level"] = preprocess_cfg.get("core_level", None)
-    data_config["preprocessing"]["core_level_key"] = preprocess_cfg.get("core_level_key", "core_level")
+    cfg_data = OmegaConf.to_container(cfg.data, resolve=True)
+    data_config = {
+        "root": cfg_data["root"],
+        "dataset_path": cfg_data["dataset_path"],
+        "train_indices_path": split_config.get("train_indices_path"),
+        "val_indices_path": split_config.get("val_indices_path"),
+        "final_val_indices_path": split_config.get("final_val_indices_path"),
+        "num_workers": cfg_data["num_workers"],
+        "split_seed": cfg_data["split_seed"],
+        "val_fraction": cfg_data["val_fraction"],
+        "db_path": db_path,
+        "backend": dataset_backend,
+        "on_disk_backend": dataset_kwargs["on_disk_backend"],
+        "r_max": dataset_kwargs["r_max"],
+        "energy_grid_mode": dataset_kwargs["energy_grid_mode"],
+        "preprocess": dataset_kwargs["preprocess"],
+        "filter_multiple_absorbers": dataset_kwargs["filter_multiple_absorbers"],
+        "e0_filter_range": dataset_kwargs["e0_filter_range"],
+        "require_e0_in_grid": dataset_kwargs["require_e0_in_grid"],
+        "spectrum_normalization": dataset_kwargs["spectrum_normalization"],
+        "spectrum_percentile": dataset_kwargs["spectrum_percentile"],
+        "spectrum_max_after_normalization": dataset_kwargs["spectrum_max_after_normalization"],
+        "core_level_to_id": core_level_to_id,
+        "core_level": dataset_kwargs["core_level"],
+        "core_level_key": dataset_kwargs["core_level_key"],
+    }
 
     # Run Training
     run_training(
@@ -1258,7 +1360,7 @@ def main(cfg: DictConfig):
         final_val_loader=final_val_loader,
         model_config=model_config,
         data_config=data_config,
-        inference_config=OmegaConf.to_container(cfg.get('inference', {}), resolve=True),
+        inference_config=checkpoint_inference_config,
     )
 
     # Post-training evaluation plots
@@ -1282,7 +1384,7 @@ def main(cfg: DictConfig):
                 num_samples=num_samples,
                 output_path=output_path,
                 device=device,
-                inference_config=OmegaConf.to_container(cfg.get('inference', {}), resolve=True),
+                inference_config=checkpoint_inference_config,
             )
         except Exception as e:
             print(f"Warning: Could not generate validation plots: {e}")

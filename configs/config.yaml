@@ -19,9 +19,9 @@ model:
   num_core_levels: 4 # size of the spectroscopy core-level embedding table, e.g. K/L1/L2/L3
   core_level_emb_dim: 8 # learned core-level token width; projected to node scalars and concatenated to z_readout
   pred_E0: true # whether to predict an absolute energy scalar for absolute-axis reconstruction
-  pred_E0_target: "energy_origin" # "E0" requires physical E0 for every graph; "energy_origin" uses energy_origin_abs/emin
-  emin: -5.0 # minimum relative energy, -30 for inhouse FDMNES data; MP XAS windows are often short
-  emax: 45.0 # maximum relative energy, 100 for inhouse FDMNES data; choose from DB audit coverage
+  pred_E0_target: "energy_origin" # "E0" uses an E0-relative grid; "energy_origin" uses a local [0, emax-emin] grid
+  emin: -5.0 # lower coordinate for E0 target; for energy_origin only (emax - emin) matters
+  emax: 45.0 # upper coordinate for E0 target; with energy_origin this gives a 50 eV local span
   num_energy_points: 180 # number of energy points, must match the processed cache suffix (e.g. e180)
   dropout: 0.1 # dropout rate
 
@@ -64,7 +64,8 @@ data:
     backend: "on_disk" # "on_disk" for large/distributed datasets, "in_memory" for small .pt caches
     on_disk_backend: "sqlite" # PyG OnDiskDataset backend
     r_max: 5.0 # maximum graph radius
-    energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" keeps energy bounds and resamples length
+    energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" masks per-row support and saves train-split support counts
+    filter_multiple_absorbers: false # if true, keep only rows with exactly one tagged absorber atom
     spectrum_normalization: "per_element" # "edge_step", "per_element", "per_spectrum", or "none"
     spectrum_percentile: 99.0 # percentile scale for "per_spectrum" normalization
     spectrum_max_after_normalization: 2.0 # skip "per_spectrum" rows whose normalized max exceeds this value
@@ -76,11 +77,11 @@ data:
     core_level: null # constant label for single-edge raw DBs; set core_level_key null when using this
     core_level_key: "core_level" # row metadata key for mixed-edge raw DBs; set null when using core_level
     e0_filter_range: null # [min_e0, max_e0] range to filter the dataset; null keeps all edges
-    require_e0_in_grid: true # skip spectra whose relative-energy grid does not include 0 eV
+    require_e0_in_grid: true # skip spectra whose active spectrum grid does not include 0 eV
 
 inference:
   energy_axis: "absolute" # "relative" or "absolute"
-  e0_source: "predicted" # "predicted" by default; use "stored" for row energy_origin_abs values
+  e0_source: "predicted" # "predicted" by default; "stored" uses row E0 or energy_origin_abs to match pred_E0_target
   batch_size: 24 # validation batch size per process; null falls back to training.batch_size
   num_workers: 4 # validation DataLoader workers per process; null falls back to data.num_workers
 
