@@ -45,7 +45,9 @@ training:
   allow_tf32: false # allow TensorFloat-32 CUDA matmul/cuDNN kernels for fp32 ops; false was faster in my tests
   run_dir: "./" # optional directory to save produced files (log, best model, plots); null creates <data.root>/runs/runN
   save_path: "best_model.pt" # path to save the best model
-  load_path: null # path to load the model from
+  load_path: null # checkpoint to load from when resuming or fine-tuning
+  load_mode: "resume" # "resume" restores optimizer/scheduler/step state; "finetune" loads model weights only
+  trainable_modules: ["readout_moe"] # modules updated in finetune mode
   log_path: "training.log" # path to save the training log
   num_val_samples: 6 # Number of validation plots to generate after training, set to 0 to disable
 

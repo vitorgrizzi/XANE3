@@ -449,6 +449,99 @@ def load_model_weights(model, state_dict):
         )
 
 
+def normalize_checkpoint_load_mode(value):
+    if value is None:
+        return "resume"
+    mode = str(value).lower()
+    aliases = {
+        "fine_tune": "finetune",
+        "fine-tune": "finetune",
+        "init": "finetune",
+        "initialize": "finetune",
+        "initialise": "finetune",
+    }
+    mode = aliases.get(mode, mode)
+    if mode not in {"finetune", "resume"}:
+        raise ValueError(
+            "training.load_mode must be 'finetune' or 'resume', "
+            f"got {value!r}"
+        )
+    return mode
+
+
+def normalize_trainable_modules(value):
+    if value is None:
+        return ["readout_moe"]
+    if isinstance(value, str):
+        modules = [part.strip() for part in value.split(",")]
+    else:
+        modules = [str(part).strip() for part in value]
+    modules = [module for module in modules if module]
+    if not modules:
+        raise ValueError("training.trainable_modules must name at least one module")
+    return modules
+
+
+def capture_runtime_buffers(model):
+    """Keep dataset-derived buffers when initializing from a pretrained checkpoint."""
+    buffer_names = (
+        "spectrum_scale_by_z_core",
+        "spectrum_scale_count_by_z_core",
+        "energy_support_count_by_z_core",
+        "e0_mean_by_z_core",
+        "e0_std_by_z_core",
+        "e0_count_by_z_core",
+    )
+    return {
+        name: getattr(model, name).detach().clone()
+        for name in buffer_names
+        if hasattr(model, name)
+    }
+
+
+def restore_runtime_buffers(model, buffer_state):
+    for name, value in buffer_state.items():
+        target = getattr(model, name)
+        if target.shape != value.shape:
+            raise ValueError(
+                f"runtime buffer {name} shape changed during checkpoint load: "
+                f"checkpoint={tuple(target.shape)}, current={tuple(value.shape)}"
+            )
+        target.copy_(value.to(device=target.device, dtype=target.dtype))
+
+
+def set_finetune_trainable_modules(model, module_names):
+    module_names = normalize_trainable_modules(module_names)
+    train_all = any(module in {"*", "all"} for module in module_names)
+
+    for _, param in model.named_parameters():
+        param.requires_grad_(False)
+
+    matched_counts = {module: 0 for module in module_names if module not in {"*", "all"}}
+    for name, param in model.named_parameters():
+        if train_all:
+            param.requires_grad_(True)
+            continue
+        for module in matched_counts:
+            if name == module or name.startswith(module + "."):
+                param.requires_grad_(True)
+                matched_counts[module] += param.numel()
+                break
+
+    missing = [module for module, count in matched_counts.items() if count == 0]
+    if missing:
+        raise ValueError(
+            "training.trainable_modules did not match any parameters: "
+            f"{missing}"
+        )
+
+    return module_names
+
+
+def trainable_parameters(model):
+    return [param for param in model.parameters() if param.requires_grad]
+
+
 def copy_spectrum_scales_to_model(model, dataset):
     """Copy per-(absorber Z, core level) spectrum scales into model buffers."""
     model.spectrum_scale_by_z_core.fill_(1.0)
@@ -800,16 +893,6 @@ def run_training(
     device = accelerator.device
     energy_grid_mode_from_data_config(data_config)
 
-    # AdamW optimizer with optional weight decay (equivalent to L2 regularization)
-    optimizer = optim.AdamW(model.parameters(), lr=config['lr'], weight_decay=config.get('weight_decay', 0.01))
-
-    # Reduce LR by half if validation loss doesn't decrease for patience//2 epochs
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='min', factor=0.5, patience=config['patience'] // 2
-    )
-    # Note: ReduceLROnPlateau requires a metric to step, so it should intentionally 
-    #       NOT be passed to accelerator.prepare(). We will step it manually.
-
     criterion = config['criterion']
     energy_grid = config['energy_grid']
     
@@ -820,19 +903,56 @@ def run_training(
     save_path = config.get('save_path')
     log_path = config.get('log_path')
     load_path = config.get('load_path')
+    load_mode = normalize_checkpoint_load_mode(config.get("load_mode"))
+    trainable_module_names = ["all"]
 
-    # Constants for logging
-    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    model_mem_gb = torch.cuda.memory_allocated(device) / 1024**3 if torch.cuda.is_available() and str(device).startswith('cuda') else 0
-
-    # Load checkpoint if provided
-    if load_path and os.path.exists(load_path):
+    checkpoint = None
+    if load_path:
+        if not os.path.exists(load_path):
+            raise FileNotFoundError(f"training.load_path does not exist: {load_path}")
         if accelerator.is_main_process:
-            print(f"Loading checkpoint from {load_path}")
+            print(f"Loading checkpoint from {load_path} ({load_mode})")
+        runtime_buffers = capture_runtime_buffers(model) if load_mode == "finetune" else None
         checkpoint = torch.load(load_path, map_location=device)
-        
-        # Checkpoint is a dict with 'model_state_dict'
         load_model_weights(model, checkpoint['model_state_dict'])
+        if load_mode == "finetune":
+            restore_runtime_buffers(model, runtime_buffers)
+            trainable_module_names = set_finetune_trainable_modules(
+                model,
+                config.get("trainable_modules"),
+            )
+            if accelerator.is_main_process:
+                print(
+                    "Initialized fine-tuning from checkpoint; trainable modules: "
+                    f"{', '.join(trainable_module_names)}"
+                )
+        elif load_mode == "resume":
+            checkpoint_trainable_modules = checkpoint.get("trainable_modules")
+            if checkpoint_trainable_modules and checkpoint_trainable_modules != ["all"]:
+                trainable_module_names = set_finetune_trainable_modules(
+                    model,
+                    checkpoint_trainable_modules,
+                )
+
+    params_to_optimize = trainable_parameters(model)
+    if not params_to_optimize:
+        raise ValueError("no trainable parameters remain after applying fine-tune settings")
+
+    # AdamW optimizer with optional weight decay (equivalent to L2 regularization)
+    optimizer = optim.AdamW(
+        params_to_optimize,
+        lr=config['lr'],
+        weight_decay=config.get('weight_decay', 0.01),
+    )
+
+    # Reduce LR by half if validation loss doesn't decrease for patience//2 epochs
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='min', factor=0.5, patience=config['patience'] // 2
+    )
+    # Note: ReduceLROnPlateau requires a metric to step, so it should intentionally
+    #       NOT be passed to accelerator.prepare(). We will step it manually.
+
+    if checkpoint is not None and load_mode == "resume":
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch']
@@ -840,6 +960,11 @@ def run_training(
         best_val_loss = checkpoint['best_val_loss']
         if accelerator.is_main_process:
             print(f"Resuming training from epoch {start_epoch + 1}, step {global_step}")
+
+    # Constants for logging
+    total_params = sum(p.numel() for p in model.parameters())
+    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    model_mem_gb = torch.cuda.memory_allocated(device) / 1024**3 if torch.cuda.is_available() and str(device).startswith('cuda') else 0
 
     if final_val_loader is None:
         model, optimizer, train_loader, val_loader = accelerator.prepare(
@@ -903,7 +1028,10 @@ def run_training(
                 f.write(f"Validation Graphs: {config.get('val_size', 'unknown')}\n")
                 f.write(f"Final Validation Graphs: {config.get('final_val_size', 0)}\n")
                 f.write(f"Scalar Target: {config.get('pred_E0_target', 'energy_origin')}\n")
-                f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
+                f.write(f"Checkpoint Load Mode: {load_mode if load_path else 'scratch'}\n")
+                f.write(f"Trainable Modules: {', '.join(trainable_module_names)}\n")
+                f.write(f"Trainable Parameters: {num_params/1e6:.2f}M\n")
+                f.write(f"Total Parameters: {total_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
                 f.write("Scalar loss columns are lambda_e0-weighted per-(Z, core-level) normalized L1; scalar MAE eV columns are unnormalized absolute errors.\n")
                 f.write("-" * 40 + "\n")
@@ -1039,6 +1167,8 @@ def run_training(
                     'data_config': data_config,
                     'spectrum_normalization': data_config["spectrum_normalization"],
                     'inference_config': inference_config,
+                    'checkpoint_load_mode': load_mode if load_path else 'scratch',
+                    'trainable_modules': trainable_module_names,
                     'run_dir': config.get('run_dir'),
                 }, save_path)
         else:
@@ -1295,6 +1425,8 @@ def main(cfg: DictConfig):
         'energy_grid': energy_grid,
         'save_path': resolve_run_artifact_path(cfg.training.save_path, run_dir) if cfg.training.save_path else None,
         'load_path': hydra.utils.to_absolute_path(cfg.training.load_path) if cfg.training.get('load_path') else None,
+        'load_mode': cfg.training.get('load_mode', 'resume'),
+        'trainable_modules': cfg.training.get('trainable_modules', ['readout_moe']),
         'log_path': resolve_run_artifact_path(cfg.training.log_path, run_dir) if cfg.training.get('log_path') else None,
         'run_dir': run_dir,
         'validation_plot_dir': os.path.join(run_dir, "validation_plots"),

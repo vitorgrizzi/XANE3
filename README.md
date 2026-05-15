@@ -316,6 +316,22 @@ Set `number_of_steps: null` to train by full epochs instead. When `number_of_ste
 is set, loss annealing uses `warmup_steps` and `fade_steps`; when it is null,
 annealing uses `warmup_epochs` and `fade_epochs`.
 
+To fine-tune from a pretrained checkpoint, set `training.load_path` and switch
+`training.load_mode` to `"finetune"`. In fine-tune mode, model weights are
+initialized from the checkpoint, dataset-derived normalization/support buffers
+are kept from the current training dataset, optimizer and scheduler state are
+restarted, and only `training.trainable_modules` are trainable.
+
+```yaml
+training:
+  load_path: "/path/to/pretrained_best_model.pt"
+  load_mode: "finetune"
+  trainable_modules: ["readout_moe"]
+```
+
+The default `load_mode: "resume"` is for continuing the same run and restores
+optimizer, scheduler, epoch, step, and best-validation state.
+
 Derivative losses can be normalized to a reference energy spacing so the same
 regularization strengths remain comparable across grids:
 
@@ -436,6 +452,7 @@ Notes:
 - Set `training.number_of_steps` to stop by optimizer updates instead of full epochs.
 - `data.num_workers` is DataLoader workers per training process. With four GPU processes and `num_workers: 1`, the job creates four DataLoader workers. `num_workers: 0` loads inside each rank process with no background prefetch.
 - `training.save_path` defaults to `best_model.pt`, resolved inside the current run directory unless an absolute path is provided.
+- `training.load_path` defaults to exact continuation with `load_mode: "resume"`; set `load_mode: "finetune"` with `trainable_modules: ["readout_moe"]` for readout-only fine-tuning.
 - `training.log_path` defaults to `training.log`, resolved inside the current run directory unless an absolute path is provided.
 - `training.num_val_samples` controls the validation plot generated after training.
 - `training.mixed_precision` is passed to Hugging Face Accelerate; `training.allow_tf32` sets PyTorch's process-wide CUDA TF32 backend flags.
