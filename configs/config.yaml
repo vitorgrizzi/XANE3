@@ -9,10 +9,10 @@ model:
   mul_1: 16     # number of basis functions for l=1
   mul_2: 8      # number of basis functions for l=2
   radial_basis_type: "bessel" # type of radial basis functions to use, can be "bessel" or "gaussian"
-  equivariance_backend: "e3nn" # "e3nn" uses the standard e3nn TP; "cueq" uses cuEquivariance fused TP kernels
+  equivariance_backend: "cueq" # "e3nn" uses the standard e3nn TP; "cueq" uses cuEquivariance fused TP kernels
   num_radial: 16 # number of radial basis functions used to encode interatomic distances 
-  spectrum_readout: "gaussian" # "gaussian" predicts basis coefficients; "direct" predicts one intensity per energy bin
-  global_bg: true # whether to use a global background for the edge step if "gaussian" readout
+  spectrum_readout: "direct" # "gaussian" predicts basis coefficients; "direct" predicts one intensity per energy bin
+  global_bg: false # whether to use a global background for the edge step if "gaussian" readout
   basis_scales: [0.1, 0.5, 1.0, 2.0, 4.0] # intial variances of readout Gaussian basis functions if "gaussian" readout
   num_basis: 200  # number of Gaussian basis functions if "gaussian" readout
   readout_moe_num_experts: 4 # number of absorber-Z-routed readout experts; 1 is a single shared readout MLP
@@ -57,7 +57,7 @@ data:
   train_indices_path: null # optional training index file; generate indices paths with `src/data/make_splits.py`
   val_indices_path: null # optional per-epoch validation index file
   final_val_indices_path: null # optional final validation index file
-  num_workers: 3 # DataLoader worker processes per training process/GPU; 0 loads in the rank process
+  num_workers: 4 # DataLoader worker processes per training process/GPU; 0 loads in the rank process
   split_seed: 42 # seed for fallback random train/validation split when no index files are given
   val_fraction: 0.2 # fallback validation fraction when no index files are given
   preprocessing:
@@ -66,9 +66,9 @@ data:
     backend: "on_disk" # "on_disk" for large/distributed datasets, "in_memory" for small .pt caches
     on_disk_backend: "sqlite" # PyG OnDiskDataset backend
     r_max: 5.0 # maximum graph radius
-    energy_grid_mode: "native" # "fixed" interpolates to model.emin/emax; "native" masks per-row support and saves train-split support counts
+    energy_grid_mode: "fixed" # "fixed" interpolates to model.emin/emax; "native" masks per-row support and saves train-split support counts
     filter_multiple_absorbers: false # if true, keep only rows with exactly one tagged absorber atom
-    spectrum_normalization: "per_element" # "edge_step", "per_element", "per_spectrum", or "none"
+    spectrum_normalization: "per_spectrum" # "edge_step", "per_element", "per_spectrum", or "none"
     spectrum_percentile: 99.0 # percentile scale for "per_spectrum" normalization
     spectrum_max_after_normalization: 2.0 # skip "per_spectrum" rows whose normalized max exceeds this value
     core_level_to_id: # stable spectroscopy core-level ids; discover labels with src/data/scan_core_levels.py
