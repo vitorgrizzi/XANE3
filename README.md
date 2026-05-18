@@ -310,11 +310,25 @@ training:
   number_of_steps: 50000
   warmup_steps: 5000
   fade_steps: 5000
+  ema:
+    enabled: true
+    decay: 0.999
+    start_step: null
+    validate: true
 ```
 
 Set `number_of_steps: null` to train by full epochs instead. When `number_of_steps`
 is set, loss annealing uses `warmup_steps` and `fade_steps`; when it is null,
 annealing uses `warmup_epochs` and `fade_epochs`.
+
+When EMA is enabled, `start_step: null` starts the moving average after the
+annealed loss reaches full strength. With `validate: true`, validation,
+checkpoint selection, final validation, inference, and validation plots use the
+EMA weights once initialized. The same checkpoint also stores the raw training
+weights separately so `load_mode: "resume"` can continue the optimizer state
+without replacing live weights by the averaged copy. EMA-enabled resume is
+strict: the checkpoint must contain `ema_state_dict`; older non-EMA checkpoints
+should be loaded with `ema.enabled: false` or used only as fine-tune seeds.
 
 To fine-tune from a pretrained checkpoint, set `training.load_path` and switch
 `training.load_mode` to `"finetune"`. In fine-tune mode, model weights are
@@ -450,6 +464,7 @@ Notes:
 - With `energy_grid_mode: "native"`, native targets are interpolated onto the global model grid during training and validation, and bins outside each sample's real energy support are masked out of the spectrum, gradient, and Laplacian losses. Fixed mode does not use this mask because every target already covers the shared grid.
 - Direct-readout checkpoints are tied to their processed bin count and configured relative-energy span for standalone inference.
 - Set `training.number_of_steps` to stop by optimizer updates instead of full epochs.
+- `training.ema` controls exponential moving average checkpoints; when active, `model_state_dict` stores the selected inference weights and `raw_model_state_dict` is kept for exact training resume.
 - `data.num_workers` is DataLoader workers per training process. With four GPU processes and `num_workers: 1`, the job creates four DataLoader workers. `num_workers: 0` loads inside each rank process with no background prefetch.
 - `training.save_path` defaults to `best_model.pt`, resolved inside the current run directory unless an absolute path is provided.
 - `training.load_path` defaults to exact continuation with `load_mode: "resume"`; set `load_mode: "finetune"` with `trainable_modules: ["readout_moe"]` for readout-only fine-tuning.

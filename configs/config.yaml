@@ -39,6 +39,11 @@ training:
   fade_epochs: 15 # number of epochs to linearly ramp up derivative penalties when training by epochs
   warmup_steps: 5000 # optional pure-MSE optimizer steps when number_of_steps is set; defaults to warmup_epochs * steps_per_epoch
   fade_steps: 5000 # optional ramp optimizer steps when number_of_steps is set; defaults to fade_epochs * steps_per_epoch
+  ema:
+    enabled: true # track an exponential moving average of model weights
+    decay: 0.999 # smoothing factor for EMA updates after each optimizer step
+    start_step: null # null starts after warmup_steps + fade_steps when loss annealing is enabled
+    validate: true # validate/checkpoint EMA weights once the moving average is initialized
   patience: 15 # number of validation rounds to wait for improvement before stopping
   grad_clip: 5.0 # gradient clipping value
   mixed_precision: "bf16" # Accelerate mixed precision mode: "no", "fp16", or "bf16"

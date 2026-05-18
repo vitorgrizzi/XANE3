@@ -542,6 +542,191 @@ def trainable_parameters(model):
     return [param for param in model.parameters() if param.requires_grad]
 
 
+def normalize_ema_config(value):
+    cfg = dict(value or {})
+    enabled = bool(cfg.get("enabled", False))
+    decay = float(cfg.get("decay", 0.999))
+    if not 0.0 < decay < 1.0:
+        raise ValueError(f"training.ema.decay must be between 0 and 1, got {decay}")
+
+    start_step = cfg.get("start_step")
+    if start_step is not None:
+        start_step = int(start_step)
+        if start_step < 0:
+            raise ValueError(
+                f"training.ema.start_step must be >= 0 when set, got {start_step}"
+            )
+
+    return {
+        "enabled": enabled,
+        "decay": decay,
+        "start_step": start_step,
+        "validate": bool(cfg.get("validate", True)),
+    }
+
+
+def resolve_ema_start_step(ema_config, training_config, steps_per_epoch, step_based):
+    if ema_config["start_step"] is not None:
+        return ema_config["start_step"]
+    if not training_config.get("use_loss_annealing", False):
+        return 0
+    if step_based:
+        warmup_steps, fade_steps = resolve_step_annealing_config(
+            training_config, steps_per_epoch
+        )
+        return warmup_steps + fade_steps
+    warmup_epochs = int(training_config.get("warmup_epochs", 0))
+    fade_epochs = int(training_config.get("fade_epochs", 1))
+    return (warmup_epochs + fade_epochs) * steps_per_epoch
+
+
+def clone_state_dict(state_dict):
+    return {
+        key: value.detach().clone() if torch.is_tensor(value) else value
+        for key, value in state_dict.items()
+    }
+
+
+class ModelEMA:
+    def __init__(self, decay, start_step=0):
+        self.decay = float(decay)
+        self.start_step = int(start_step)
+        self.shadow = {}
+        self.num_updates = 0
+
+    @staticmethod
+    def tracked_parameters(model):
+        for name, param in model.named_parameters():
+            if torch.is_floating_point(param):
+                yield name, param
+
+    def is_ready(self):
+        return bool(self.shadow)
+
+    @torch.no_grad()
+    def update(self, model, global_step):
+        if global_step < self.start_step:
+            return False
+
+        if not self.shadow:
+            self.shadow = {
+                name: param.detach().clone()
+                for name, param in self.tracked_parameters(model)
+            }
+        else:
+            for name, param in self.tracked_parameters(model):
+                if name not in self.shadow:
+                    raise KeyError(f"EMA state is missing parameter {name!r}")
+                self.shadow[name].mul_(self.decay).add_(
+                    param.detach(), alpha=1.0 - self.decay
+                )
+        self.num_updates += 1
+        return True
+
+    @torch.no_grad()
+    def apply_to(self, model):
+        if not self.shadow:
+            raise RuntimeError("EMA weights are not initialized yet")
+
+        backup = {}
+        for name, param in self.tracked_parameters(model):
+            if name not in self.shadow:
+                raise KeyError(f"EMA state is missing parameter {name!r}")
+            backup[name] = param.detach().clone()
+            param.copy_(self.shadow[name].to(device=param.device, dtype=param.dtype))
+        return backup
+
+    @torch.no_grad()
+    def restore(self, model, backup):
+        params = dict(self.tracked_parameters(model))
+        for name, value in backup.items():
+            params[name].copy_(value)
+
+    def state_dict(self):
+        return {
+            "shadow": {
+                name: value.detach().cpu().clone()
+                for name, value in self.shadow.items()
+            },
+            "decay": self.decay,
+            "start_step": self.start_step,
+            "num_updates": self.num_updates,
+        }
+
+    def load_state_dict(self, state_dict, model):
+        shadow = state_dict.get("shadow")
+        if shadow is None:
+            raise ValueError("EMA checkpoint state is missing the shadow weights")
+
+        params = dict(self.tracked_parameters(model))
+        if not shadow:
+            self.shadow = {}
+            self.num_updates = int(state_dict.get("num_updates", 0))
+            return
+
+        missing = [name for name in params if name not in shadow]
+        unexpected = [name for name in shadow if name not in params]
+        if missing or unexpected:
+            raise ValueError(
+                "EMA checkpoint state does not match model parameters: "
+                f"missing={missing}, unexpected={unexpected}"
+            )
+
+        self.shadow = {
+            name: shadow[name].detach().to(device=param.device, dtype=param.dtype).clone()
+            for name, param in params.items()
+        }
+        self.num_updates = int(state_dict.get("num_updates", 0))
+
+
+def selected_checkpoint_state_dict(model, accelerator, ema, checkpoint_model):
+    if checkpoint_model == "raw":
+        return clone_state_dict(accelerator.get_state_dict(model))
+    if checkpoint_model != "ema":
+        raise ValueError(f"unknown checkpoint_model {checkpoint_model!r}")
+
+    unwrapped_model = accelerator.unwrap_model(model)
+    backup = ema.apply_to(unwrapped_model)
+    try:
+        return clone_state_dict(accelerator.get_state_dict(model))
+    finally:
+        ema.restore(unwrapped_model, backup)
+
+
+def validate_selected_model(
+    model,
+    loader,
+    criterion,
+    device,
+    energy_grid,
+    accelerator,
+    data_config,
+    ema=None,
+    use_ema=False,
+):
+    checkpoint_model = "raw"
+    backup = None
+    unwrapped_model = accelerator.unwrap_model(model)
+    if ema is not None and use_ema and ema.is_ready():
+        backup = ema.apply_to(unwrapped_model)
+        checkpoint_model = "ema"
+
+    try:
+        metrics = validate(
+            model,
+            loader,
+            criterion,
+            device,
+            energy_grid,
+            accelerator,
+            data_config=data_config,
+        )
+    finally:
+        if backup is not None:
+            ema.restore(unwrapped_model, backup)
+    return metrics, checkpoint_model
+
+
 def copy_spectrum_scales_to_model(model, dataset):
     """Copy per-(absorber Z, core level) spectrum scales into model buffers."""
     model.spectrum_scale_by_z_core.fill_(1.0)
@@ -769,6 +954,7 @@ def train_epoch(
     steps_per_epoch,
     data_config,
     max_steps=None,
+    ema=None,
 ):
     model.train()
     energy_grid_mode = energy_grid_mode_from_data_config(data_config)
@@ -835,6 +1021,9 @@ def train_epoch(
 
         # Update model parameters with the gradients stored in .grad attribute computed by backpropagation
         optimizer.step() 
+        global_step += 1
+        if ema is not None:
+            ema.update(accelerator.unwrap_model(model), global_step)
         
         # The loss returned is the average over the batch (MSE with reduction='mean'), 
         # so we multiply by the number of graphs in the batch to get the total batch loss
@@ -846,7 +1035,6 @@ def train_epoch(
         total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
         total_e0_mae_ev += e0_mae.item() * n_graphs
         total_graphs += n_graphs
-        global_step += 1
         steps_ran += 1
         
     metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_e0_mae_ev, total_graphs], device=device)
@@ -914,7 +1102,15 @@ def run_training(
             print(f"Loading checkpoint from {load_path} ({load_mode})")
         runtime_buffers = capture_runtime_buffers(model) if load_mode == "finetune" else None
         checkpoint = torch.load(load_path, map_location=device)
-        load_model_weights(model, checkpoint['model_state_dict'])
+        state_key = "model_state_dict"
+        if load_mode == "resume" and checkpoint.get("checkpoint_model") == "ema":
+            state_key = "raw_model_state_dict"
+            if state_key not in checkpoint:
+                raise ValueError(
+                    "EMA checkpoint is missing raw_model_state_dict required "
+                    "for training resume"
+                )
+        load_model_weights(model, checkpoint[state_key])
         if load_mode == "finetune":
             restore_runtime_buffers(model, runtime_buffers)
             trainable_module_names = set_finetune_trainable_modules(
@@ -995,6 +1191,38 @@ def run_training(
         resolved_warmup_steps, resolved_fade_steps = resolve_step_annealing_config(
             config, steps_per_epoch
         )
+    ema_config = normalize_ema_config(config.get("ema"))
+    ema = None
+    if ema_config["enabled"]:
+        ema_config["start_step"] = resolve_ema_start_step(
+            ema_config, config, steps_per_epoch, step_based_training
+        )
+        ema = ModelEMA(
+            decay=ema_config["decay"],
+            start_step=ema_config["start_step"],
+        )
+        checkpoint_ema_state = (
+            checkpoint.get("ema_state_dict") if checkpoint is not None else None
+        )
+        if (
+            checkpoint is not None
+            and load_mode == "resume"
+        ):
+            if checkpoint_ema_state is None:
+                raise ValueError(
+                    "EMA is enabled, so resume checkpoints must include "
+                    "ema_state_dict. Regenerate the checkpoint with the current "
+                    "EMA-enabled trainer or set training.ema.enabled=false."
+                )
+            ema.load_state_dict(
+                checkpoint_ema_state, accelerator.unwrap_model(model)
+            )
+        if accelerator.is_main_process:
+            print(
+                "EMA enabled: "
+                f"decay={ema.decay}, start_step={ema.start_step}, "
+                f"validate={ema_config['validate']}"
+            )
 
     # Initialize local text log file if starting fresh
     if accelerator.is_main_process:
@@ -1019,6 +1247,14 @@ def run_training(
                     f.write(f"Warmup Steps: {resolved_warmup_steps}\n")
                     f.write(f"Fade Steps: {resolved_fade_steps}\n")
                 f.write(f"Patience: {config['patience']}\n")
+                if ema is None:
+                    f.write("EMA: disabled\n")
+                else:
+                    f.write(
+                        "EMA: enabled "
+                        f"(decay={ema.decay}, start_step={ema.start_step}, "
+                        f"validate={ema_config['validate']})\n"
+                    )
                 f.write(f"Mixed Precision: {config.get('mixed_precision', 'no')}\n")
                 f.write(f"Allow TF32: {config.get('allow_tf32', False)}\n")
                 f.write(f"Normalize Derivative Losses: {config.get('normalize_derivative_losses', False)}\n")
@@ -1069,11 +1305,12 @@ def run_training(
             steps_per_epoch=steps_per_epoch,
             max_steps=max_steps,
             data_config=data_config,
+            ema=ema,
         ) 
         if steps_ran == 0:
             break
         optimizer.zero_grad(set_to_none=True)
-        val_loss, val_mse, val_grad, val_lap, val_e0, val_e0_mae_ev = validate(
+        val_metrics, checkpoint_model = validate_selected_model(
             model,
             val_loader,
             criterion,
@@ -1081,7 +1318,10 @@ def run_training(
             energy_grid,
             accelerator,
             data_config=data_config,
+            ema=ema,
+            use_ema=ema_config["validate"] if ema is not None else False,
         )
+        val_loss, val_mse, val_grad, val_lap, val_e0, val_e0_mae_ev = val_metrics
         epoch_time_min = (time.time() - epoch_start) / 60
 
         annealing_complete = is_annealing_complete(
@@ -1107,9 +1347,10 @@ def run_training(
         
         if accelerator.is_main_process:
             step_text = f" | Step {global_step}/{max_steps}" if max_steps is not None else f" | Step {global_step}"
+            val_label = "Val EMA" if checkpoint_model == "ema" else "Val"
             print(
                 f"Epoch {epoch+1}/{total_epochs}{step_text} | "
-                f"Train: {train_loss:.4f} | Val: {val_loss:.4f} | "
+                f"Train: {train_loss:.4f} | {val_label}: {val_loss:.4f} | "
                 f"Time: {epoch_time_min:.2f}m | LR: {current_lr:.2e}"
             )
             
@@ -1135,7 +1376,9 @@ def run_training(
                     "lambda_lap": criterion.lambda_lap,
                     "lr": current_lr,
                     "gpu_mem_gb": get_gpu_memory(),
-                    "epoch_time_min": epoch_time_min
+                    "epoch_time_min": epoch_time_min,
+                    "ema_active": 1 if checkpoint_model == "ema" else 0,
+                    "ema_updates": ema.num_updates if ema is not None else 0,
                 })
                 
             # Log to local text file
@@ -1154,9 +1397,9 @@ def run_training(
             best_val_loss = val_loss
             epochs_without_improvement = 0
             if save_path and accelerator.is_main_process:
-                # Use Accelerate's helper to get the unwrapped state dict cleanly
-                state_dict = accelerator.get_state_dict(model)
-                torch.save({
+                raw_state_dict = clone_state_dict(accelerator.get_state_dict(model))
+                state_dict = raw_state_dict
+                checkpoint_payload = {
                     'epoch': epoch + 1,
                     'global_step': global_step,
                     'model_state_dict': state_dict,
@@ -1170,7 +1413,20 @@ def run_training(
                     'checkpoint_load_mode': load_mode if load_path else 'scratch',
                     'trainable_modules': trainable_module_names,
                     'run_dir': config.get('run_dir'),
-                }, save_path)
+                    'checkpoint_model': checkpoint_model,
+                }
+                if ema is not None:
+                    checkpoint_payload['ema_config'] = dict(ema_config)
+                    checkpoint_payload['ema_state_dict'] = ema.state_dict()
+                    if checkpoint_model == "ema":
+                        checkpoint_payload['raw_model_state_dict'] = raw_state_dict
+                        checkpoint_payload['model_state_dict'] = selected_checkpoint_state_dict(
+                            model,
+                            accelerator,
+                            ema,
+                            checkpoint_model,
+                        )
+                torch.save(checkpoint_payload, save_path)
         else:
             if annealing_complete:
                 epochs_without_improvement += 1
@@ -1185,7 +1441,8 @@ def run_training(
         if save_path and os.path.exists(save_path):
             checkpoint = torch.load(save_path, map_location=device)
             load_model_weights(accelerator.unwrap_model(model), checkpoint["model_state_dict"])
-            final_source = f"best checkpoint: {save_path}"
+            checkpoint_model = checkpoint.get("checkpoint_model", "raw")
+            final_source = f"best {checkpoint_model} checkpoint: {save_path}"
         accelerator.wait_for_everyone()
         optimizer.zero_grad(set_to_none=True)
         final_metrics = validate(
@@ -1446,6 +1703,11 @@ def main(cfg: DictConfig):
         'fade_epochs': cfg.training.get('fade_epochs', 1),
         'warmup_steps': cfg.training.get('warmup_steps'),
         'fade_steps': cfg.training.get('fade_steps'),
+        'ema': (
+            OmegaConf.to_container(cfg.training.ema, resolve=True)
+            if 'ema' in cfg.training
+            else {}
+        ),
         'mixed_precision': mixed_precision,
         'allow_tf32': allow_tf32,
         'pred_E0_target': pred_E0_target,
