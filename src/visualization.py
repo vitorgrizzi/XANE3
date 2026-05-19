@@ -14,6 +14,16 @@ DEFAULT_INFERENCE_CONFIG = {
 VALID_E0_SOURCES = {"predicted", "stored"}
 
 
+def _format_mse(mse):
+    if not np.isfinite(mse):
+        return "nan"
+    return f"{mse:.4g}"
+
+
+def _validation_plot_in_raw_units(model):
+    return getattr(model, "spectrum_normalization", None) == "per_element"
+
+
 def _inference_e0_source(inference_config):
     cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
     source = cfg.get("e0_source", "predicted")
@@ -186,8 +196,11 @@ def generate_validation_plots(
                     data.y,
                     sample_energy_grid.to(device=data.y.device, dtype=data.y.dtype),
                 )
-            spectra_pred = unscale_spectra(data, spectra_pred, model=model)
-            spectra_true = unscale_spectra(data, spectra_true, model=model)
+            metric_pred = spectra_pred.cpu().squeeze().numpy()
+            metric_true = spectra_true.cpu().squeeze().numpy()
+            if _validation_plot_in_raw_units(model):
+                spectra_pred = unscale_spectra(data, spectra_pred, model=model)
+                spectra_true = unscale_spectra(data, spectra_true, model=model)
             spectrum_pred = spectra_pred.cpu().squeeze().numpy()
             spectrum_true = spectra_true.cpu().squeeze().numpy()
             if target_mask is not None:
@@ -195,16 +208,16 @@ def generate_validation_plots(
                 spectrum_true_for_plot = spectrum_true.copy()
                 spectrum_true_for_plot[~mask_np] = np.nan
                 if np.any(mask_np):
-                    mse = np.mean((spectrum_true[mask_np] - spectrum_pred[mask_np])**2)
+                    mse = np.mean((metric_true[mask_np] - metric_pred[mask_np])**2)
                 else:
                     mse = np.nan
             else:
                 spectrum_true_for_plot = spectrum_true
-                mse = np.mean((spectrum_true - spectrum_pred)**2)
+                mse = np.mean((metric_true - metric_pred)**2)
             energies = sample_energy_grid.cpu().squeeze().numpy()
         
         # Build title with optional absolute-origin information
-        title = f"Val Index: {idx}\nMSE: {mse:.4f}"
+        title = f"Val Index: {idx}\nMSE: {_format_mse(mse)}"
         
         e0_plot, axis_cfg = _resolve_plot_e0(
             data, e0_pred, model, val_dataset, inference_config

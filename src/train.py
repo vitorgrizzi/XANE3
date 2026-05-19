@@ -803,8 +803,8 @@ def format_metric_line(label, metrics):
     loss, mse, grad, lap, e0, e0_mae_ev_value = metrics
     return (
         f"{label}: loss={loss:.6f}, mse={mse:.6f}, "
-        f"grad={grad:.6f}, lap={lap:.6f}, scalar_loss={e0:.6f}, "
-        f"scalar_mae_ev={e0_mae_ev_value:.4f}"
+        f"grad={grad:.6f}, lap={lap:.6f}, e0_loss={e0:.6f}, "
+        f"e0_mae_ev={e0_mae_ev_value:.4f}"
     )
 
 
@@ -1269,9 +1269,9 @@ def run_training(
                 f.write(f"Trainable Parameters: {num_params/1e6:.2f}M\n")
                 f.write(f"Total Parameters: {total_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
-                f.write("Scalar loss columns are lambda_e0-weighted per-(Z, core-level) normalized L1; scalar MAE eV columns are unnormalized absolute errors.\n")
+                f.write("E0 loss columns are lambda_e0-weighted per-(Z, core-level) normalized L1; E0 MAE [eV] columns are unnormalized absolute errors.\n")
                 f.write("-" * 40 + "\n")
-                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T Scalar Loss':<13} {'V Scalar Loss':<13} {'T Scalar MAE':<13} {'V Scalar MAE':<13} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0 Loss':<13} {'V E0 Loss':<13} {'T E0 MAE [eV]':<15} {'V E0 MAE [eV]':<15} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
                 f.write("-" * 214 + "\n")
         elif log_path and start_epoch > 0:
             with open(log_path, 'a') as f:
@@ -1389,7 +1389,7 @@ def run_training(
                         f"{epoch+1:<8} {global_step:<10} {train_loss:<12.4f} {val_loss:<12.4f} "
                         f"{train_mse:<12.4f} {val_mse:<12.4f} {train_grad:<12.4f} {val_grad:<12.4f} "
                         f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<12.4f} {val_e0:<12.4f} "
-                        f"{train_e0_mae_ev:<13.4f} {val_e0_mae_ev:<13.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
+                        f"{train_e0_mae_ev:<15.4f} {val_e0_mae_ev:<15.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
                     )
             
         # Checkpointing
