@@ -1,6 +1,6 @@
-# XANE(3)
+# E3GNN-XANES
 
-E3GNN-XANES is an E(3)-equivariant graph neural network for predicting X-ray Absorption Near Edge Structure (XANES) spectra from periodic atomistic structures. It builds PBC-aware PyTorch Geometric graphs from ASE structures, pools over tagged absorber atoms, and predicts spectra either from learned coefficients over a multi-scale Gaussian basis or directly over processed energy bins.
+E3GNN-XANES is an E(3)-equivariant graph neural network for predicting X-ray Absorption Near Edge Structure (XANES) spectra from periodic atomistic structures. It builds PBC-aware PyTorch Geometric graphs from ASE structures, pools over tagged absorber atoms, conditions on absorber element and spectroscopic core level, and predicts spectra directly over processed energy bins by default. A Gaussian-basis spectrum readout is still available for experiments that need a continuous readout basis.
 
 ## What Is Implemented
 
@@ -8,7 +8,9 @@ E3GNN-XANES is an E(3)-equivariant graph neural network for predicting X-ray Abs
 - Absorber masks from ASE atom tags, including support for single-site and multi-site absorber masks.
 - E(3)-equivariant message passing with `e3nn` irreps and tensor-product interaction blocks.
 - Absorber-query attention pooling for absorber-conditioned spectral context.
-- Multi-scale Gaussian spectral basis plus a configurable learned sigmoid edge background.
+- Direct spectrum readout by default, with an optional multi-scale Gaussian basis readout and configurable learned sigmoid edge background.
+- Absorber-Z-routed readout experts through `ReadoutMoEHead`.
+- First-class `core_level` conditioning for mixed K/L datasets.
 - Composite training loss with intensity MSE, first-derivative matching, second-derivative matching, and absolute-origin prediction enabled by default.
 - PyG on-disk graph caches for large datasets and distributed training.
 - Fixed index-split generation for small/medium tuning subsets plus tune/final validation sets.
@@ -27,15 +29,18 @@ E3GNN_xanes/
 |   |-- data/
 |   |   |-- assemble_dataset.py     # FDMNES directory tree -> ASE SQLite DB
 |   |   |-- assemble_mp_dataset.py  # Materials Project XAS -> ASE SQLite DB
+|   |   |-- core_levels.py          # Canonical K/L core-level labels and ids
 |   |   |-- dataset.py              # ASE DB / ASE Atoms -> PyG graphs
 |   |   |-- make_splits.py          # Fixed train/tune/final split index files
 |   |   |-- preprocess.py           # Manual PyG cache generation
+|   |   |-- scan_core_levels.py     # Inspect core-level labels in raw ASE DBs
 |   |   `-- utils.py                # Spectrum normalization and E0 diagnostics
 |   |-- model/
 |   |   |-- basis.py                # Multi-scale Gaussian basis and edge background
 |   |   |-- gnn.py                  # Main E3GNN architecture
 |   |   |-- layers.py               # Equivariant interaction blocks
-|   |   `-- pooling.py              # Absorber-query attention
+|   |   |-- pooling.py              # Absorber-query attention
+|   |   `-- readout.py              # Absorber-Z-routed readout heads
 |   |-- eval_validation.py          # Validation plotting helper
 |   |-- inference.py                # Checkpoint loading and prediction CLI
 |   |-- loss.py                     # Spectrum loss
@@ -53,8 +58,8 @@ E3GNN_xanes/
 The pinned requirements currently target Python 3.12, PyTorch 2.8.0, CUDA 12.8, and matching PyG wheels.
 
 ```bash
-conda create -n gnn_xanes python=3.12
-conda activate gnn_xanes
+conda create -n gnn_env python=3.12
+conda activate gnn_env
 pip install -r requirements.txt
 pip install -e .
 ```
@@ -199,7 +204,7 @@ absorber node input and in the graph readout.
 
 ## Train
 
-Edit `configs/config.yaml` so the model span and data block match the processed graph cache:
+Edit `configs/config.yaml` so the model span and data block match the processed graph cache. For the current direct-readout, mixed-core workflow, the important fields look like:
 
 ```yaml
 model:
@@ -211,7 +216,8 @@ model:
   emin: -5.0
   emax: 45.0
   num_energy_points: 180
-  spectrum_readout: "gaussian" # or "direct"
+  spectrum_readout: "direct" # "gaussian" predicts basis coefficients instead
+  readout_moe_num_experts: 4
 
 data:
   root: "/path/to/graph_cache_root"
@@ -221,8 +227,8 @@ data:
     backend: "on_disk"
     on_disk_backend: "sqlite"
     r_max: 5.0
-    energy_grid_mode: "native"
-    spectrum_normalization: "per_element"
+    energy_grid_mode: "native" # current template default is "fixed"; use "native" for masked variable-support training
+    spectrum_normalization: "per_element" # current template default is "per_spectrum"; use this for shared element/core scales
     core_level_to_id:
       K: 0
       L1: 1
@@ -361,12 +367,12 @@ that reference grid. On other grids, the gradient loss is scaled by
 `(dE / reference_dE)^2` and the
 Laplacian loss by `(dE / reference_dE)^4`.
 
-On A100-class GPUs, the default training config uses BF16 mixed precision and allows TF32 kernels for remaining fp32 CUDA matmul/cuDNN operations:
+On A100-class GPUs, the default training config uses BF16 mixed precision. The current template leaves TF32 disabled because it was faster in local tests for this model, but the knob is explicit so it can be benchmarked per machine:
 
 ```yaml
 training:
   mixed_precision: "bf16" # use "no" for full fp32 or "fp16" for fp16 AMP
-  allow_tf32: true
+  allow_tf32: false
 ```
 
 The message-passing tensor product backend is controlled by the model config:
@@ -398,15 +404,18 @@ Single-process training:
 python src/train.py --config configs/config.yaml
 ```
 
-By default, each training launch creates a new run directory under the
-configured dataset root: `<data.root>/runs/run1/`, then `run2/`, `run3/`, and
-so on. If you prefer to create the run directory yourself, set it explicitly in
-the config:
+The current template sets `training.run_dir: "./"`, so relative artifacts are
+written under the directory where training is launched. For HPC jobs, the
+cleanest pattern is to create a run directory before submission, put or point
+the config there, and set `training.run_dir` to that same path:
 
 ```yaml
 training:
   run_dir: "/path/to/runs/run42"
 ```
+
+If `training.run_dir` is null and `E3GNN_RUN_DIR` is not set, the trainer
+creates the next available `<data.root>/runs/runN/` directory automatically.
 
 Relative artifact paths in the `training` block are resolved inside the
 selected run directory, so the default outputs are:
@@ -534,6 +543,12 @@ Losses and MSE values are computed on the relative, normalized target spectra. T
 
 ## Tests And Checks
 
+Activate the environment before running tests or helper scripts:
+
+```bash
+conda activate gnn_env
+```
+
 The data pipeline smoke test builds a small temporary ASE DB and verifies the generated PBC-aware graphs:
 
 ```bash
@@ -550,13 +565,13 @@ Some helper scripts in `tests/` are exploratory checks rather than polished pyte
 
 ## Model Summary
 
-The default spectrum readout predicts spectral basis coefficients from absorber-centered invariant features:
+The current default spectrum readout predicts one intensity per processed energy bin from absorber-centered invariant features. Set `model.spectrum_readout: "gaussian"` to instead predict spectral basis coefficients:
 
 ```text
 spectrum(E) = sum_k coeff_k * basis_k(E)
 ```
 
-The basis is a set of fixed-width Gaussian groups with learnable centers, optionally augmented with a learnable sigmoid-like background term. Set `model.spectrum_readout: "direct"` to replace the basis with a head that predicts one intensity per processed relative-energy bin. The training objective is the same in both modes:
+The Gaussian basis is a set of fixed-width Gaussian groups with learnable centers, optionally augmented with a learnable sigmoid-like background term. The training objective is the same in both readout modes:
 
 ```text
 L = MSE(y_pred, y_true)
