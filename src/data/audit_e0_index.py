@@ -422,18 +422,40 @@ def format_value(value):
     return str(value)
 
 
-def write_tsv(rows, output_path=None):
+def align_column(column, value):
+    if column in {"element", "core_label"}:
+        return value.ljust
+    return value.rjust
+
+
+def format_table(rows, columns, padding=2):
+    rendered_rows = [
+        {column: format_value(row[column]) for column in columns}
+        for row in rows
+    ]
+    widths = {
+        column: max([len(column)] + [len(row[column]) for row in rendered_rows])
+        for column in columns
+    }
+    separator = " " * padding
+    lines = [
+        separator.join(align_column(column, column)(widths[column]) for column in columns)
+    ]
+    lines.extend(
+        separator.join(
+            align_column(column, row[column])(widths[column]) for column in columns
+        )
+        for row in rendered_rows
+    )
+    return "\n".join(lines) + "\n"
+
+
+def write_table(rows, output_path=None):
     columns = [
-        "group",
-        "absorber_z",
         "element",
-        "core_level",
         "core_label",
         "n_total",
         "n_valid",
-        "missing_e0",
-        "outside_grid",
-        "invalid_grid",
         "index_mean",
         "index_std",
         "index_min",
@@ -441,21 +463,14 @@ def write_tsv(rows, output_path=None):
         "index_p50",
         "index_p95",
         "index_max",
-        "nearest_index_mode",
-        "nearest_index_mode_frac",
         "relative_e0_mean_eV",
         "relative_e0_std_eV",
         "relative_e0_min_eV",
         "relative_e0_max_eV",
         "energy_min_mean_eV",
         "energy_max_mean_eV",
-        "num_points_mean",
-        "num_points_min",
-        "num_points_max",
     ]
-    lines = ["\t".join(columns)]
-    lines.extend("\t".join(format_value(row[col]) for col in columns) for row in rows)
-    text = "\n".join(lines) + "\n"
+    text = format_table(rows, columns)
     if output_path is None:
         print(text, end="")
         return
@@ -475,7 +490,7 @@ def parse_args():
     )
     parser.add_argument("--raw-db", default=None, help="Raw ASE DB to audit before preprocessing.")
     parser.add_argument("--root", default=None, help="Dataset root for a processed cache.")
-    parser.add_argument("--output", default=None, help="Optional TSV output path.")
+    parser.add_argument("--output", default=None, help="Optional output table path.")
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--group-by", choices=["z", "z_core"], default="z")
     parser.add_argument("--no-progress", action="store_true")
@@ -523,7 +538,7 @@ def main():
         dataset, _, fixed_grid, core_level_to_id = build_processed_dataset(args, cfg)
         groups = scan_processed_dataset(dataset, fixed_grid, core_level_to_id, args)
 
-    write_tsv(summarize_groups(groups), args.output)
+    write_table(summarize_groups(groups), args.output)
 
 
 if __name__ == "__main__":
