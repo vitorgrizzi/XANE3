@@ -17,7 +17,7 @@ VALID_E0_SOURCES = {"predicted", "stored"}
 def _format_mse(mse):
     if not np.isfinite(mse):
         return "nan"
-    return f"{mse:.4g}"
+    return f"{mse:.1e}".replace("e-0", "e-").replace("e+0", "e+")
 
 
 def _validation_plot_in_raw_units(model):
@@ -216,17 +216,13 @@ def generate_validation_plots(
                 mse = np.mean((metric_true - metric_pred)**2)
             energies = sample_energy_grid.cpu().squeeze().numpy()
         
-        # Build title with optional absolute-origin information
+        # Keep titles compact; the resolved origin only shifts the plotted x-axis.
         title = f"Val Index: {idx}\nMSE: {_format_mse(mse)}"
         
-        e0_plot, axis_cfg = _resolve_plot_e0(
+        e0_plot, _ = _resolve_plot_e0(
             data, e0_pred, model, val_dataset, inference_config
         )
         energies_plot = energies + e0_plot if e0_plot is not None else energies
-        if e0_plot is not None:
-            title += f"\nOrigin ({axis_cfg.get('e0_source', 'predicted')}): {e0_plot:.2f}"
-        elif axis_cfg.get("energy_axis") == "absolute":
-            title += "\nrelative axis (origin unavailable)"
         
         plot_spectra_comparison(
             energies_plot, 
