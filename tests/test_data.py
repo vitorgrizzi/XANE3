@@ -803,6 +803,31 @@ def test_xanes_on_disk_dataset():
         assert os.path.exists(e0_cache_path)
 
         dataset.close()
+        dataset = None
+        os.remove(e0_cache_path)
+        stale_lock_path = f"{e0_cache_path}.lock"
+        with open(stale_lock_path, "w", encoding="utf-8") as lock_file:
+            lock_file.write("stale lock from interrupted run\n")
+
+        dataset = XANESOnDiskDataset(
+            root=root,
+            db_path=None,
+            r_max=5.0,
+            emin=-30.0,
+            emax=100.0,
+            num_energy_points=150,
+            spectrum_normalization="per_element",
+            core_level_to_id={"K": 0, "L3": 3},
+            pred_E0_target="E0",
+        )
+        assert len(dataset) == 2
+        assert os.path.exists(e0_cache_path)
+        assert dataset.e0_count_by_z_core[26, 0].item() == 1
+        assert dataset.e0_count_by_z_core[26, 3].item() == 1
+        assert os.path.exists(stale_lock_path)
+
+        dataset.close()
+        dataset = None
         dataset = XANESOnDiskDataset(
             root=root,
             db_path=None,

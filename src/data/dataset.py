@@ -146,6 +146,7 @@ SPECTRUM_SCALE_EPS = 1e-12
 SPECTRUM_NORMALIZATION_MODES = {"edge_step", "per_element", "per_spectrum", "none"}
 E0_STATS_CACHE_VERSION = 1
 CACHE_WAIT_SECONDS = 2.0
+CACHE_WAIT_TIMEOUT_SECONDS = float(os.environ.get("E3GNN_CACHE_WAIT_TIMEOUT", "3600"))
 
 
 class MissingCoreLevelKeyError(ValueError):
@@ -601,12 +602,30 @@ def path_fingerprint(path):
     }
 
 
-def _is_rank_zero_process():
-    for name in ("RANK", "PMI_RANK", "SLURM_PROCID"):
+def _processed_path_fingerprint(path):
+    """
+    Fingerprint a processed dataset without depending on SQLite metadata churn.
+
+    Opening SQLite-backed datasets can update filesystem metadata while leaving
+    the graph contents unchanged, so the E0 stats sidecar keys off path and size.
+    """
+    stat = os.stat(path)
+    return {
+        "path": os.path.abspath(path),
+        "size": int(stat.st_size),
+    }
+
+
+def _distributed_rank():
+    for name in ("RANK", "PMI_RANK", "SLURM_PROCID", "LOCAL_RANK"):
         value = os.environ.get(name)
         if value not in (None, ""):
-            return int(value) == 0
-    return True
+            return int(value)
+    return 0
+
+
+def _is_rank_zero_process():
+    return _distributed_rank() == 0
 
 
 def _rank_zero_print(message):
@@ -639,8 +658,8 @@ def _load_e0_stats_cache(cache_path, metadata):
 
 
 def _wait_for_e0_stats_cache(cache_path, metadata):
-    lock_path = f"{cache_path}.lock"
     printed = False
+    start = time.monotonic()
     while True:
         payload = _load_e0_stats_cache(cache_path, metadata)
         if payload is not None:
@@ -648,8 +667,14 @@ def _wait_for_e0_stats_cache(cache_path, metadata):
         if not printed:
             _rank_zero_print(f"Waiting for E0 stats cache: {cache_path}")
             printed = True
-        if not os.path.exists(lock_path) and _is_rank_zero_process():
-            return None
+        elapsed = time.monotonic() - start
+        if elapsed > CACHE_WAIT_TIMEOUT_SECONDS:
+            raise TimeoutError(
+                "Timed out waiting for E0 stats cache "
+                f"{cache_path!r} after {CACHE_WAIT_TIMEOUT_SECONDS:.0f}s. "
+                "The rank-zero process may have failed before writing it, or the "
+                "cache metadata may not match."
+            )
         time.sleep(CACHE_WAIT_SECONDS)
 
 
@@ -657,7 +682,12 @@ def _compute_e0_stats(dataset, pred_E0_target):
     e0_by_pair = {}
     max_z = 0
     max_core_level = 0
-    for idx in range(len(dataset)):
+    indices = tqdm(
+        range(len(dataset)),
+        desc="Caching E0 stats",
+        disable=not _is_rank_zero_process(),
+    )
+    for idx in indices:
         data = dataset.get(idx)
         z_abs = int(absorber_z_tensor(data).item())
         core_level = int(core_level_tensor(data).item())
@@ -703,7 +733,7 @@ def _e0_cache_metadata(dataset, pred_E0_target, target_attr, source_path):
         "dataset_len": len(dataset),
     }
     if source_path is not None and os.path.exists(source_path):
-        metadata["source"] = path_fingerprint(source_path)
+        metadata["source"] = _processed_path_fingerprint(source_path)
     return metadata
 
 
@@ -734,45 +764,21 @@ def _attach_e0_normalization(dataset, pred_E0_target="energy_origin", cache_path
 
     if cache_path and not _is_rank_zero_process():
         payload = _wait_for_e0_stats_cache(cache_path, metadata)
-        if payload is not None:
-            _assign_e0_stats(dataset, payload, target_attr)
-            return
-
-    if cache_path:
-        lock_path = f"{cache_path}.lock"
-        try:
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            with os.fdopen(lock_fd, "w") as lock_file:
-                lock_file.write(f"{os.getpid()}\n")
-            owns_lock = True
-        except FileExistsError:
-            owns_lock = False
-
-        if not owns_lock:
-            payload = _wait_for_e0_stats_cache(cache_path, metadata)
-            if payload is not None:
-                _assign_e0_stats(dataset, payload, target_attr)
-                return
-    else:
-        lock_path = None
-        owns_lock = False
-
-    try:
-        _rank_zero_print(f"Computing E0 stats cache: {cache_path or '<disabled>'}")
-        mean, std, count = _compute_e0_stats(dataset, pred_E0_target)
-        payload = {
-            "metadata": metadata,
-            "e0_mean_by_z_core": mean,
-            "e0_std_by_z_core": std,
-            "e0_count_by_z_core": count,
-        }
-        if cache_path:
-            _atomic_torch_save(payload, cache_path)
-            _rank_zero_print(f"Wrote E0 stats cache: {cache_path}")
         _assign_e0_stats(dataset, payload, target_attr)
-    finally:
-        if owns_lock and lock_path and os.path.exists(lock_path):
-            os.remove(lock_path)
+        return
+
+    _rank_zero_print(f"Computing E0 stats cache: {cache_path or '<disabled>'}")
+    mean, std, count = _compute_e0_stats(dataset, pred_E0_target)
+    payload = {
+        "metadata": metadata,
+        "e0_mean_by_z_core": mean,
+        "e0_std_by_z_core": std,
+        "e0_count_by_z_core": count,
+    }
+    if cache_path:
+        _atomic_torch_save(payload, cache_path)
+        _rank_zero_print(f"Wrote E0 stats cache: {cache_path}")
+    _assign_e0_stats(dataset, payload, target_attr)
 
 
 class XANESDataset(InMemoryDataset):
