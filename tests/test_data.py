@@ -814,6 +814,11 @@ def test_xanes_on_disk_dataset():
             dataset.get = original_get
         assert fast_count[26, 0].item() == 1
         assert fast_count[26, 3].item() == 1
+        fast_mean, fast_std, _ = _compute_e0_stats(dataset, "energy_origin")
+        assert torch.allclose(fast_mean[26, 0], torch.tensor(7112.0))
+        assert torch.allclose(fast_mean[26, 3], torch.tensor(708.0))
+        assert torch.allclose(fast_std[26, 0], torch.tensor(1.0))
+        assert torch.allclose(fast_std[26, 3], torch.tensor(1.0))
 
         dataset.close()
         dataset = None

@@ -685,6 +685,31 @@ def _sqlite_blob_scalar(value, dtype):
     return np.frombuffer(value, dtype=dtype, count=1)[0].item()
 
 
+def _update_e0_accumulator(stats_by_pair, z_abs, core_level, e0):
+    count, total, total_sq = stats_by_pair.get((z_abs, core_level), (0, 0.0, 0.0))
+    e0 = float(e0)
+    stats_by_pair[(z_abs, core_level)] = (
+        count + 1,
+        total + e0,
+        total_sq + e0 * e0,
+    )
+
+
+def _finalize_e0_accumulators(stats_by_pair, max_z, max_core_level):
+    stat_shape = (max_z + 1, max_core_level + 1)
+    e0_mean_by_z_core = torch.zeros(stat_shape, dtype=torch.float)
+    e0_std_by_z_core = torch.ones(stat_shape, dtype=torch.float)
+    e0_count_by_z_core = torch.zeros(stat_shape, dtype=torch.long)
+    for (z_abs, core_level), (count, total, total_sq) in stats_by_pair.items():
+        mean = total / count
+        variance = max(total_sq / count - mean * mean, 0.0)
+        std = variance ** 0.5
+        e0_mean_by_z_core[z_abs, core_level] = mean
+        e0_std_by_z_core[z_abs, core_level] = std if std >= 1e-6 else 1.0
+        e0_count_by_z_core[z_abs, core_level] = count
+    return e0_mean_by_z_core, e0_std_by_z_core, e0_count_by_z_core
+
+
 def _on_disk_sqlite_e0_columns(dataset, pred_E0_target):
     if not isinstance(dataset, OnDiskDataset):
         return None
@@ -723,7 +748,7 @@ def _compute_e0_stats_from_sqlite(dataset, pred_E0_target):
 
     db_path, table_name, columns = layout
     target_attr = pred_e0_target_attr(pred_E0_target)
-    e0_by_pair = {}
+    stats_by_pair = {}
     max_z = 0
     max_core_level = 0
 
@@ -746,7 +771,7 @@ def _compute_e0_stats_from_sqlite(dataset, pred_E0_target):
                     z_abs = int(_sqlite_blob_scalar(absorber_z_blob, np.int64))
                     core_level = int(_sqlite_blob_scalar(core_level_blob, np.int64))
                     e0 = float(_sqlite_blob_scalar(target_blob, np.float32))
-                    e0_by_pair.setdefault((z_abs, core_level), []).append(e0)
+                    _update_e0_accumulator(stats_by_pair, z_abs, core_level, e0)
                     max_z = max(max_z, z_abs)
                     max_core_level = max(max_core_level, core_level)
                 processed += len(rows)
@@ -758,17 +783,7 @@ def _compute_e0_stats_from_sqlite(dataset, pred_E0_target):
     if processed == 0:
         return None
 
-    stat_shape = (max_z + 1, max_core_level + 1)
-    e0_mean_by_z_core = torch.zeros(stat_shape, dtype=torch.float)
-    e0_std_by_z_core = torch.ones(stat_shape, dtype=torch.float)
-    e0_count_by_z_core = torch.zeros(stat_shape, dtype=torch.long)
-    for (z_abs, core_level), values in e0_by_pair.items():
-        values = torch.tensor(values, dtype=torch.float)
-        e0_mean_by_z_core[z_abs, core_level] = values.mean()
-        std = values.std(unbiased=False)
-        e0_std_by_z_core[z_abs, core_level] = std if std.item() >= 1e-6 else 1.0
-        e0_count_by_z_core[z_abs, core_level] = values.numel()
-    return e0_mean_by_z_core, e0_std_by_z_core, e0_count_by_z_core
+    return _finalize_e0_accumulators(stats_by_pair, max_z, max_core_level)
 
 
 def _compute_e0_stats(dataset, pred_E0_target):
@@ -776,7 +791,7 @@ def _compute_e0_stats(dataset, pred_E0_target):
     if sqlite_stats is not None:
         return sqlite_stats
 
-    e0_by_pair = {}
+    stats_by_pair = {}
     max_z = 0
     max_core_level = 0
     indices = tqdm(
@@ -790,21 +805,11 @@ def _compute_e0_stats(dataset, pred_E0_target):
         core_level = int(core_level_tensor(data).item())
         target_value = pred_e0_target_tensor(data, pred_E0_target)
         e0 = float(target_value.reshape(-1)[0])
-        e0_by_pair.setdefault((z_abs, core_level), []).append(e0)
+        _update_e0_accumulator(stats_by_pair, z_abs, core_level, e0)
         max_z = max(max_z, z_abs)
         max_core_level = max(max_core_level, core_level)
 
-    stat_shape = (max_z + 1, max_core_level + 1)
-    e0_mean_by_z_core = torch.zeros(stat_shape, dtype=torch.float)
-    e0_std_by_z_core = torch.ones(stat_shape, dtype=torch.float)
-    e0_count_by_z_core = torch.zeros(stat_shape, dtype=torch.long)
-    for (z_abs, core_level), values in e0_by_pair.items():
-        values = torch.tensor(values, dtype=torch.float)
-        e0_mean_by_z_core[z_abs, core_level] = values.mean()
-        std = values.std(unbiased=False)
-        e0_std_by_z_core[z_abs, core_level] = std if std.item() >= 1e-6 else 1.0
-        e0_count_by_z_core[z_abs, core_level] = values.numel()
-    return e0_mean_by_z_core, e0_std_by_z_core, e0_count_by_z_core
+    return _finalize_e0_accumulators(stats_by_pair, max_z, max_core_level)
 
 
 def _assign_e0_stats(dataset, payload, target_attr):
