@@ -4,6 +4,19 @@ from ase import Atoms
 from ase.db import connect
 import argparse
 
+from src.data.core_levels import CORE_LEVEL_TO_ID, canonical_core_level_label
+
+
+def require_core_level(value):
+    label = canonical_core_level_label(value)
+    if label not in CORE_LEVEL_TO_ID:
+        raise ValueError(
+            "core level must be one of "
+            f"{sorted(CORE_LEVEL_TO_ID)}, got {value!r}"
+        )
+    return label
+
+
 def parse_fdmnes_input(filepath):
     """
     Parses the fdmnes_in.txt file to extract structural data and absorber info.
@@ -97,7 +110,8 @@ def parse_fdmnes_input(filepath):
 
     return z_absorber, absorber_idx, cell_params, atom_data
 
-def save_to_database(dataset, db_path):
+def save_to_database(dataset, db_path, core_level):
+    core_level = require_core_level(core_level)
     # Connect to database (creates it if it doesn't exist)
     with connect(os.path.join(db_path, 'xanes_data_test.db'), append=False) as db: # append=False ensures we start fresh if the file exists
         
@@ -115,15 +129,19 @@ def save_to_database(dataset, db_path):
                      data={'xanes': spectrum}, 
                      key_value_pairs={'source': source, 
                                       'absorber_z': Z_abs,
+                                      'core_level': core_level,
+                                      'edge': core_level,
                                       'n_atoms': len(atoms),
-                                      'E0': e0_val})
+                                      'E0': e0_val,
+                                      'energy_origin_abs': e0_val})
             
     print(f"Saved {len(dataset)} structures to SQLite database: {os.path.join(db_path, 'xanes_data_test.db')}")
 
-def process_directory_tree(root_dir, db_save_dir='.'):
+def process_directory_tree(root_dir, db_save_dir='.', core_level=None):
     """
     Recursively searches directories for FDMNES data and compiles an ASE trajectory.
     """
+    core_level = require_core_level(core_level)
     dataset = []
     
     # Recursively traversing root_dir tree
@@ -228,7 +246,7 @@ def process_directory_tree(root_dir, db_save_dir='.'):
 
     # Save Dataset to SQLite database
     if dataset:
-        save_to_database(dataset, db_save_dir)
+        save_to_database(dataset, db_save_dir, core_level)
     else:
         print("\nNo valid data found.")
 
@@ -238,6 +256,7 @@ if __name__ == "__main__":
     
     parser.add_argument("--data_path", type=str, default="/lcrc/project/Bio_catalysis/lpretzie/fm_catal/convRuns", help="Root directory for FDMNES calculations.")
     parser.add_argument("--output_path", type=str, default="/lcrc/globalscratch/vferreiragrizzi/gnn_xanes", help="Path to save database.")
+    parser.add_argument("--edge", required=True, help="Spectroscopic core level for every spectrum, e.g. K, L2, or L3.")
     args = parser.parse_args()
     
-    process_directory_tree(args.data_path, args.output_path)
+    process_directory_tree(args.data_path, args.output_path, args.edge)

@@ -1,9 +1,10 @@
 """
 Create fixed index splits for large XANES on-disk graph caches.
 
-The dataset is stratified by absorber element, number of atoms, and edge energy.
+The dataset is stratified by absorber element, spectroscopy core level, number
+of atoms, and the absolute energy origin used for reconstruction.
 If a group/stratum has fewer than ``min_stratum_size`` samples, it is merged with
-the next-larger stratum by Z absorber label only.
+the next-larger stratum by absorber/core-level label only.
 
 The script writes text files containing one graph index per line. Training can
 reuse the full on-disk PyG cache while selecting all/small/medium train subsets
@@ -24,13 +25,14 @@ from dataclasses import dataclass
 import numpy as np
 from tqdm import tqdm
 
-from src.data.dataset import absorber_z_tensor, build_xanes_dataset
+from src.data.core_levels import CORE_LEVEL_TO_ID
+from src.data.dataset import absorber_z_tensor, build_xanes_dataset, core_level_tensor
 
 
 @dataclass(frozen=True)
 class SampleMeta:
     index: int
-    absorber_label: str
+    absorber_core_label: str
     stratum: str
 
 
@@ -102,35 +104,47 @@ def quantile_bins(values, n_bins):
     return np.searchsorted(edges, values, side="right")
 
 
-def absorber_label(data):
-    return str(int(absorber_z_tensor(data).item()))
+def absorber_core_label(data):
+    z_abs = int(absorber_z_tensor(data).item())
+    core_level = int(core_level_tensor(data).item())
+    return f"z={z_abs}|core={core_level}"
+
+
+def stratification_energy_origin(data):
+    e0 = float(data.E0.reshape(-1)[0])
+    if np.isfinite(e0):
+        return e0
+    origin = float(data.energy_origin_abs.reshape(-1)[0])
+    if not np.isfinite(origin):
+        raise ValueError("data.energy_origin_abs must be finite for split stratification")
+    return origin
 
 
 def collect_metadata(dataset, n_bins, min_stratum_size):
     n_atoms = np.empty(len(dataset), dtype=float)
-    e0 = np.empty(len(dataset), dtype=float)
-    absorber_labels = []
+    energy_origin = np.empty(len(dataset), dtype=float)
+    absorber_core_labels = []
 
     for idx in tqdm(range(len(dataset)), desc="Reading graph metadata"):
         data = dataset.get(idx)
         n_atoms[idx] = int(data.z.numel())
-        e0[idx] = float(data.E0.reshape(-1)[0])
-        absorber_labels.append(absorber_label(data))
+        energy_origin[idx] = stratification_energy_origin(data)
+        absorber_core_labels.append(absorber_core_label(data))
 
     atom_bins = quantile_bins(n_atoms, n_bins)
-    e0_bins = quantile_bins(e0, n_bins)
+    energy_bins = quantile_bins(energy_origin, n_bins)
     detailed = [
-        f"z={absorber_labels[idx]}|natoms={atom_bins[idx]}|e0={e0_bins[idx]}"
+        f"{absorber_core_labels[idx]}|natoms={atom_bins[idx]}|origin={energy_bins[idx]}"
         for idx in range(len(dataset))
     ]
     detailed_counts = Counter(detailed)
 
     metas = []
-    for idx, label in enumerate(absorber_labels):
+    for idx, label in enumerate(absorber_core_labels):
         stratum = detailed[idx]
         if detailed_counts[stratum] < min_stratum_size:
-            stratum = f"z={label}"
-        metas.append(SampleMeta(index=idx, absorber_label=label, stratum=stratum))
+            stratum = label
+        metas.append(SampleMeta(index=idx, absorber_core_label=label, stratum=stratum))
     return metas
 
 
@@ -198,9 +212,9 @@ def write_indices(path, indices, header):
 
 
 def write_summary(path, splits, metas_by_index):
-    rows = ["split\tcount\tabsorber_z_counts"]
+    rows = ["split\tcount\tabsorber_core_counts"]
     for name, indices in splits.items():
-        counts = Counter(metas_by_index[idx].absorber_label for idx in indices)
+        counts = Counter(metas_by_index[idx].absorber_core_label for idx in indices)
         count_text = ",".join(f"{key}:{counts[key]}" for key in sorted(counts))
         rows.append(f"{name}\t{len(indices)}\t{count_text}")
     with open(path, "w") as f:
@@ -213,7 +227,10 @@ def parse_args():
     parser.add_argument(
         "--cache-db",
         required=True,
-        help="Path to the processed PyG on-disk cache, e.g. processed/data_rmax5.0_native_e180_per_element_e0in.db.",
+        help=(
+            "Path to the processed PyG on-disk cache, e.g. "
+            "processed/data_rmax5.0_native_emin-5.0_emax45.0_e180_per_element_e0in.db."
+        ),
     )
     parser.add_argument("--root", default=None, help="Dataset root. Inferred from --cache-db by default.")
     parser.add_argument("--output-dir", default=None, help="Directory for split index files.")
@@ -301,6 +318,7 @@ def main():
         spectrum_normalization=spectrum_normalization,
         spectrum_percentile=spectrum_percentile,
         spectrum_max_after_normalization=spectrum_max_after_normalization,
+        core_level_to_id=CORE_LEVEL_TO_ID,
         normalize_e0=False,
     )
 

@@ -21,8 +21,15 @@ from src.data import (
     XANESDataset,
     absorber_z_tensor,
     atoms_to_graph,
+    core_level_tensor,
+    normalize_pred_e0_target,
     normalize_per_spectrum_percentile,
     unscale_spectra,
+)
+from src.data.core_levels import (
+    core_level_id_from_label,
+    core_level_id_from_row,
+    normalize_core_level_mapping,
 )
 
 
@@ -32,7 +39,43 @@ DEFAULT_INFERENCE_CONFIG = {
 }
 DEFAULT_SPECTRUM_NORMALIZATION = "edge_step"
 VALID_E0_SOURCES = {"predicted", "stored"}
-PREPROCESSING_DATA_KEYS = (
+REQUIRED_CHECKPOINT_KEYS = (
+    "model_state_dict",
+    "model_config",
+    "data_config",
+    "spectrum_normalization",
+    "inference_config",
+)
+REQUIRED_MODEL_CONFIG_KEYS = (
+    "max_z",
+    "num_layers",
+    "lmax",
+    "mul_0",
+    "mul_1",
+    "mul_2",
+    "num_basis",
+    "num_radial",
+    "radial_basis_type",
+    "basis_scales",
+    "emin",
+    "emax",
+    "num_energy_points",
+    "dropout",
+    "global_bg",
+    "spectrum_readout",
+    "pred_E0",
+    "pred_E0_target",
+    "readout_moe_num_experts",
+    "num_core_levels",
+    "core_level_emb_dim",
+    "equivariance_backend",
+)
+REQUIRED_DATA_CONFIG_KEYS = (
+    "root",
+    "dataset_path",
+    "db_path",
+    "backend",
+    "on_disk_backend",
     "r_max",
     "energy_grid_mode",
     "spectrum_normalization",
@@ -41,7 +84,11 @@ PREPROCESSING_DATA_KEYS = (
     "filter_multiple_absorbers",
     "e0_filter_range",
     "require_e0_in_grid",
+    "core_level_to_id",
+    "core_level",
+    "core_level_key",
 )
+REQUIRED_INFERENCE_CONFIG_KEYS = ("energy_axis", "e0_source")
 
 
 def inference_e0_source(inference_config):
@@ -55,42 +102,23 @@ def inference_e0_source(inference_config):
     return e0_source
 
 
-def checkpoint_spectrum_normalization(data_config, checkpoint=None):
-    if checkpoint is not None and checkpoint.get("spectrum_normalization") is not None:
-        return checkpoint["spectrum_normalization"]
-    preprocess_config = ((data_config or {}).get("preprocessing") or {})
-    return preprocess_config.get(
-        "spectrum_normalization",
-        (data_config or {}).get("spectrum_normalization", DEFAULT_SPECTRUM_NORMALIZATION),
-    )
-
-
-def flatten_checkpoint_data_config(data_config, spectrum_normalization):
-    flat_config = dict(data_config or {})
-    preprocess_config = flat_config.get("preprocessing") or {}
-    for key in PREPROCESSING_DATA_KEYS:
-        if key in preprocess_config and key not in flat_config:
-            flat_config[key] = preprocess_config[key]
-    flat_config["spectrum_normalization"] = spectrum_normalization
-    return flat_config
-
-
-def is_backend_tensor_product_state_key(key):
-    # InteractionBlock tensor products use external radial weights, so backend
-    # modules only contribute deterministic helper buffers to the state dict.
-    return ".tp." in key
+def require_keys(mapping, name, keys):
+    missing = [key for key in keys if key not in mapping]
+    if missing:
+        raise ValueError(
+            f"{name} is missing current-schema keys {missing}. "
+            "Regenerate the checkpoint with the current code."
+        )
 
 
 def load_model_weights(model, state_dict):
-    result = model.load_state_dict(state_dict, strict=False)
-    missing = set(result.missing_keys)
-    unexpected = set(result.unexpected_keys)
-    missing = {key for key in missing if not is_backend_tensor_product_state_key(key)}
-    unexpected = {key for key in unexpected if not is_backend_tensor_product_state_key(key)}
-    if missing or unexpected:
+    model.load_state_dict(state_dict, strict=True)
+    expected = 0 if model.pred_E0_target == "E0" else 1
+    actual = int(model.pred_E0_target_id.item())
+    if actual != expected:
         raise RuntimeError(
-            "checkpoint state dict does not match model architecture; "
-            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+            "checkpoint scalar target does not match model.pred_E0_target: "
+            f"state_id={actual}, config={model.pred_E0_target!r}"
         )
 
 
@@ -101,21 +129,26 @@ def load_model(checkpoint_path, device):
     # Load checkpoint
     checkpoint = torch.load(checkpoint_path, map_location=device)
     
-    # Check if this is a training checkpoint (dict) or a raw state_dict
-    if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
-        state_dict = checkpoint['model_state_dict']
-        model_config = checkpoint.get('model_config')
-        data_config = checkpoint.get('data_config')
-        spectrum_normalization = checkpoint_spectrum_normalization(
-            data_config, checkpoint
+    if not isinstance(checkpoint, dict):
+        raise ValueError("checkpoint must be a current-schema training dictionary")
+    require_keys(checkpoint, "checkpoint", REQUIRED_CHECKPOINT_KEYS)
+    state_dict = checkpoint['model_state_dict']
+    model_config = checkpoint['model_config']
+    data_config = checkpoint['data_config']
+    spectrum_normalization = checkpoint['spectrum_normalization']
+    inference_config = checkpoint['inference_config']
+    require_keys(model_config, "checkpoint model_config", REQUIRED_MODEL_CONFIG_KEYS)
+    require_keys(data_config, "checkpoint data_config", REQUIRED_DATA_CONFIG_KEYS)
+    require_keys(inference_config, "checkpoint inference_config", REQUIRED_INFERENCE_CONFIG_KEYS)
+    if "preprocessing" in data_config:
+        raise ValueError(
+            "checkpoint data_config uses the old nested preprocessing layout. "
+            "Regenerate the checkpoint with the current flat data_config schema."
         )
-        data_config = flatten_checkpoint_data_config(data_config, spectrum_normalization)
-        inference_config = {
-            **DEFAULT_INFERENCE_CONFIG,
-            **(checkpoint.get('inference_config') or {}),
-        }
-    else:
-        raise ValueError("Provided checkpoint is not a valid training dictionary or is missing configuration blocks.")
+    if data_config["spectrum_normalization"] != spectrum_normalization:
+        raise ValueError(
+            "checkpoint spectrum_normalization does not match data_config.spectrum_normalization"
+        )
     print("Using model and data configuration from checkpoint.")
 
     # Initialize model with config parameters
@@ -138,11 +171,19 @@ def load_model(checkpoint_path, device):
         global_bg=model_config['global_bg'],
         spectrum_readout=model_config['spectrum_readout'],
         pred_E0=model_config['pred_E0'],
+        pred_E0_target=model_config['pred_E0_target'],
         readout_moe_num_experts=model_config['readout_moe_num_experts'],
+        num_core_levels=model_config['num_core_levels'],
+        core_level_emb_dim=model_config['core_level_emb_dim'],
         equivariance_backend=model_config['equivariance_backend'],
     )
+    model_config["emin"] = float(model.emin)
+    model_config["emax"] = float(model.emax)
     
     load_model_weights(model, state_dict)
+    model.core_level_to_id = normalize_core_level_mapping(data_config["core_level_to_id"])
+    model.core_level = data_config["core_level"]
+    model.core_level_key = data_config["core_level_key"]
     model.spectrum_normalization = spectrum_normalization
     model.data_config = data_config
     model.inference_config = inference_config
@@ -153,25 +194,32 @@ def load_model(checkpoint_path, device):
 
 
 def unnormalize_predicted_e0(model, e0_pred, data):
-    """Convert a normalized predicted E0 tensor to eV when the model predicts E0."""
+    """Convert a normalized predicted scalar target tensor back to eV."""
     if e0_pred is None:
         return None
 
+    target_label = model.pred_E0_target
     z_abs = int(absorber_z_tensor(data).item())
-    if z_abs >= model.e0_mean_by_z.numel() or model.e0_count_by_z[z_abs].item() == 0:
-        raise ValueError(f"missing E0 normalization statistics for absorber Z={z_abs}")
-    mean = model.e0_mean_by_z[z_abs].item()
-    std = model.e0_std_by_z[z_abs].item()
+    core_level = int(core_level_tensor(data).item())
+    if model.e0_count_by_z_core[z_abs, core_level].item() == 0:
+        raise ValueError(
+            f"missing {target_label} normalization statistics for "
+            f"absorber Z={z_abs}, core_level={core_level}"
+        )
+    mean = model.e0_mean_by_z_core[z_abs, core_level].item()
+    std = model.e0_std_by_z_core[z_abs, core_level].item()
     return (e0_pred.item() * std) + mean
 
 
 def resolve_energy_axis(
     energy_grid,
     inference_config,
-    row_e0=None,
+    row_energy_origin_abs=None,
+    row_E0=None,
     predicted_e0=None,
+    pred_E0_target="energy_origin",
 ):
-    """Return the requested plotting/saving energy axis and the E0 value used."""
+    """Return the requested plotting/saving energy axis and absolute origin used."""
     cfg = {**DEFAULT_INFERENCE_CONFIG, **(inference_config or {})}
     e0_source = inference_e0_source(cfg)
     if cfg.get("energy_axis") != "absolute":
@@ -182,19 +230,25 @@ def resolve_energy_axis(
             return energy_grid + predicted_e0, predicted_e0
         raise ValueError(
             "inference requested e0_source='predicted', but the checkpoint does "
-            "not provide predicted E0. Train with model.pred_E0=true, use "
+            "not provide a predicted absolute-energy scalar. Train with "
+            "model.pred_E0=true, use "
             "energy_axis='relative', or use e0_source='stored' for DB rows that "
-            "carry trustworthy E0 metadata."
+            "carry energy_origin_abs metadata."
         )
 
-    if row_e0 is not None:
-        row_e0 = float(row_e0)
-        return energy_grid + row_e0, row_e0
+    target = normalize_pred_e0_target(pred_E0_target)
+    stored_name = "E0" if target == "E0" else "energy_origin_abs"
+    stored_origin = row_E0 if target == "E0" else row_energy_origin_abs
+    if stored_origin is not None:
+        stored_origin = float(stored_origin)
+        if not np.isfinite(stored_origin):
+            raise ValueError(f"stored {stored_name} must be finite for absolute-axis inference")
+        return energy_grid + stored_origin, stored_origin
 
     raise ValueError(
         "inference requested e0_source='stored', but this sample does not carry "
-        "stored E0 metadata. Use e0_source='predicted' with a checkpoint trained "
-        "with model.pred_E0=true, or set energy_axis='relative'."
+        f"stored {stored_name} metadata. Use e0_source='predicted' with a "
+        "checkpoint trained with model.pred_E0=true, or set energy_axis='relative'."
     )
 
 
@@ -204,10 +258,10 @@ def resolve_structure_energy_axis(
     predicted_e0=None,
 ):
     """
-    Resolve the energy axis for standalone structures that have no stored row E0.
+    Resolve the energy axis for standalone structures that have no stored row origin.
 
-    Standalone structures do not carry stored E0 metadata, so absolute-axis
-    inference requires a checkpoint with a predicted E0 head.
+    Standalone structures do not carry stored energy-origin metadata, so
+    absolute-axis inference requires a checkpoint with a predicted scalar head.
     """
     energies, e0 = resolve_energy_axis(
         energy_grid,
@@ -303,13 +357,104 @@ def prediction_grid_for_sample(
     )
 
 
+def _checkpoint_energy_grid(model):
+    return np.linspace(
+        float(model.emin),
+        float(model.emax),
+        int(model.num_energy_points),
+        dtype=float,
+    )
+
+
+def _support_pair_from_data(model, data):
+    z_abs = int(absorber_z_tensor(data).item())
+    if hasattr(data, "core_level"):
+        core_level = int(core_level_tensor(data).item())
+    elif int(model.num_core_levels or 0) == 0:
+        core_level = 0
+    else:
+        raise ValueError("core_level is required to apply the training energy-support mask")
+    return z_abs, core_level
+
+
+def _resample_support_count(source_grid, source_count, target_grid):
+    source_grid = np.asarray(source_grid, dtype=float)
+    source_count = np.asarray(source_count, dtype=np.int64)
+    target_grid = np.asarray(target_grid, dtype=float)
+    if (
+        target_grid.shape == source_grid.shape
+        and np.allclose(target_grid, source_grid, rtol=0.0, atol=1e-6)
+    ):
+        return source_count.copy()
+
+    right = np.searchsorted(source_grid, target_grid, side="left")
+    right = np.clip(right, 0, source_grid.size - 1)
+    left = np.clip(right - 1, 0, source_grid.size - 1)
+    choose_right = np.abs(source_grid[right] - target_grid) < np.abs(target_grid - source_grid[left])
+    nearest = np.where(choose_right, right, left)
+    result = source_count[nearest].copy()
+    result[(target_grid < source_grid[0]) | (target_grid > source_grid[-1])] = 0
+    return result
+
+
+def prediction_support_count(model, data, energy_grid):
+    """Return per-bin training support counts for one inference graph."""
+    if not hasattr(model, "energy_support_count_by_z_core"):
+        raise ValueError("checkpoint does not store energy_support_count_by_z_core")
+
+    z_abs, core_level = _support_pair_from_data(model, data)
+    support_table = model.energy_support_count_by_z_core
+    if z_abs < 0 or z_abs >= support_table.size(0):
+        raise ValueError(f"absorber Z={z_abs} exceeds checkpoint support table")
+    if core_level < 0 or core_level >= support_table.size(1):
+        raise ValueError(f"core_level={core_level} exceeds checkpoint support table")
+
+    source_count = support_table[z_abs, core_level].detach().cpu().numpy().astype(np.int64)
+    if not np.any(source_count > 0):
+        raise ValueError(
+            "checkpoint has no training energy support for "
+            f"absorber Z={z_abs}, core_level={core_level}"
+        )
+
+    target_grid = (
+        energy_grid.detach().cpu().numpy()
+        if torch.is_tensor(energy_grid)
+        else np.asarray(energy_grid, dtype=float)
+    )
+    support_count = _resample_support_count(
+        _checkpoint_energy_grid(model),
+        source_count,
+        target_grid,
+    )
+    if not np.any(support_count > 0):
+        raise ValueError(
+            "requested inference energy grid has no bins supported by the "
+            f"training split for absorber Z={z_abs}, core_level={core_level}"
+        )
+    return support_count
+
+
+def mask_unsupported_intensities(intensities, support_count):
+    if support_count is None:
+        return intensities
+    support_count = np.asarray(support_count)
+    masked = np.asarray(intensities, dtype=float).copy()
+    if masked.shape != support_count.shape:
+        raise ValueError(
+            "support count shape does not match predicted intensity shape: "
+            f"{support_count.shape} != {masked.shape}"
+        )
+    masked[support_count <= 0] = np.nan
+    return masked
+
+
 def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMALIZATION):
     if isinstance(spectrum_normalization, dict):
-        mode = checkpoint_spectrum_normalization(spectrum_normalization)
-        percentile = spectrum_normalization.get("spectrum_percentile", 99.0)
-        max_after_normalization = spectrum_normalization.get(
-            "spectrum_max_after_normalization", 2.0
-        )
+        mode = spectrum_normalization["spectrum_normalization"]
+        percentile = spectrum_normalization["spectrum_percentile"]
+        max_after_normalization = spectrum_normalization[
+            "spectrum_max_after_normalization"
+        ]
     else:
         mode = spectrum_normalization or DEFAULT_SPECTRUM_NORMALIZATION
         percentile = 99.0
@@ -331,10 +476,26 @@ def normalize_target_xanes(E, mu, spectrum_normalization=DEFAULT_SPECTRUM_NORMAL
     return norm_xas
 
 
-def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None):
+def predict(
+    model,
+    atoms,
+    r_max,
+    device,
+    num_energy_points=100,
+    energy_grid=None,
+    core_level_id=None,
+    apply_energy_support_mask=False,
+):
     """Predicts the spectrum for an ASE Atoms object."""
     # Convert Atoms to PyG Data
     data = atoms_to_graph(atoms, r_max=r_max)
+    if model.num_core_levels > 0:
+        if core_level_id is None:
+            raise ValueError(
+                "This checkpoint requires core_level conditioning. Pass --core_level "
+                "for structure inference, or use database rows with edge/core_level metadata."
+            )
+        data.core_level = torch.tensor([int(core_level_id)], dtype=torch.long)
     
     # Add dummy batch attribute
     data.batch = torch.zeros(data.num_nodes, dtype=torch.long)
@@ -358,10 +519,17 @@ def predict(model, atoms, r_max, device, num_energy_points=100, energy_grid=None
         
         spectrum, e0 = model.predict_spectra(data, energy_grid)
         spectrum = unscale_spectra(data, spectrum, model=model)
+        support_count = (
+            prediction_support_count(model, data, energy_grid)
+            if apply_energy_support_mask
+            else None
+        )
         
         e0_val = unnormalize_predicted_e0(model, e0, data)
+        intensities = spectrum.squeeze().cpu().numpy()
+        intensities = mask_unsupported_intensities(intensities, support_count)
             
-        return energy_grid.cpu().numpy(), spectrum.squeeze().cpu().numpy(), e0_val
+        return energy_grid.cpu().numpy(), intensities, e0_val, support_count
 
 def tag_absorber_atoms(atoms, args):
     """Applying given absorber tags or Z filters to an Atoms object."""
@@ -395,6 +563,7 @@ def plot_spectrum(energies, intensities, title, output_path, target_xanes=None):
             
             # Calculate MSE over the predicted range
             valid = (energies >= target_xanes[0, 0]) & (energies <= target_xanes[-1, 0])
+            valid = valid & np.isfinite(intensities)
             if np.any(valid):
                 target_interp = np.interp(energies[valid], target_xanes[:, 0], target_xanes[:, 1])
                 mse = np.mean((intensities[valid] - target_interp)**2)
@@ -416,6 +585,7 @@ def main():
     parser.add_argument("--output", type=str, default="prediction.png", help="Path to save the plot or NPZ results")
     parser.add_argument("--tag_absorbers", type=int, nargs='+', help="Specific indices of absorber atoms (set tag=1)")
     parser.add_argument("--absorber_z", type=int, help="Atomic number (Z) of absorbers to auto-tag")
+    parser.add_argument("--core_level", type=str, help="Spectroscopy core level for structure inference, e.g. K, L1, L2, or L3")
     parser.add_argument("--emin", type=float, help="Minimum relative energy for an explicit inference grid")
     parser.add_argument("--emax", type=float, help="Maximum relative energy for an explicit inference grid")
     parser.add_argument("--num_energy_points", type=int, help="Number of points for the inference grid")
@@ -431,6 +601,18 @@ def main():
 
     print(f"Loading model from {args.checkpoint}...")
     model, model_config, data_config, inference_config = load_model(args.checkpoint, device)
+    structure_core_level_id = None
+    if model.num_core_levels > 0:
+        if args.structure and args.core_level is None:
+            parser.error("This checkpoint requires --core_level for structure inference.")
+        if args.core_level is not None:
+            try:
+                structure_core_level_id = core_level_id_from_label(
+                    args.core_level,
+                    model.core_level_to_id,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
     
     # Configuration aliases
     r_max = data_config['r_max']
@@ -485,6 +667,7 @@ def main():
             f"model.num_energy_points={default_num_e_points}; omit --num_energy_points "
             "or pass --emin/--emax with the same point count."
         )
+    apply_energy_support_mask = data_config["energy_grid_mode"] == "native"
 
     # CASE 1: Single structure file
     if args.structure:
@@ -501,16 +684,27 @@ def main():
                 allowed_bounds=checkpoint_energy_bounds,
                 checkpoint_default_grid=checkpoint_default_grid,
             )
-            energies, intensities, e0_pred = predict(
-                model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
+            energies, intensities, e0_pred, support_count = predict(
+                model,
+                atoms,
+                r_max,
+                device,
+                num_e_points,
+                energy_grid=prediction_grid,
+                core_level_id=structure_core_level_id,
+                apply_energy_support_mask=apply_energy_support_mask,
             )
+            if support_count is not None:
+                masked_bins = int(np.count_nonzero(support_count <= 0))
+                if masked_bins:
+                    print(f"Masked {masked_bins} unsupported native-grid energy bins.")
             energies_plot, e0_plot, e0_plot_source = resolve_structure_energy_axis(
                 energies,
                 inference_config,
                 predicted_e0=e0_pred,
             )
             if e0_plot is not None:
-                title = f"Predicted XANES (E0 {e0_plot_source}: {e0_plot:.2f} eV): {os.path.basename(args.structure)}"
+                title = f"Predicted XANES (energy origin {e0_plot_source}: {e0_plot:.2f} eV): {os.path.basename(args.structure)}"
             else:
                 title = f"Predicted XANES Spectrum: {os.path.basename(args.structure)}"
                 
@@ -550,29 +744,60 @@ def main():
                         allowed_bounds=checkpoint_energy_bounds,
                         checkpoint_default_grid=checkpoint_default_grid,
                     )
+                    core_level_id = None
+                    if model.num_core_levels > 0:
+                        if model.core_level is not None:
+                            core_level_id = core_level_id_from_label(
+                                model.core_level,
+                                model.core_level_to_id,
+                            )
+                        else:
+                            core_level_id = core_level_id_from_row(
+                                row,
+                                model.core_level_to_id,
+                                key=model.core_level_key,
+                            )
 
-                    energies, intensities, e0_pred = predict(
-                        model, atoms, r_max, device, num_e_points, energy_grid=prediction_grid
+                    energies, intensities, e0_pred, support_count = predict(
+                        model,
+                        atoms,
+                        r_max,
+                        device,
+                        num_e_points,
+                        energy_grid=prediction_grid,
+                        core_level_id=core_level_id,
+                        apply_energy_support_mask=apply_energy_support_mask,
                     )
-                    row_e0 = row.get('E0', None)
+                    row_energy_origin_abs = row.get('energy_origin_abs')
+                    row_E0 = row.get('E0')
                     energies_plot, e0_plot = resolve_energy_axis(
                         energies,
                         inference_config,
-                        row_e0=row_e0,
+                        row_energy_origin_abs=row_energy_origin_abs,
+                        row_E0=row_E0,
                         predicted_e0=e0_pred,
+                        pred_E0_target=model.pred_E0_target,
                     )
                     if e0_pred is not None:
-                        res_dict['E0_pred'] = e0_pred
+                        pred_key = (
+                            "E0_pred"
+                            if model.pred_E0_target == "E0"
+                            else "energy_origin_abs_pred"
+                        )
+                        res_dict[pred_key] = e0_pred
                     if e0_plot is not None:
                         e0_plot_source = e0_label(inference_config)
-                        title = f"Predicted XANES (E0 {e0_plot_source}: {e0_plot:.2f} eV): DB ID {row.id}"
-                        res_dict['E0'] = e0_plot
-                        res_dict['E0_source'] = e0_plot_source
+                        title = f"Predicted XANES (energy origin {e0_plot_source}: {e0_plot:.2f} eV): DB ID {row.id}"
+                        res_dict['energy_origin_abs'] = e0_plot
+                        res_dict['energy_origin_source'] = e0_plot_source
                     else:
                         title = f"Predicted XANES Spectrum: DB ID {row.id}"
                         
                     res_dict['energies'] = energies_plot
                     res_dict['intensities'] = intensities
+                    if support_count is not None:
+                        res_dict['energy_support_count'] = support_count
+                        res_dict['energy_support_mask'] = support_count > 0
                     results.append(res_dict)
                     
                     if args.plot_db:

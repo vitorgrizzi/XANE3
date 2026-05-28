@@ -1,6 +1,8 @@
 import os
 import time
 import math
+import hashlib
+import json
 import hydra
 from omegaconf import DictConfig, OmegaConf
 import torch
@@ -11,7 +13,17 @@ import wandb
 from accelerate import Accelerator
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
-from src.data.dataset import align_spectrum_to_grid, absorber_z_tensor, build_xanes_dataset
+from src.data.dataset import (
+    align_spectrum_to_grid,
+    absorber_z_tensor,
+    build_xanes_dataset,
+    core_level_tensor,
+    normalize_pred_e0_target,
+    path_fingerprint,
+    pred_e0_target_tensor,
+    processed_sidecar_path,
+)
+from src.data.core_levels import core_level_num_classes, normalize_core_level_mapping
 from src.visualization import generate_validation_plots
 
 def normalize_mixed_precision(value):
@@ -37,6 +49,27 @@ def configure_torch_backends(allow_tf32):
         torch.backends.cuda.matmul.allow_tf32 = allow_tf32
     if hasattr(torch.backends, "cudnn"):
         torch.backends.cudnn.allow_tf32 = allow_tf32
+
+
+def resolve_core_level_config(model_cfg, preprocess_cfg):
+    """Resolve and validate the model/data core-level contract."""
+    core_level_to_id = normalize_core_level_mapping(preprocess_cfg["core_level_to_id"])
+    num_core_levels = int(model_cfg["num_core_levels"] or 0)
+    if core_level_to_id is None:
+        raise ValueError(
+            "data.preprocessing.core_level_to_id is required so processed graphs "
+            "and checkpoints can interpret core_level ids."
+        )
+
+    required_classes = core_level_num_classes(core_level_to_id)
+    if num_core_levels == 0:
+        num_core_levels = required_classes
+    elif num_core_levels < required_classes:
+        raise ValueError(
+            "model.num_core_levels is smaller than the configured core_level_to_id "
+            f"mapping requires ({num_core_levels} < {required_classes})."
+        )
+    return core_level_to_id, num_core_levels
     return allow_tf32
 
 
@@ -48,20 +81,13 @@ def get_gpu_memory():
 
 
 def energy_grid_mode_from_data_config(data_config):
-    if data_config is None:
-        raise ValueError(
-            "data_config with preprocessing.energy_grid_mode is required for training"
-        )
-    preprocessing_config = data_config.get("preprocessing")
-    if preprocessing_config is None:
-        raise ValueError("data_config.preprocessing is required")
-    energy_grid_mode = preprocessing_config.get("energy_grid_mode")
-    if energy_grid_mode is None:
-        raise ValueError("data_config.preprocessing.energy_grid_mode is required")
+    if data_config is None or "energy_grid_mode" not in data_config:
+        raise ValueError("flat data_config.energy_grid_mode is required for training")
+    energy_grid_mode = data_config["energy_grid_mode"]
     energy_grid_mode = str(energy_grid_mode)
     if energy_grid_mode not in {"fixed", "native"}:
         raise ValueError(
-            "data_config.preprocessing.energy_grid_mode must be 'fixed' or "
+            "data_config.energy_grid_mode must be 'fixed' or "
             f"'native', got {energy_grid_mode!r}"
         )
     return energy_grid_mode
@@ -91,6 +117,228 @@ def spectrum_targets_for_loss(
         loss_energy_grid.to(device=data.y.device, dtype=data.y.dtype),
     )
     return target_y, target_mask
+
+
+CACHE_WAIT_SECONDS = 2.0
+ENERGY_SUPPORT_CACHE_VERSION = 1
+
+
+def _atomic_torch_save(payload, path):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def _load_energy_support_cache(cache_path, metadata):
+    if not cache_path or not os.path.exists(cache_path):
+        return None
+    try:
+        payload = torch.load(cache_path, map_location="cpu")
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("metadata") != metadata:
+        return None
+    counts = payload.get("energy_support_count_by_z_core")
+    if not isinstance(counts, torch.Tensor):
+        return None
+    return counts
+
+
+def _index_sequence_digest(indices):
+    digest = hashlib.sha1()
+    count = 0
+    for idx in indices:
+        digest.update(int(idx).to_bytes(8, byteorder="little", signed=True))
+        count += 1
+    return {"count": count, "sha1": digest.hexdigest()}
+
+
+def _train_indices_metadata(train_dataset):
+    indices = getattr(train_dataset, "indices", None)
+    if indices is None:
+        return {"kind": "full", "count": len(train_dataset)}
+    return {"kind": "subset", **_index_sequence_digest(indices)}
+
+
+def _energy_grid_metadata(energy_grid):
+    grid = torch.as_tensor(energy_grid, dtype=torch.float).detach().cpu().contiguous().view(-1)
+    digest = hashlib.sha1(grid.numpy().tobytes()).hexdigest()
+    return {
+        "num_points": int(grid.numel()),
+        "first": float(grid[0].item()) if grid.numel() else None,
+        "last": float(grid[-1].item()) if grid.numel() else None,
+        "sha1": digest,
+    }
+
+
+def _energy_support_cache_metadata(
+    dataset,
+    train_dataset,
+    energy_grid,
+    energy_grid_mode,
+    max_z,
+    num_core_levels,
+):
+    source_path = getattr(dataset, "processed_cache_path", None)
+    metadata = {
+        "version": ENERGY_SUPPORT_CACHE_VERSION,
+        "dataset_len": len(dataset),
+        "train_indices": _train_indices_metadata(train_dataset),
+        "energy_grid_mode": str(energy_grid_mode),
+        "energy_grid": _energy_grid_metadata(energy_grid),
+        "max_z": int(max_z),
+        "num_core_levels": int(num_core_levels),
+    }
+    if source_path and os.path.exists(source_path):
+        metadata["source"] = path_fingerprint(source_path)
+    return metadata
+
+
+def _energy_support_cache_path(dataset, metadata):
+    source_path = getattr(dataset, "processed_cache_path", None)
+    if not source_path:
+        return None
+    key = hashlib.sha1(json.dumps(metadata, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return processed_sidecar_path(source_path, f"energy_support_{key}")
+
+
+def _wait_for_energy_support_cache(cache_path, metadata, accelerator=None):
+    if accelerator is not None and accelerator.is_main_process:
+        return None
+    while True:
+        counts = _load_energy_support_cache(cache_path, metadata)
+        if counts is not None:
+            return counts
+        time.sleep(CACHE_WAIT_SECONDS)
+
+
+def compute_energy_support_count_by_z_core(
+    dataset,
+    energy_grid,
+    energy_grid_mode,
+    max_z,
+    num_core_levels,
+):
+    """
+    Count which global energy bins are supervised in the training split.
+
+    The resulting tensor has shape [Z, core_level, energy_bin]. Fixed-grid
+    graphs support every bin by construction; native-grid graphs support only
+    bins inside their stored per-sample energy interval.
+    """
+    energy_grid_mode = str(energy_grid_mode)
+    if energy_grid_mode not in {"fixed", "native"}:
+        raise ValueError(
+            "energy_grid_mode must be 'fixed' or 'native', "
+            f"got {energy_grid_mode!r}"
+        )
+
+    energy_grid = torch.as_tensor(energy_grid, dtype=torch.float).detach().cpu().view(-1)
+    if energy_grid.numel() < 2:
+        raise ValueError("energy support grid must contain at least two points")
+
+    counts = torch.zeros(
+        int(max_z) + 1,
+        max(1, int(num_core_levels or 0)),
+        energy_grid.numel(),
+        dtype=torch.long,
+    )
+    for graph_idx in range(len(dataset)):
+        data = dataset[graph_idx]
+        z_abs = int(absorber_z_tensor(data).item())
+        core_level = int(core_level_tensor(data).item())
+        if z_abs < 0 or z_abs >= counts.size(0):
+            raise ValueError(
+                f"training graph {graph_idx} absorber Z={z_abs} exceeds "
+                f"model.max_z={counts.size(0) - 1}"
+            )
+        if core_level < 0 or core_level >= counts.size(1):
+            raise ValueError(
+                f"training graph {graph_idx} core_level={core_level} exceeds "
+                f"model.num_core_levels={counts.size(1)}"
+            )
+
+        if energy_grid_mode == "native":
+            if not hasattr(data, "energy"):
+                raise ValueError(
+                    "Native-grid training requires every graph in the training "
+                    "split to carry data.energy for support-count construction."
+                )
+            native_energy = torch.as_tensor(data.energy, dtype=torch.float).view(-1).cpu()
+            if native_energy.numel() < 2:
+                raise ValueError(
+                    f"training graph {graph_idx} native energy grid has fewer than two points"
+                )
+            valid = (energy_grid >= native_energy[0]) & (energy_grid <= native_energy[-1])
+            if not torch.any(valid):
+                raise ValueError(
+                    f"training graph {graph_idx} has no overlap with the model energy grid "
+                    f"[{float(energy_grid[0]):.3f}, {float(energy_grid[-1]):.3f}]"
+                )
+        else:
+            valid = torch.ones_like(energy_grid, dtype=torch.bool)
+
+        counts[z_abs, core_level] += valid.to(dtype=torch.long)
+
+    return counts
+
+
+def copy_energy_support_to_model(
+    model,
+    dataset,
+    train_dataset,
+    energy_grid,
+    energy_grid_mode,
+    accelerator=None,
+):
+    metadata = _energy_support_cache_metadata(
+        dataset,
+        train_dataset,
+        energy_grid,
+        energy_grid_mode,
+        model.max_z,
+        model.num_core_levels,
+    )
+    cache_path = _energy_support_cache_path(dataset, metadata)
+    counts = _load_energy_support_cache(cache_path, metadata)
+    if counts is not None:
+        if accelerator is None or accelerator.is_main_process:
+            print(f"Loaded cached energy-support counts: {cache_path}", flush=True)
+    elif cache_path and accelerator is not None and not accelerator.is_main_process:
+        counts = _wait_for_energy_support_cache(cache_path, metadata, accelerator=accelerator)
+    if counts is None:
+        if accelerator is None or accelerator.is_main_process:
+            print(f"Computing energy-support counts: {cache_path or '<disabled>'}", flush=True)
+        counts = compute_energy_support_count_by_z_core(
+            train_dataset,
+            energy_grid,
+            energy_grid_mode,
+            model.max_z,
+            model.num_core_levels,
+        )
+        if cache_path:
+            _atomic_torch_save(
+                {
+                    "metadata": metadata,
+                    "energy_support_count_by_z_core": counts.detach().cpu(),
+                },
+                cache_path,
+            )
+            if accelerator is None or accelerator.is_main_process:
+                print(f"Wrote energy-support counts: {cache_path}", flush=True)
+    if accelerator is not None:
+        accelerator.wait_for_everyone()
+    if counts.shape != model.energy_support_count_by_z_core.shape:
+        raise ValueError(
+            "training energy-support counts do not match the model table shape. "
+            f"computed={tuple(counts.shape)}, model={tuple(model.energy_support_count_by_z_core.shape)}"
+        )
+    model.energy_support_count_by_z_core.copy_(
+        counts.to(device=model.energy_support_count_by_z_core.device)
+    )
 
 
 def load_index_file(path):
@@ -300,62 +548,342 @@ def e0_mae_ev(model, pred_e0, true_e0, data, accelerator):
         return torch.zeros((), device=accelerator.device)
 
     unwrapped_model = accelerator.unwrap_model(model)
+    target_label = unwrapped_model.pred_E0_target
     z_abs = absorber_z_tensor(data).to(device=pred_e0.device)
-    e0_mean_by_z = unwrapped_model.e0_mean_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
-    e0_std_by_z = unwrapped_model.e0_std_by_z.to(device=pred_e0.device, dtype=pred_e0.dtype)
-    e0_count_by_z = unwrapped_model.e0_count_by_z.to(device=pred_e0.device)
-    if z_abs.max().item() >= e0_mean_by_z.numel():
-        missing = z_abs[z_abs >= e0_mean_by_z.numel()].detach().cpu().unique().tolist()
-        raise ValueError(f"missing E0 normalization statistics for absorber Z values: {missing}")
-    if torch.any(e0_count_by_z[z_abs] == 0):
-        missing = z_abs[e0_count_by_z[z_abs] == 0].detach().cpu().unique().tolist()
-        raise ValueError(f"missing E0 normalization statistics for absorber Z values: {missing}")
+    core_level = core_level_tensor(data).to(device=pred_e0.device)
+    e0_mean = unwrapped_model.e0_mean_by_z_core.to(device=pred_e0.device, dtype=pred_e0.dtype)
+    e0_std = unwrapped_model.e0_std_by_z_core.to(device=pred_e0.device, dtype=pred_e0.dtype)
+    e0_count = unwrapped_model.e0_count_by_z_core.to(device=pred_e0.device)
+    if torch.any(e0_count[z_abs, core_level] == 0):
+        missing = torch.stack([z_abs, core_level], dim=1)[
+            e0_count[z_abs, core_level] == 0
+        ].detach().cpu().unique(dim=0).tolist()
+        raise ValueError(
+            f"missing {target_label} normalization statistics for Z/core pairs: {missing}"
+        )
 
-    e0_mean = e0_mean_by_z[z_abs].view(-1, 1)
-    e0_std = e0_std_by_z[z_abs].view(-1, 1)
+    e0_mean = e0_mean[z_abs, core_level].view(-1, 1)
+    e0_std = e0_std[z_abs, core_level].view(-1, 1)
     pred_e0_ev = pred_e0 * e0_std + e0_mean
     true_e0_ev = true_e0 * e0_std + e0_mean
     return torch.mean(torch.abs(pred_e0_ev - true_e0_ev))
 
 
-def is_backend_tensor_product_state_key(key):
-    # InteractionBlock tensor products use external radial weights, so backend
-    # modules only contribute deterministic helper buffers to the state dict.
-    return ".tp." in key
+def model_pred_e0_target(model, accelerator):
+    unwrapped_model = accelerator.unwrap_model(model)
+    return normalize_pred_e0_target(unwrapped_model.pred_E0_target)
 
 
 def load_model_weights(model, state_dict):
-    """Load checkpoint weights while ignoring deterministic backend helper buffers."""
-    result = model.load_state_dict(state_dict, strict=False)
-    unexpected = set(result.unexpected_keys)
-    missing = set(result.missing_keys)
-    missing = {key for key in missing if not is_backend_tensor_product_state_key(key)}
-    unexpected = {key for key in unexpected if not is_backend_tensor_product_state_key(key)}
-    if missing or unexpected:
+    """Load only current-schema checkpoints."""
+    model.load_state_dict(state_dict, strict=True)
+    expected = 0 if model.pred_E0_target == "E0" else 1
+    actual = int(model.pred_E0_target_id.item())
+    if actual != expected:
         raise RuntimeError(
-            "checkpoint state dict does not match model architecture; "
-            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+            "checkpoint scalar target does not match model.pred_E0_target: "
+            f"state_id={actual}, config={model.pred_E0_target!r}"
         )
+
+
+def normalize_checkpoint_load_mode(value):
+    if value is None:
+        return "resume"
+    mode = str(value).lower()
+    aliases = {
+        "fine_tune": "finetune",
+        "fine-tune": "finetune",
+        "init": "finetune",
+        "initialize": "finetune",
+        "initialise": "finetune",
+    }
+    mode = aliases.get(mode, mode)
+    if mode not in {"finetune", "resume"}:
+        raise ValueError(
+            "training.load_mode must be 'finetune' or 'resume', "
+            f"got {value!r}"
+        )
+    return mode
+
+
+def normalize_trainable_modules(value):
+    if value is None:
+        return ["readout_moe"]
+    if isinstance(value, str):
+        modules = [part.strip() for part in value.split(",")]
+    else:
+        modules = [str(part).strip() for part in value]
+    modules = [module for module in modules if module]
+    if not modules:
+        raise ValueError("training.trainable_modules must name at least one module")
+    return modules
+
+
+def capture_runtime_buffers(model):
+    """Keep dataset-derived buffers when initializing from a pretrained checkpoint."""
+    buffer_names = (
+        "spectrum_scale_by_z_core",
+        "spectrum_scale_count_by_z_core",
+        "energy_support_count_by_z_core",
+        "e0_mean_by_z_core",
+        "e0_std_by_z_core",
+        "e0_count_by_z_core",
+    )
+    return {
+        name: getattr(model, name).detach().clone()
+        for name in buffer_names
+        if hasattr(model, name)
+    }
+
+
+def restore_runtime_buffers(model, buffer_state):
+    for name, value in buffer_state.items():
+        target = getattr(model, name)
+        if target.shape != value.shape:
+            raise ValueError(
+                f"runtime buffer {name} shape changed during checkpoint load: "
+                f"checkpoint={tuple(target.shape)}, current={tuple(value.shape)}"
+            )
+        target.copy_(value.to(device=target.device, dtype=target.dtype))
+
+
+def set_finetune_trainable_modules(model, module_names):
+    module_names = normalize_trainable_modules(module_names)
+    train_all = any(module in {"*", "all"} for module in module_names)
+
+    for _, param in model.named_parameters():
+        param.requires_grad_(False)
+
+    matched_counts = {module: 0 for module in module_names if module not in {"*", "all"}}
+    for name, param in model.named_parameters():
+        if train_all:
+            param.requires_grad_(True)
+            continue
+        for module in matched_counts:
+            if name == module or name.startswith(module + "."):
+                param.requires_grad_(True)
+                matched_counts[module] += param.numel()
+                break
+
+    missing = [module for module, count in matched_counts.items() if count == 0]
+    if missing:
+        raise ValueError(
+            "training.trainable_modules did not match any parameters: "
+            f"{missing}"
+        )
+
+    return module_names
+
+
+def trainable_parameters(model):
+    return [param for param in model.parameters() if param.requires_grad]
+
+
+def normalize_ema_config(value):
+    cfg = dict(value or {})
+    enabled = bool(cfg.get("enabled", False))
+    decay = float(cfg.get("decay", 0.999))
+    if not 0.0 < decay < 1.0:
+        raise ValueError(f"training.ema.decay must be between 0 and 1, got {decay}")
+
+    start_step = cfg.get("start_step")
+    if start_step is not None:
+        start_step = int(start_step)
+        if start_step < 0:
+            raise ValueError(
+                f"training.ema.start_step must be >= 0 when set, got {start_step}"
+            )
+
+    return {
+        "enabled": enabled,
+        "decay": decay,
+        "start_step": start_step,
+        "validate": bool(cfg.get("validate", True)),
+    }
+
+
+def resolve_ema_start_step(ema_config, training_config, steps_per_epoch, step_based):
+    if ema_config["start_step"] is not None:
+        return ema_config["start_step"]
+    if not training_config.get("use_loss_annealing", False):
+        return 0
+    if step_based:
+        warmup_steps, fade_steps = resolve_step_annealing_config(
+            training_config, steps_per_epoch
+        )
+        return warmup_steps + fade_steps
+    warmup_epochs = int(training_config.get("warmup_epochs", 0))
+    fade_epochs = int(training_config.get("fade_epochs", 1))
+    return (warmup_epochs + fade_epochs) * steps_per_epoch
+
+
+def clone_state_dict(state_dict):
+    return {
+        key: value.detach().clone() if torch.is_tensor(value) else value
+        for key, value in state_dict.items()
+    }
+
+
+class ModelEMA:
+    def __init__(self, decay, start_step=0):
+        self.decay = float(decay)
+        self.start_step = int(start_step)
+        self.shadow = {}
+        self.num_updates = 0
+
+    @staticmethod
+    def tracked_parameters(model):
+        for name, param in model.named_parameters():
+            if torch.is_floating_point(param):
+                yield name, param
+
+    def is_ready(self):
+        return bool(self.shadow)
+
+    @torch.no_grad()
+    def update(self, model, global_step):
+        if global_step < self.start_step:
+            return False
+
+        if not self.shadow:
+            self.shadow = {
+                name: param.detach().clone()
+                for name, param in self.tracked_parameters(model)
+            }
+        else:
+            for name, param in self.tracked_parameters(model):
+                if name not in self.shadow:
+                    raise KeyError(f"EMA state is missing parameter {name!r}")
+                self.shadow[name].mul_(self.decay).add_(
+                    param.detach(), alpha=1.0 - self.decay
+                )
+        self.num_updates += 1
+        return True
+
+    @torch.no_grad()
+    def apply_to(self, model):
+        if not self.shadow:
+            raise RuntimeError("EMA weights are not initialized yet")
+
+        backup = {}
+        for name, param in self.tracked_parameters(model):
+            if name not in self.shadow:
+                raise KeyError(f"EMA state is missing parameter {name!r}")
+            backup[name] = param.detach().clone()
+            param.copy_(self.shadow[name].to(device=param.device, dtype=param.dtype))
+        return backup
+
+    @torch.no_grad()
+    def restore(self, model, backup):
+        params = dict(self.tracked_parameters(model))
+        for name, value in backup.items():
+            params[name].copy_(value)
+
+    def state_dict(self):
+        return {
+            "shadow": {
+                name: value.detach().cpu().clone()
+                for name, value in self.shadow.items()
+            },
+            "decay": self.decay,
+            "start_step": self.start_step,
+            "num_updates": self.num_updates,
+        }
+
+    def load_state_dict(self, state_dict, model):
+        shadow = state_dict.get("shadow")
+        if shadow is None:
+            raise ValueError("EMA checkpoint state is missing the shadow weights")
+
+        params = dict(self.tracked_parameters(model))
+        if not shadow:
+            self.shadow = {}
+            self.num_updates = int(state_dict.get("num_updates", 0))
+            return
+
+        missing = [name for name in params if name not in shadow]
+        unexpected = [name for name in shadow if name not in params]
+        if missing or unexpected:
+            raise ValueError(
+                "EMA checkpoint state does not match model parameters: "
+                f"missing={missing}, unexpected={unexpected}"
+            )
+
+        self.shadow = {
+            name: shadow[name].detach().to(device=param.device, dtype=param.dtype).clone()
+            for name, param in params.items()
+        }
+        self.num_updates = int(state_dict.get("num_updates", 0))
+
+
+def selected_checkpoint_state_dict(model, accelerator, ema, checkpoint_model):
+    if checkpoint_model == "raw":
+        return clone_state_dict(accelerator.get_state_dict(model))
+    if checkpoint_model != "ema":
+        raise ValueError(f"unknown checkpoint_model {checkpoint_model!r}")
+
+    unwrapped_model = accelerator.unwrap_model(model)
+    backup = ema.apply_to(unwrapped_model)
+    try:
+        return clone_state_dict(accelerator.get_state_dict(model))
+    finally:
+        ema.restore(unwrapped_model, backup)
+
+
+def validate_selected_model(
+    model,
+    loader,
+    criterion,
+    device,
+    energy_grid,
+    accelerator,
+    data_config,
+    ema=None,
+    use_ema=False,
+):
+    checkpoint_model = "raw"
+    backup = None
+    unwrapped_model = accelerator.unwrap_model(model)
+    if ema is not None and use_ema and ema.is_ready():
+        backup = ema.apply_to(unwrapped_model)
+        checkpoint_model = "ema"
+
+    try:
+        metrics = validate(
+            model,
+            loader,
+            criterion,
+            device,
+            energy_grid,
+            accelerator,
+            data_config=data_config,
+        )
+    finally:
+        if backup is not None:
+            ema.restore(unwrapped_model, backup)
+    return metrics, checkpoint_model
 
 
 def copy_spectrum_scales_to_model(model, dataset):
-    """Copy per-element spectrum scales from the processed dataset into model buffers."""
-    model.spectrum_scale_by_z.fill_(1.0)
-    model.spectrum_scale_count_by_z.zero_()
-    if not (
-        hasattr(dataset, "spectrum_scale_by_z")
-        and hasattr(dataset, "spectrum_scale_count_by_z")
-    ):
+    """Copy per-(absorber Z, core level) spectrum scales into model buffers."""
+    model.spectrum_scale_by_z_core.fill_(1.0)
+    model.spectrum_scale_count_by_z_core.zero_()
+    if model.spectrum_normalization != "per_element":
         return
 
-    n_stats = dataset.spectrum_scale_by_z.numel()
-    if n_stats > model.spectrum_scale_by_z.numel():
+    stat_shape = dataset.spectrum_scale_by_z_core.shape
+    if (
+        stat_shape[0] > model.spectrum_scale_by_z_core.shape[0]
+        or stat_shape[1] > model.spectrum_scale_by_z_core.shape[1]
+    ):
         raise ValueError(
-            "spectrum scale statistics contain absorber Z values above "
-            f"model.max_z={model.max_z}. Increase model.max_z."
+            "spectrum scale statistics exceed the model table shape. "
+            f"dataset={tuple(stat_shape)}, model={tuple(model.spectrum_scale_by_z_core.shape)}"
         )
-    model.spectrum_scale_by_z[:n_stats].copy_(dataset.spectrum_scale_by_z)
-    model.spectrum_scale_count_by_z[:n_stats].copy_(dataset.spectrum_scale_count_by_z)
+    z_slice = slice(0, stat_shape[0])
+    core_slice = slice(0, stat_shape[1])
+    model.spectrum_scale_by_z_core[z_slice, core_slice].copy_(dataset.spectrum_scale_by_z_core)
+    model.spectrum_scale_count_by_z_core[z_slice, core_slice].copy_(dataset.spectrum_scale_count_by_z_core)
 
 
 def validate(model, loader, criterion, device, energy_grid, accelerator, data_config):
@@ -381,7 +909,7 @@ def validate(model, loader, criterion, device, energy_grid, accelerator, data_co
                 accelerator,
                 energy_grid_mode=energy_grid_mode,
             )
-            true_e0 = data.E0.view(-1, 1)
+            true_e0 = pred_e0_target_tensor(data, model_pred_e0_target(model, accelerator))
             loss, mse, grad_loss, lap_loss, e0_loss = criterion(
                 spectra_pred,
                 target_y,
@@ -433,6 +961,12 @@ def parse_optional_nonnegative_int(value, name):
     if value < 0:
         raise ValueError(f"{name} must be >= 0 when set, got {value}")
     return value
+
+
+def require_config_keys(config, name, keys):
+    missing = [key for key in keys if key not in config]
+    if missing:
+        raise ValueError(f"{name} is missing required keys: {missing}")
 
 
 def resolve_step_annealing_config(config, steps_per_epoch):
@@ -557,6 +1091,7 @@ def train_epoch(
     steps_per_epoch,
     data_config,
     max_steps=None,
+    ema=None,
 ):
     model.train()
     energy_grid_mode = energy_grid_mode_from_data_config(data_config)
@@ -599,7 +1134,10 @@ def train_epoch(
             accelerator,
             energy_grid_mode=energy_grid_mode,
         )
-        true_e0 = batch_data.E0.view(-1, 1)
+        true_e0 = pred_e0_target_tensor(
+            batch_data,
+            model_pred_e0_target(model, accelerator),
+        )
         loss, mse, grad_loss, lap_loss, e0_loss = criterion(
             spectra_pred,
             target_y,
@@ -620,6 +1158,9 @@ def train_epoch(
 
         # Update model parameters with the gradients stored in .grad attribute computed by backpropagation
         optimizer.step() 
+        global_step += 1
+        if ema is not None:
+            ema.update(accelerator.unwrap_model(model), global_step)
         
         # The loss returned is the average over the batch (MSE with reduction='mean'), 
         # so we multiply by the number of graphs in the batch to get the total batch loss
@@ -631,7 +1172,6 @@ def train_epoch(
         total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
         total_e0_mae_ev += e0_mae.item() * n_graphs
         total_graphs += n_graphs
-        global_step += 1
         steps_ran += 1
         
     metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_e0_mae_ev, total_graphs], device=device)
@@ -678,16 +1218,6 @@ def run_training(
     device = accelerator.device
     energy_grid_mode_from_data_config(data_config)
 
-    # AdamW optimizer with optional weight decay (equivalent to L2 regularization)
-    optimizer = optim.AdamW(model.parameters(), lr=config['lr'], weight_decay=config.get('weight_decay', 0.01))
-
-    # Reduce LR by half if validation loss doesn't decrease for patience//2 epochs
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='min', factor=0.5, patience=config['patience'] // 2
-    )
-    # Note: ReduceLROnPlateau requires a metric to step, so it should intentionally 
-    #       NOT be passed to accelerator.prepare(). We will step it manually.
-
     criterion = config['criterion']
     energy_grid = config['energy_grid']
     
@@ -698,26 +1228,76 @@ def run_training(
     save_path = config.get('save_path')
     log_path = config.get('log_path')
     load_path = config.get('load_path')
+    load_mode = normalize_checkpoint_load_mode(config.get("load_mode"))
+    trainable_module_names = ["all"]
 
-    # Constants for logging
-    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    model_mem_gb = torch.cuda.memory_allocated(device) / 1024**3 if torch.cuda.is_available() and str(device).startswith('cuda') else 0
-
-    # Load checkpoint if provided
-    if load_path and os.path.exists(load_path):
+    checkpoint = None
+    if load_path:
+        if not os.path.exists(load_path):
+            raise FileNotFoundError(f"training.load_path does not exist: {load_path}")
         if accelerator.is_main_process:
-            print(f"Loading checkpoint from {load_path}")
+            print(f"Loading checkpoint from {load_path} ({load_mode})")
+        runtime_buffers = capture_runtime_buffers(model) if load_mode == "finetune" else None
         checkpoint = torch.load(load_path, map_location=device)
-        
-        # Checkpoint is a dict with 'model_state_dict'
-        load_model_weights(model, checkpoint['model_state_dict'])
+        state_key = "model_state_dict"
+        if load_mode == "resume" and checkpoint.get("checkpoint_model") == "ema":
+            state_key = "raw_model_state_dict"
+            if state_key not in checkpoint:
+                raise ValueError(
+                    "EMA checkpoint is missing raw_model_state_dict required "
+                    "for training resume"
+                )
+        load_model_weights(model, checkpoint[state_key])
+        if load_mode == "finetune":
+            restore_runtime_buffers(model, runtime_buffers)
+            trainable_module_names = set_finetune_trainable_modules(
+                model,
+                config.get("trainable_modules"),
+            )
+            if accelerator.is_main_process:
+                print(
+                    "Initialized fine-tuning from checkpoint; trainable modules: "
+                    f"{', '.join(trainable_module_names)}"
+                )
+        elif load_mode == "resume":
+            checkpoint_trainable_modules = checkpoint.get("trainable_modules")
+            if checkpoint_trainable_modules and checkpoint_trainable_modules != ["all"]:
+                trainable_module_names = set_finetune_trainable_modules(
+                    model,
+                    checkpoint_trainable_modules,
+                )
+
+    params_to_optimize = trainable_parameters(model)
+    if not params_to_optimize:
+        raise ValueError("no trainable parameters remain after applying fine-tune settings")
+
+    # AdamW optimizer with optional weight decay (equivalent to L2 regularization)
+    optimizer = optim.AdamW(
+        params_to_optimize,
+        lr=config['lr'],
+        weight_decay=config.get('weight_decay', 0.01),
+    )
+
+    # Reduce LR by half if validation loss doesn't decrease for patience//2 epochs
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='min', factor=0.5, patience=config['patience'] // 2
+    )
+    # Note: ReduceLROnPlateau requires a metric to step, so it should intentionally
+    #       NOT be passed to accelerator.prepare(). We will step it manually.
+
+    if checkpoint is not None and load_mode == "resume":
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch']
-        global_step = checkpoint.get('global_step', 0)
-        best_val_loss = checkpoint.get('best_val_loss', float('inf'))
+        global_step = checkpoint['global_step']
+        best_val_loss = checkpoint['best_val_loss']
         if accelerator.is_main_process:
             print(f"Resuming training from epoch {start_epoch + 1}, step {global_step}")
+
+    # Constants for logging
+    total_params = sum(p.numel() for p in model.parameters())
+    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    model_mem_gb = torch.cuda.memory_allocated(device) / 1024**3 if torch.cuda.is_available() and str(device).startswith('cuda') else 0
 
     if final_val_loader is None:
         model, optimizer, train_loader, val_loader = accelerator.prepare(
@@ -748,6 +1328,38 @@ def run_training(
         resolved_warmup_steps, resolved_fade_steps = resolve_step_annealing_config(
             config, steps_per_epoch
         )
+    ema_config = normalize_ema_config(config.get("ema"))
+    ema = None
+    if ema_config["enabled"]:
+        ema_config["start_step"] = resolve_ema_start_step(
+            ema_config, config, steps_per_epoch, step_based_training
+        )
+        ema = ModelEMA(
+            decay=ema_config["decay"],
+            start_step=ema_config["start_step"],
+        )
+        checkpoint_ema_state = (
+            checkpoint.get("ema_state_dict") if checkpoint is not None else None
+        )
+        if (
+            checkpoint is not None
+            and load_mode == "resume"
+        ):
+            if checkpoint_ema_state is None:
+                raise ValueError(
+                    "EMA is enabled, so resume checkpoints must include "
+                    "ema_state_dict. Regenerate the checkpoint with the current "
+                    "EMA-enabled trainer or set training.ema.enabled=false."
+                )
+            ema.load_state_dict(
+                checkpoint_ema_state, accelerator.unwrap_model(model)
+            )
+        if accelerator.is_main_process:
+            print(
+                "EMA enabled: "
+                f"decay={ema.decay}, start_step={ema.start_step}, "
+                f"validate={ema_config['validate']}"
+            )
 
     # Initialize local text log file if starting fresh
     if accelerator.is_main_process:
@@ -772,6 +1384,14 @@ def run_training(
                     f.write(f"Warmup Steps: {resolved_warmup_steps}\n")
                     f.write(f"Fade Steps: {resolved_fade_steps}\n")
                 f.write(f"Patience: {config['patience']}\n")
+                if ema is None:
+                    f.write("EMA: disabled\n")
+                else:
+                    f.write(
+                        "EMA: enabled "
+                        f"(decay={ema.decay}, start_step={ema.start_step}, "
+                        f"validate={ema_config['validate']})\n"
+                    )
                 f.write(f"Mixed Precision: {config.get('mixed_precision', 'no')}\n")
                 f.write(f"Allow TF32: {config.get('allow_tf32', False)}\n")
                 f.write(f"Normalize Derivative Losses: {config.get('normalize_derivative_losses', False)}\n")
@@ -780,11 +1400,15 @@ def run_training(
                 f.write(f"Train Graphs: {config.get('train_size', 'unknown')}\n")
                 f.write(f"Validation Graphs: {config.get('val_size', 'unknown')}\n")
                 f.write(f"Final Validation Graphs: {config.get('final_val_size', 0)}\n")
-                f.write(f"Number of Parameters: {num_params/1e6:.2f}M\n")
+                f.write(f"Scalar Target: {config.get('pred_E0_target', 'energy_origin')}\n")
+                f.write(f"Checkpoint Load Mode: {load_mode if load_path else 'scratch'}\n")
+                f.write(f"Trainable Modules: {', '.join(trainable_module_names)}\n")
+                f.write(f"Trainable Parameters: {num_params/1e6:.2f}M\n")
+                f.write(f"Total Parameters: {total_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
-                f.write("E0 Loss columns are lambda_e0-weighted per-absorber normalized L1; E0 MAE eV columns are unnormalized absolute errors.\n")
+                f.write("E0 loss columns are lambda_e0-weighted per-(Z, core-level) normalized L1; E0 MAE [eV] columns are unnormalized absolute errors.\n")
                 f.write("-" * 40 + "\n")
-                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0 Loss':<12} {'V E0 Loss':<12} {'T E0 MAE (eV)':<13} {'V E0 MAE (eV)':<13} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0 Loss':<13} {'V E0 Loss':<13} {'T E0 MAE [eV]':<15} {'V E0 MAE [eV]':<15} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
                 f.write("-" * 214 + "\n")
         elif log_path and start_epoch > 0:
             with open(log_path, 'a') as f:
@@ -818,11 +1442,12 @@ def run_training(
             steps_per_epoch=steps_per_epoch,
             max_steps=max_steps,
             data_config=data_config,
+            ema=ema,
         ) 
         if steps_ran == 0:
             break
         optimizer.zero_grad(set_to_none=True)
-        val_loss, val_mse, val_grad, val_lap, val_e0, val_e0_mae_ev = validate(
+        val_metrics, checkpoint_model = validate_selected_model(
             model,
             val_loader,
             criterion,
@@ -830,7 +1455,10 @@ def run_training(
             energy_grid,
             accelerator,
             data_config=data_config,
+            ema=ema,
+            use_ema=ema_config["validate"] if ema is not None else False,
         )
+        val_loss, val_mse, val_grad, val_lap, val_e0, val_e0_mae_ev = val_metrics
         epoch_time_min = (time.time() - epoch_start) / 60
 
         annealing_complete = is_annealing_complete(
@@ -856,9 +1484,10 @@ def run_training(
         
         if accelerator.is_main_process:
             step_text = f" | Step {global_step}/{max_steps}" if max_steps is not None else f" | Step {global_step}"
+            val_label = "Val EMA" if checkpoint_model == "ema" else "Val"
             print(
                 f"Epoch {epoch+1}/{total_epochs}{step_text} | "
-                f"Train: {train_loss:.4f} | Val: {val_loss:.4f} | "
+                f"Train: {train_loss:.4f} | {val_label}: {val_loss:.4f} | "
                 f"Time: {epoch_time_min:.2f}m | LR: {current_lr:.2e}"
             )
             
@@ -884,7 +1513,9 @@ def run_training(
                     "lambda_lap": criterion.lambda_lap,
                     "lr": current_lr,
                     "gpu_mem_gb": get_gpu_memory(),
-                    "epoch_time_min": epoch_time_min
+                    "epoch_time_min": epoch_time_min,
+                    "ema_active": 1 if checkpoint_model == "ema" else 0,
+                    "ema_updates": ema.num_updates if ema is not None else 0,
                 })
                 
             # Log to local text file
@@ -895,7 +1526,7 @@ def run_training(
                         f"{epoch+1:<8} {global_step:<10} {train_loss:<12.4f} {val_loss:<12.4f} "
                         f"{train_mse:<12.4f} {val_mse:<12.4f} {train_grad:<12.4f} {val_grad:<12.4f} "
                         f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<12.4f} {val_e0:<12.4f} "
-                        f"{train_e0_mae_ev:<13.4f} {val_e0_mae_ev:<13.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
+                        f"{train_e0_mae_ev:<15.4f} {val_e0_mae_ev:<15.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
                     )
             
         # Checkpointing
@@ -903,9 +1534,9 @@ def run_training(
             best_val_loss = val_loss
             epochs_without_improvement = 0
             if save_path and accelerator.is_main_process:
-                # Use Accelerate's helper to get the unwrapped state dict cleanly
-                state_dict = accelerator.get_state_dict(model)
-                torch.save({
+                raw_state_dict = clone_state_dict(accelerator.get_state_dict(model))
+                state_dict = raw_state_dict
+                checkpoint_payload = {
                     'epoch': epoch + 1,
                     'global_step': global_step,
                     'model_state_dict': state_dict,
@@ -914,13 +1545,25 @@ def run_training(
                     'best_val_loss': best_val_loss,
                     'model_config': model_config,
                     'data_config': data_config,
-                    'spectrum_normalization': (
-                        ((data_config or {}).get('preprocessing') or {})
-                        .get('spectrum_normalization', 'edge_step')
-                    ),
+                    'spectrum_normalization': data_config["spectrum_normalization"],
                     'inference_config': inference_config,
+                    'checkpoint_load_mode': load_mode if load_path else 'scratch',
+                    'trainable_modules': trainable_module_names,
                     'run_dir': config.get('run_dir'),
-                }, save_path)
+                    'checkpoint_model': checkpoint_model,
+                }
+                if ema is not None:
+                    checkpoint_payload['ema_config'] = dict(ema_config)
+                    checkpoint_payload['ema_state_dict'] = ema.state_dict()
+                    if checkpoint_model == "ema":
+                        checkpoint_payload['raw_model_state_dict'] = raw_state_dict
+                        checkpoint_payload['model_state_dict'] = selected_checkpoint_state_dict(
+                            model,
+                            accelerator,
+                            ema,
+                            checkpoint_model,
+                        )
+                torch.save(checkpoint_payload, save_path)
         else:
             if annealing_complete:
                 epochs_without_improvement += 1
@@ -935,7 +1578,8 @@ def run_training(
         if save_path and os.path.exists(save_path):
             checkpoint = torch.load(save_path, map_location=device)
             load_model_weights(accelerator.unwrap_model(model), checkpoint["model_state_dict"])
-            final_source = f"best checkpoint: {save_path}"
+            checkpoint_model = checkpoint.get("checkpoint_model", "raw")
+            final_source = f"best {checkpoint_model} checkpoint: {save_path}"
         accelerator.wait_for_everyone()
         optimizer.zero_grad(set_to_none=True)
         final_metrics = validate(
@@ -998,6 +1642,8 @@ def main(cfg: DictConfig):
 
     # 3. Data Loading
     preprocess_cfg = cfg.data.get('preprocessing', {})
+    core_level_to_id, num_core_levels = resolve_core_level_config(cfg.model, preprocess_cfg)
+    pred_E0_target = normalize_pred_e0_target(cfg.model.get("pred_E0_target", "energy_origin"))
     db_path = (
         resolve_data_path(preprocess_cfg.get('db_path'), root_path)
         if preprocess_cfg.get('db_path')
@@ -1034,7 +1680,11 @@ def main(cfg: DictConfig):
         "spectrum_normalization": preprocess_cfg.get('spectrum_normalization', 'edge_step'),
         "spectrum_percentile": preprocess_cfg.get('spectrum_percentile', 99.0),
         "spectrum_max_after_normalization": preprocess_cfg.get('spectrum_max_after_normalization', 2.0),
+        "core_level_to_id": core_level_to_id,
+        "core_level": preprocess_cfg.get("core_level", None),
+        "core_level_key": preprocess_cfg.get("core_level_key", "core_level"),
         "normalize_e0": cfg.model.get('pred_E0', False),
+        "pred_E0_target": pred_E0_target,
     }
     if processed_file_name is not None:
         dataset_kwargs["processed_file_name"] = processed_file_name
@@ -1051,7 +1701,9 @@ def main(cfg: DictConfig):
         if final_val_dataset is not None:
             print(f"Final validation graphs: {len(final_val_dataset)}")
 
-    inference_cfg = cfg.get('inference') or {}
+    inference_cfg = cfg.inference
+    require_config_keys(inference_cfg, "inference", ("energy_axis", "e0_source"))
+    checkpoint_inference_config = OmegaConf.to_container(inference_cfg, resolve=True)
     inference_batch_size = parse_optional_positive_int(
         inference_cfg.get('batch_size'), "inference.batch_size"
     )
@@ -1103,25 +1755,43 @@ def main(cfg: DictConfig):
         global_bg=cfg.model.get('global_bg', True),
         spectrum_readout=cfg.model.get('spectrum_readout', 'gaussian'),
         pred_E0=cfg.model.get('pred_E0', False),
+        pred_E0_target=pred_E0_target,
         readout_moe_num_experts=cfg.model.get('readout_moe_num_experts', 1),
+        num_core_levels=num_core_levels,
+        core_level_emb_dim=cfg.model.core_level_emb_dim,
         equivariance_backend=cfg.model.get('equivariance_backend', 'e3nn'),
     ).to(device)
     model.spectrum_normalization = preprocess_cfg.get('spectrum_normalization', 'edge_step')
+    model.pred_E0_target = pred_E0_target
     copy_spectrum_scales_to_model(model, dataset)
+    energy_grid = torch.linspace(model.emin, model.emax, cfg.model.num_energy_points).to(device)
+    copy_energy_support_to_model(
+        model,
+        dataset,
+        train_dataset,
+        energy_grid.detach().cpu(),
+        preprocess_cfg.get('energy_grid_mode', 'fixed'),
+        accelerator=accelerator,
+    )
     
     if cfg.model.get('pred_E0', False):
-        n_stats = dataset.e0_mean_by_z.numel()
-        if n_stats > model.e0_mean_by_z.numel():
+        stat_shape = dataset.e0_mean_by_z_core.shape
+        if (
+            stat_shape[0] > model.e0_mean_by_z_core.shape[0]
+            or stat_shape[1] > model.e0_mean_by_z_core.shape[1]
+        ):
             raise ValueError(
-                "E0 normalization statistics contain absorber Z values above "
-                f"model.max_z={cfg.model.max_z}. Increase model.max_z."
+                "scalar-target normalization statistics exceed the model table shape. "
+                f"dataset={tuple(stat_shape)}, model={tuple(model.e0_mean_by_z_core.shape)}"
             )
-        model.e0_mean_by_z.zero_()
-        model.e0_std_by_z.fill_(1.0)
-        model.e0_count_by_z.zero_()
-        model.e0_mean_by_z[:n_stats].copy_(dataset.e0_mean_by_z)
-        model.e0_std_by_z[:n_stats].copy_(dataset.e0_std_by_z)
-        model.e0_count_by_z[:n_stats].copy_(dataset.e0_count_by_z)
+        z_slice = slice(0, stat_shape[0])
+        core_slice = slice(0, stat_shape[1])
+        model.e0_mean_by_z_core.zero_()
+        model.e0_std_by_z_core.fill_(1.0)
+        model.e0_count_by_z_core.zero_()
+        model.e0_mean_by_z_core[z_slice, core_slice].copy_(dataset.e0_mean_by_z_core)
+        model.e0_std_by_z_core[z_slice, core_slice].copy_(dataset.e0_std_by_z_core)
+        model.e0_count_by_z_core[z_slice, core_slice].copy_(dataset.e0_count_by_z_core)
 
     
     # Optimization & Criterion parameters
@@ -1139,7 +1809,6 @@ def main(cfg: DictConfig):
         ),
         derivative_reference_de=derivative_reference_de,
     )
-    energy_grid = torch.linspace(cfg.model.emin, cfg.model.emax, cfg.model.num_energy_points).to(device)
     
     config = {
         'lr': cfg.training.lr,
@@ -1152,6 +1821,8 @@ def main(cfg: DictConfig):
         'energy_grid': energy_grid,
         'save_path': resolve_run_artifact_path(cfg.training.save_path, run_dir) if cfg.training.save_path else None,
         'load_path': hydra.utils.to_absolute_path(cfg.training.load_path) if cfg.training.get('load_path') else None,
+        'load_mode': cfg.training.get('load_mode', 'resume'),
+        'trainable_modules': cfg.training.get('trainable_modules', ['readout_moe']),
         'log_path': resolve_run_artifact_path(cfg.training.log_path, run_dir) if cfg.training.get('log_path') else None,
         'run_dir': run_dir,
         'validation_plot_dir': os.path.join(run_dir, "validation_plots"),
@@ -1171,20 +1842,58 @@ def main(cfg: DictConfig):
         'fade_epochs': cfg.training.get('fade_epochs', 1),
         'warmup_steps': cfg.training.get('warmup_steps'),
         'fade_steps': cfg.training.get('fade_steps'),
+        'ema': (
+            OmegaConf.to_container(cfg.training.ema, resolve=True)
+            if 'ema' in cfg.training
+            else {}
+        ),
         'mixed_precision': mixed_precision,
         'allow_tf32': allow_tf32,
+        'pred_E0_target': pred_E0_target,
         'train_size': len(train_dataset),
         'val_size': len(val_dataset),
         'final_val_size': len(final_val_dataset) if final_val_dataset is not None else 0,
     }
     
+    model_config = OmegaConf.to_container(cfg.model, resolve=True)
+    model_config["emin"] = float(model.emin)
+    model_config["emax"] = float(model.emax)
+    model_config["num_core_levels"] = num_core_levels
+    model_config["pred_E0_target"] = pred_E0_target
+    cfg_data = OmegaConf.to_container(cfg.data, resolve=True)
+    data_config = {
+        "root": cfg_data["root"],
+        "dataset_path": cfg_data["dataset_path"],
+        "train_indices_path": split_config.get("train_indices_path"),
+        "val_indices_path": split_config.get("val_indices_path"),
+        "final_val_indices_path": split_config.get("final_val_indices_path"),
+        "num_workers": cfg_data["num_workers"],
+        "split_seed": cfg_data["split_seed"],
+        "val_fraction": cfg_data["val_fraction"],
+        "db_path": db_path,
+        "backend": dataset_backend,
+        "on_disk_backend": dataset_kwargs["on_disk_backend"],
+        "r_max": dataset_kwargs["r_max"],
+        "energy_grid_mode": dataset_kwargs["energy_grid_mode"],
+        "preprocess": dataset_kwargs["preprocess"],
+        "filter_multiple_absorbers": dataset_kwargs["filter_multiple_absorbers"],
+        "e0_filter_range": dataset_kwargs["e0_filter_range"],
+        "require_e0_in_grid": dataset_kwargs["require_e0_in_grid"],
+        "spectrum_normalization": dataset_kwargs["spectrum_normalization"],
+        "spectrum_percentile": dataset_kwargs["spectrum_percentile"],
+        "spectrum_max_after_normalization": dataset_kwargs["spectrum_max_after_normalization"],
+        "core_level_to_id": core_level_to_id,
+        "core_level": dataset_kwargs["core_level"],
+        "core_level_key": dataset_kwargs["core_level_key"],
+    }
+
     # Run Training
     run_training(
         model, train_loader, val_loader, config, accelerator,
         final_val_loader=final_val_loader,
-        model_config=OmegaConf.to_container(cfg.model, resolve=True),
-        data_config=OmegaConf.to_container(cfg.data, resolve=True),
-        inference_config=OmegaConf.to_container(cfg.get('inference', {}), resolve=True),
+        model_config=model_config,
+        data_config=data_config,
+        inference_config=checkpoint_inference_config,
     )
 
     # Post-training evaluation plots
@@ -1208,7 +1917,7 @@ def main(cfg: DictConfig):
                 num_samples=num_samples,
                 output_path=output_path,
                 device=device,
-                inference_config=OmegaConf.to_container(cfg.get('inference', {}), resolve=True),
+                inference_config=checkpoint_inference_config,
             )
         except Exception as e:
             print(f"Warning: Could not generate validation plots: {e}")

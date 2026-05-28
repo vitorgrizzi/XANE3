@@ -4,7 +4,7 @@ import numpy as np
 import os
 import random
 
-from src.data import align_spectrum_to_grid, absorber_z_tensor, unscale_spectra
+from src.data import align_spectrum_to_grid, absorber_z_tensor, core_level_tensor, unscale_spectra
 
 
 DEFAULT_INFERENCE_CONFIG = {
@@ -12,6 +12,16 @@ DEFAULT_INFERENCE_CONFIG = {
     "e0_source": "predicted",
 }
 VALID_E0_SOURCES = {"predicted", "stored"}
+
+
+def _format_mse(mse):
+    if not np.isfinite(mse):
+        return "nan"
+    return f"{mse:.1e}".replace("e-0", "e-").replace("e+0", "e+")
+
+
+def _validation_plot_in_raw_units(model):
+    return getattr(model, "spectrum_normalization", None) == "per_element"
 
 
 def _inference_e0_source(inference_config):
@@ -25,46 +35,61 @@ def _inference_e0_source(inference_config):
     return source
 
 
-def _dataset_e0_stats(dataset, z_abs):
+def _dataset_e0_stats(dataset, z_abs, core_level):
     current = dataset
     visited = set()
     while current is not None and id(current) not in visited:
         visited.add(id(current))
         if (
-            hasattr(current, "e0_mean_by_z")
-            and hasattr(current, "e0_std_by_z")
-            and hasattr(current, "e0_count_by_z")
-            and z_abs < current.e0_count_by_z.numel()
-            and current.e0_count_by_z[z_abs].item() > 0
+            hasattr(current, "e0_mean_by_z_core")
+            and hasattr(current, "e0_std_by_z_core")
+            and hasattr(current, "e0_count_by_z_core")
+            and current.e0_count_by_z_core[z_abs, core_level].item() > 0
         ):
-            return float(current.e0_mean_by_z[z_abs]), float(current.e0_std_by_z[z_abs])
+            return (
+                float(current.e0_mean_by_z_core[z_abs, core_level]),
+                float(current.e0_std_by_z_core[z_abs, core_level]),
+            )
         current = getattr(current, "dataset", None)
     return None, None
 
 
-def _model_e0_stats(model, z_abs):
+def _model_e0_stats(model, z_abs, core_level):
     if (
         model is not None
-        and hasattr(model, "e0_mean_by_z")
-        and hasattr(model, "e0_std_by_z")
-        and hasattr(model, "e0_count_by_z")
-        and z_abs < model.e0_count_by_z.numel()
-        and model.e0_count_by_z[z_abs].item() > 0
+        and hasattr(model, "e0_mean_by_z_core")
+        and hasattr(model, "e0_std_by_z_core")
+        and hasattr(model, "e0_count_by_z_core")
+        and model.e0_count_by_z_core[z_abs, core_level].item() > 0
     ):
-        return float(model.e0_mean_by_z[z_abs].item()), float(model.e0_std_by_z[z_abs].item())
+        return (
+            float(model.e0_mean_by_z_core[z_abs, core_level].item()),
+            float(model.e0_std_by_z_core[z_abs, core_level].item()),
+        )
     return None, None
 
 
 def _unnormalize_e0(value, data, dataset=None, model=None, prefer_model=False):
     z_abs = int(absorber_z_tensor(data).item())
-    mean, std = _model_e0_stats(model, z_abs) if prefer_model else (None, None)
+    core_level = int(core_level_tensor(data).item())
+    mean, std = _model_e0_stats(model, z_abs, core_level) if prefer_model else (None, None)
     if mean is None or std is None:
-        mean, std = _dataset_e0_stats(dataset, z_abs)
+        mean, std = _dataset_e0_stats(dataset, z_abs, core_level)
     if mean is None or std is None:
-        mean, std = _model_e0_stats(model, z_abs)
+        mean, std = _model_e0_stats(model, z_abs, core_level)
     if mean is None or std is None:
         return float(value)
     return float(value) * std + mean
+
+
+def _stored_energy_origin(data, dataset=None, model=None):
+    target = model.pred_E0_target
+    value = data.E0.item() if target == "E0" else data.energy_origin_abs.item()
+    if target in {"E0", "energy_origin"}:
+        return _unnormalize_e0(value, data, dataset=dataset, model=model)
+    if not np.isfinite(value):
+        raise ValueError(f"stored {target} must be finite for absolute-axis plotting")
+    return float(value)
 
 
 def _resolve_plot_e0(data, e0_pred, model, dataset, inference_config):
@@ -84,19 +109,12 @@ def _resolve_plot_e0(data, e0_pred, model, dataset, inference_config):
             ), cfg
         raise ValueError(
             "validation plotting requested e0_source='predicted', but the model "
-            "did not return E0. Train with model.pred_E0=true, use "
+            "did not return an absolute-energy scalar. Train with model.pred_E0=true, use "
             "inference.energy_axis='relative', or use e0_source='stored' for "
-            "datasets that carry E0 metadata."
+            "datasets that carry energy_origin_abs metadata."
         )
 
-    if hasattr(data, "E0"):
-        return _unnormalize_e0(data.E0.item(), data, dataset=dataset, model=model), cfg
-
-    raise ValueError(
-        "validation plotting requested e0_source='stored', but this sample does "
-        "not carry stored E0 metadata. Use e0_source='predicted' with "
-        "model.pred_E0=true, or set inference.energy_axis='relative'."
-    )
+    return _stored_energy_origin(data, dataset=dataset, model=model), cfg
 
 
 def plot_spectra_comparison(
@@ -178,8 +196,11 @@ def generate_validation_plots(
                     data.y,
                     sample_energy_grid.to(device=data.y.device, dtype=data.y.dtype),
                 )
-            spectra_pred = unscale_spectra(data, spectra_pred, model=model)
-            spectra_true = unscale_spectra(data, spectra_true, model=model)
+            metric_pred = spectra_pred.cpu().squeeze().numpy()
+            metric_true = spectra_true.cpu().squeeze().numpy()
+            if _validation_plot_in_raw_units(model):
+                spectra_pred = unscale_spectra(data, spectra_pred, model=model)
+                spectra_true = unscale_spectra(data, spectra_true, model=model)
             spectrum_pred = spectra_pred.cpu().squeeze().numpy()
             spectrum_true = spectra_true.cpu().squeeze().numpy()
             if target_mask is not None:
@@ -187,25 +208,21 @@ def generate_validation_plots(
                 spectrum_true_for_plot = spectrum_true.copy()
                 spectrum_true_for_plot[~mask_np] = np.nan
                 if np.any(mask_np):
-                    mse = np.mean((spectrum_true[mask_np] - spectrum_pred[mask_np])**2)
+                    mse = np.mean((metric_true[mask_np] - metric_pred[mask_np])**2)
                 else:
                     mse = np.nan
             else:
                 spectrum_true_for_plot = spectrum_true
-                mse = np.mean((spectrum_true - spectrum_pred)**2)
+                mse = np.mean((metric_true - metric_pred)**2)
             energies = sample_energy_grid.cpu().squeeze().numpy()
         
-        # Build title with optional E0 information
-        title = f"Val Index: {idx}\nMSE: {mse:.4f}"
+        # Keep titles compact; the resolved origin only shifts the plotted x-axis.
+        title = f"Val Index: {idx}\nMSE: {_format_mse(mse)}"
         
-        e0_plot, axis_cfg = _resolve_plot_e0(
+        e0_plot, _ = _resolve_plot_e0(
             data, e0_pred, model, val_dataset, inference_config
         )
         energies_plot = energies + e0_plot if e0_plot is not None else energies
-        if e0_plot is not None:
-            title += f"\nE0 ({axis_cfg.get('e0_source', 'predicted')}): {e0_plot:.2f}"
-        elif axis_cfg.get("energy_axis") == "absolute":
-            title += "\nrelative axis (E0 unavailable)"
         
         plot_spectra_comparison(
             energies_plot, 

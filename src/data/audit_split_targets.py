@@ -101,7 +101,11 @@ def build_dataset_from_config(cfg):
         spectrum_max_after_normalization=preprocess_cfg.get(
             "spectrum_max_after_normalization", 2.0
         ),
+        core_level_to_id=preprocess_cfg["core_level_to_id"],
+        core_level=preprocess_cfg.get("core_level", None),
+        core_level_key=preprocess_cfg.get("core_level_key", "core_level"),
         normalize_e0=cfg.model.get("pred_E0", False),
+        pred_E0_target=cfg.model.get("pred_E0_target", "energy_origin"),
     )
     if processed_file_name is not None:
         kwargs["processed_file_name"] = processed_file_name

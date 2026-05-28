@@ -4,6 +4,7 @@ import gzip
 import io
 import json
 import os
+import re
 import tarfile
 from collections import defaultdict
 
@@ -12,6 +13,8 @@ from ase.data import atomic_numbers
 from ase.db import connect
 from pymatgen.core import Structure
 from pymatgen.io.ase import AseAtomsAdaptor
+
+from src.data.core_levels import CORE_LEVEL_TO_ID
 
 
 XAS_FIELDS = [
@@ -22,6 +25,8 @@ XAS_FIELDS = [
     "spectrum_type",
     "spectrum",
 ]
+ALL_EDGE_FILTERS = {"ALL", "AUTO", "*"}
+
 
 def get_value(obj, key, default=None):
     """Read either raw MP dicts or MP document objects."""
@@ -32,11 +37,52 @@ def get_value(obj, key, default=None):
     return getattr(obj, key, default)
 
 
+def get_first_value(obj, keys, default=None):
+    for key in keys:
+        value = get_value(obj, key, None)
+        if value is not None:
+            return value
+    return default
+
+
 def get_material_id(xas_doc):
-    material_id = get_value(xas_doc, "material_id", get_value(xas_doc, "mp_id"))
+    material_id = get_first_value(xas_doc, ("material_id", "mp_id", "mp-id"))
     if material_id is None:
+        name = get_first_value(xas_doc, ("name", "xas-id", "xas_id"))
+        if name is not None:
+            match = re.match(r"^(mp-\d+)", str(name))
+            if match:
+                return match.group(1)
         return "unknown"
     return str(material_id)
+
+
+def canonical_edge_label(value):
+    label = str(value).strip().upper().replace("_", "")
+    label = label.replace("-", "").replace(" ", "")
+    if label in {"L2,3", "L23", "L2L3", "L2/L3"}:
+        return "L23"
+    return label
+
+
+def require_requested_edge(edge):
+    if edge is None:
+        raise ValueError("an explicit absorption edge/core level is required; pass --edge")
+    label = canonical_edge_label(edge)
+    if label not in CORE_LEVEL_TO_ID:
+        raise ValueError(
+            "edge must be one of "
+            f"{sorted(CORE_LEVEL_TO_ID)}, got {edge!r}"
+        )
+    return label
+
+
+def normalize_requested_edge_filter(edge, *, allow_all=False):
+    if allow_all and edge is not None:
+        label = canonical_edge_label(edge)
+        if label in ALL_EDGE_FILTERS:
+            return None
+    return require_requested_edge(edge)
 
 
 def parse_json_like(value, field_name):
@@ -69,25 +115,31 @@ def save_to_database(dataset_items, db_path, db_name="mp_xanes_data.db"):
             spectrum = item["spectrum"]
             source = item["source"]
             e0_val = item["E0"]
+            energy_origin_abs = item["energy_origin_abs"]
             z_abs = item["Z_abs"]
+            core_level = require_requested_edge(item["core_level"])
             data = {"xanes": spectrum}
             if item.get("absorbing_indices") is not None:
                 data["absorbing_indices"] = np.asarray(
                     item["absorbing_indices"], dtype=int
                 )
+            key_value_pairs = {
+                "source": source,
+                "core_level": core_level,
+                "edge": core_level,
+                "absorbing_element": item["absorbing_element"],
+                "absorbing_atom": item["absorbing_atom"],
+                "absorber_z": z_abs,
+                "n_atoms": len(atoms),
+                "energy_origin_abs": energy_origin_abs,
+            }
+            if e0_val is not None and np.isfinite(float(e0_val)):
+                key_value_pairs["E0"] = float(e0_val)
 
             db.write(
                 atoms,
                 data=data,
-                key_value_pairs={
-                    "source": source,
-                    "edge": item["edge"],
-                    "absorbing_element": item["absorbing_element"],
-                    "absorbing_atom": item["absorbing_atom"],
-                    "absorber_z": z_abs,
-                    "n_atoms": len(atoms),
-                    "E0": e0_val,
-                },
+                key_value_pairs=key_value_pairs,
             )
             count += 1
 
@@ -133,24 +185,44 @@ def clean_spectrum_arrays(x_values, y_values):
     return x_arr, y_arr
 
 
-def extract_spectrum_table(table):
-    arr = np.asarray(table, dtype=float)
-    if arr.ndim != 2:
-        raise ValueError(f"expected a 2D spectrum table, got shape {arr.shape}")
+def extract_simple_energy_mu_table(arr, *, absolute_energy_origin=None):
+    if arr.shape[0] == 2 and arr.shape[1] >= 3:
+        energy = arr[0]
+        mu = arr[1]
+    elif arr.shape[1] == 2 and arr.shape[0] >= 3:
+        energy = arr[:, 0]
+        mu = arr[:, 1]
+    else:
+        raise ValueError(f"expected a (2, N) or (N, 2) spectrum table, got {arr.shape}")
 
-    # The K-edge Figshare table is documented as (100, 6), but tolerate the
-    # transposed layout if a downstream export changes orientation.
-    if arr.shape[0] == 6 and arr.shape[1] != 6:
+    if absolute_energy_origin is None:
+        absolute_energy_origin = "first_point"
+    if absolute_energy_origin != "first_point":
+        raise ValueError(f"unknown absolute_energy_origin: {absolute_energy_origin}")
+
+    energy_origin_abs = float(np.nanmin(energy))
+    energy = np.asarray(energy, dtype=float) - energy_origin_abs
+    x_arr, y_arr = clean_spectrum_arrays(energy, mu)
+    return np.column_stack([x_arr, y_arr]), None, energy_origin_abs
+
+
+def extract_absolute_relative_mu_table(arr, *, allow_short=False):
+    if arr.shape[0] in {3, 6} and arr.shape[1] > arr.shape[0]:
         arr = arr.T
 
-    if arr.shape[1] < 6:
+    if arr.shape[1] >= 6:
+        mu_col = 3
+    elif allow_short and arr.shape[1] >= 3:
+        mu_col = 2
+    else:
         raise ValueError(
-            f"expected at least 6 spectrum columns from Figshare, got {arr.shape[1]}"
+            f"expected at least {'3' if allow_short else '6'} spectrum columns "
+            f"from Figshare, got {arr.shape[1]}"
         )
 
     abs_e = arr[:, 0]
     rel_e = arr[:, 1]
-    mu = arr[:, 3]
+    mu = arr[:, mu_col]
     finite = np.isfinite(abs_e) & np.isfinite(rel_e) & np.isfinite(mu)
     abs_e = abs_e[finite]
     rel_e = rel_e[finite]
@@ -161,20 +233,105 @@ def extract_spectrum_table(table):
 
     e0_values = abs_e - rel_e
     e0_val = float(np.nanmedian(e0_values))
-    x_arr, y_arr = clean_spectrum_arrays(rel_e, mu)
-    return np.column_stack([x_arr, y_arr]), e0_val
+    energy_origin_abs = float(np.nanmin(abs_e))
+    energy = abs_e - energy_origin_abs
+    x_arr, y_arr = clean_spectrum_arrays(energy, mu)
+    return np.column_stack([x_arr, y_arr]), e0_val, energy_origin_abs
 
 
-def extract_spectrum(xas_doc):
+def median_energy_for_block(block):
+    block = np.asarray(block, dtype=float)
+    if block.ndim != 2:
+        raise ValueError(f"expected a 2D L-edge spectrum block, got shape {block.shape}")
+
+    if block.shape[0] in {2, 3, 6} and block.shape[1] > block.shape[0]:
+        return float(np.nanmedian(block[0]))
+    return float(np.nanmedian(block[:, 0]))
+
+
+def select_l_edge_block(table, edge):
+    arr = np.asarray(table, dtype=float)
+    if arr.ndim != 3:
+        return arr
+    if arr.shape[0] != 2:
+        raise ValueError(f"expected paired L2/L3 spectra along axis 0, got {arr.shape}")
+
+    edge_label = canonical_edge_label(edge)
+    if edge_label not in {"L2", "L3"}:
+        raise ValueError(
+            "paired L2/L3 spectrum payload requires selecting --edge L2 or --edge L3"
+        )
+
+    medians = [median_energy_for_block(arr[0]), median_energy_for_block(arr[1])]
+    order = np.argsort(medians)
+    # L3 is the lower-energy 2p3/2 edge; L2 is the higher-energy 2p1/2 edge.
+    return arr[order[0] if edge_label == "L3" else order[1]]
+
+
+def is_l_edge_figshare_record(xas_doc, edge=None):
+    try:
+        edge_label = canonical_edge_label(edge if edge is not None else get_edge(xas_doc))
+    except ValueError:
+        return False
+    return edge_label in {"L2", "L3", "L23"} and (
+        get_first_value(xas_doc, ("mp-id", "name", "xas-id", "xas_id")) is not None
+    )
+
+
+def extract_spectrum_table(
+    table,
+    allow_simple_energy_mu=False,
+    edge=None,
+    absolute_energy_origin=None,
+):
+    arr = select_l_edge_block(table, edge) if edge is not None else np.asarray(table, dtype=float)
+    if arr.ndim != 2:
+        raise ValueError(f"expected a 2D spectrum table, got shape {arr.shape}")
+
+    if arr.shape[0] >= 3:
+        try:
+            return extract_absolute_relative_mu_table(
+                arr,
+                allow_short=allow_simple_energy_mu,
+            )
+        except ValueError:
+            if not allow_simple_energy_mu:
+                raise
+
+    if allow_simple_energy_mu and (
+        (arr.shape[0] == 2 and arr.shape[1] >= 3)
+        or (arr.shape[1] == 2 and arr.shape[0] >= 3)
+    ):
+        return extract_simple_energy_mu_table(
+            arr,
+            absolute_energy_origin=absolute_energy_origin,
+        )
+
+    return extract_absolute_relative_mu_table(arr)
+
+
+def extract_spectrum(xas_doc, edge=None, absolute_energy_origin=None):
     spectrum_doc = parse_json_like(get_value(xas_doc, "spectrum"), "spectrum")
+    edge = edge if edge is not None else get_edge(xas_doc)
+    allow_simple_energy_mu = is_l_edge_figshare_record(xas_doc, edge=edge)
     if isinstance(spectrum_doc, (list, tuple, np.ndarray)):
-        return extract_spectrum_table(spectrum_doc)
+        return extract_spectrum_table(
+            spectrum_doc,
+            allow_simple_energy_mu=allow_simple_energy_mu,
+            edge=edge,
+            absolute_energy_origin=absolute_energy_origin,
+        )
 
     table = get_value(spectrum_doc, "data")
     if table is None:
         table = get_value(spectrum_doc, "spectrum")
     if isinstance(table, (list, tuple, np.ndarray)):
-        return extract_spectrum_table(table)
+        return extract_spectrum_table(
+            table,
+            allow_simple_energy_mu=allow_simple_energy_mu,
+            edge=edge,
+            absolute_energy_origin=absolute_energy_origin,
+        )
 
     if get_value(spectrum_doc, "x", get_value(xas_doc, "x")) is not None:
         raise ValueError(
@@ -213,17 +370,12 @@ def get_edge(xas_doc):
 
 def get_absorbing_indices(xas_doc):
     spectrum_doc = get_value(xas_doc, "spectrum")
-    raw_index = get_value(
+    raw_index = get_first_value(
         xas_doc,
-        "absorbing_index",
-        get_value(
-            xas_doc,
-            "absorbing_atom",
-            get_value(
-                spectrum_doc,
-                "absorbing_index",
-                get_value(spectrum_doc, "absorbing_atom"),
-            ),
+        ("absorbing_index", "absorbing_atom", "absorbing atom"),
+        get_first_value(
+            spectrum_doc,
+            ("absorbing_index", "absorbing_atom", "absorbing atom"),
         ),
     )
     if raw_index is None:
@@ -303,8 +455,7 @@ def format_absorbing_atom(absorbing_indices):
 def spectrum_source_id(xas_doc):
     spectrum_doc = get_value(xas_doc, "spectrum")
     source_id = (
-        get_value(xas_doc, "spectrum_id")
-        or get_value(xas_doc, "xas_id")
+        get_first_value(xas_doc, ("spectrum_id", "xas_id", "xas-id", "name"))
         or get_material_id(xas_doc)
     )
     if source_id != get_material_id(xas_doc):
@@ -465,8 +616,12 @@ def iter_json_records(path):
 
 
 def document_matches_filters(xas_doc, edge, spectrum_type):
-    if edge is not None and get_edge(xas_doc).upper() != str(edge).upper():
-        return False
+    if edge is not None:
+        doc_edge = canonical_edge_label(get_edge(xas_doc))
+        requested_edge = canonical_edge_label(edge)
+        if doc_edge != requested_edge:
+            if not (requested_edge in {"L2", "L3"} and doc_edge == "L23"):
+                return False
     doc_spectrum_type = get_value(
         xas_doc, "spectrum_type", get_value(get_value(xas_doc, "spectrum"), "spectrum_type")
     )
@@ -476,7 +631,15 @@ def document_matches_filters(xas_doc, edge, spectrum_type):
     return True
 
 
-def iter_dataset_items(xas_docs, fallback_structures, edge=None, spectrum_type=None, elements=None, max_docs=None):
+def iter_dataset_items(
+    xas_docs,
+    fallback_structures,
+    edge=None,
+    spectrum_type=None,
+    elements=None,
+    max_docs=None,
+    absolute_energy_origin=None,
+):
     skipped = defaultdict(int)
     processed = 0
     matched = 0
@@ -499,8 +662,17 @@ def iter_dataset_items(xas_docs, fallback_structures, edge=None, spectrum_type=N
             if element_filter is not None and absorbing_element not in element_filter:
                 continue
 
-            doc_edge = get_edge(xas_doc)
-            spectrum, e0_val = extract_spectrum(xas_doc)
+            raw_doc_edge = get_edge(xas_doc)
+            doc_edge = edge if (
+                edge is not None
+                and canonical_edge_label(edge) in {"L2", "L3"}
+                and canonical_edge_label(raw_doc_edge) == "L23"
+            ) else raw_doc_edge
+            spectrum, e0_val, energy_origin_abs = extract_spectrum(
+                xas_doc,
+                edge=doc_edge,
+                absolute_energy_origin=absolute_energy_origin,
+            )
             absorbing_indices = get_absorbing_indices(xas_doc)
 
             atoms = AseAtomsAdaptor.get_atoms(structure)
@@ -512,7 +684,9 @@ def iter_dataset_items(xas_docs, fallback_structures, edge=None, spectrum_type=N
                 "spectrum": spectrum,
                 "source": spectrum_source_id(xas_doc),
                 "E0": e0_val,
+                "energy_origin_abs": energy_origin_abs,
                 "Z_abs": z_abs,
+                "core_level": require_requested_edge(doc_edge),
                 "edge": doc_edge,
                 "absorbing_element": absorbing_element,
                 "absorbing_atom": format_absorbing_atom(absorbing_indices),
@@ -534,10 +708,11 @@ def assemble_dataset_items(xas_docs, fallback_structures):
     return dataset_items
 
 
-def main(api_key, output_path, edge="K", spectrum_type="XANES", elements=None,
+def main(api_key, output_path, edge=None, spectrum_type="XANES", elements=None,
          chunk_size=1000, db_name="mp_xanes_data.db", max_docs=None,
-         input_json=None):
+         input_json=None, absolute_energy_origin=None):
     if input_json is not None:
+        edge = normalize_requested_edge_filter(edge, allow_all=True)
         xas_docs = iter_json_records(input_json)
         dataset_items = iter_dataset_items(
             xas_docs,
@@ -546,12 +721,14 @@ def main(api_key, output_path, edge="K", spectrum_type="XANES", elements=None,
             spectrum_type=spectrum_type,
             elements=elements,
             max_docs=max_docs,
+            absolute_energy_origin=absolute_energy_origin,
         )
         saved_count = save_to_database(dataset_items, output_path, db_name=db_name)
         if saved_count == 0:
             print("\nNo valid MP XAS data found.")
         return
 
+    edge = require_requested_edge(edge)
     if not api_key:
         raise ValueError("Provide an API key with --api_key or MP_API_KEY.")
 
@@ -588,7 +765,13 @@ def main(api_key, output_path, edge="K", spectrum_type="XANES", elements=None,
             mpr, material_ids_needing_structure, chunk_size=chunk_size
         )
         dataset_items = list(
-            iter_dataset_items(xas_docs, fallback_structures)
+            iter_dataset_items(
+                xas_docs,
+                fallback_structures,
+                edge=edge,
+                spectrum_type=spectrum_type,
+                elements=elements,
+            )
         )
 
     print(f"\nSuccessfully packaged {len(dataset_items)} ASE DB rows.")
@@ -633,7 +816,16 @@ if __name__ == "__main__":
         default="mp_xanes_data.db",
         help="Output ASE SQLite database filename.",
     )
-    parser.add_argument("--edge", type=str, default="K", help="Absorption edge.")
+    parser.add_argument(
+        "--edge",
+        type=str,
+        required=True,
+        help=(
+            "Absorption edge/core level, e.g. K, L2, or L3. For local "
+            "--input_json archives only, use 'all' to read the edge from each "
+            "record."
+        ),
+    )
     parser.add_argument(
         "--spectrum_type",
         type=str,
@@ -658,6 +850,18 @@ if __name__ == "__main__":
         default=None,
         help="Maximum number of documents to process (useful for testing).",
     )
+    parser.add_argument(
+        "--absolute_energy_origin",
+        choices=["first_point"],
+        default=None,
+        help=(
+            "How to convert local records that provide only absolute energy and "
+            "intensity into the repo's relative-energy ASE DB contract. "
+            "'first_point' subtracts the minimum sampled energy and stores that "
+            "value as energy_origin_abs. Physical E0 remains unset. This is the "
+            "default for absolute-only Figshare L-edge rows."
+        ),
+    )
     args = parser.parse_args()
 
     main(
@@ -670,4 +874,5 @@ if __name__ == "__main__":
         db_name=args.db_name,
         max_docs=args.max_docs,
         input_json=args.input_json,
+        absolute_energy_origin=args.absolute_energy_origin,
     )
