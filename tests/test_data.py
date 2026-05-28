@@ -18,6 +18,7 @@ from src.data.dataset import (
     E0Normalization,
     XANESDataset,
     XANESOnDiskDataset,
+    _compute_e0_stats,
     absorber_z_tensor,
     core_level_tensor,
     normalize_per_spectrum_percentile,
@@ -801,6 +802,18 @@ def test_xanes_on_disk_dataset():
         assert dataset.e0_count_by_z_core[26, 3].item() == 1
         e0_cache_path = processed_sidecar_path(dataset.processed_cache_path, "e0_e0")
         assert os.path.exists(e0_cache_path)
+        original_get = dataset.get
+
+        def _fail_get(idx):
+            raise AssertionError("E0 stats should not deserialize full graph rows")
+
+        dataset.get = _fail_get
+        try:
+            _, _, fast_count = _compute_e0_stats(dataset, "E0")
+        finally:
+            dataset.get = original_get
+        assert fast_count[26, 0].item() == 1
+        assert fast_count[26, 3].item() == 1
 
         dataset.close()
         dataset = None

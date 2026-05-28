@@ -8,6 +8,7 @@ produces one PyG Data object per database row.
 import os
 import time
 from collections import Counter
+import sqlite3
 
 import torch
 import numpy as np
@@ -678,7 +679,103 @@ def _wait_for_e0_stats_cache(cache_path, metadata):
         time.sleep(CACHE_WAIT_SECONDS)
 
 
+def _sqlite_blob_scalar(value, dtype):
+    if value is None:
+        raise ValueError("missing SQLite tensor blob")
+    return np.frombuffer(value, dtype=dtype, count=1)[0].item()
+
+
+def _on_disk_sqlite_e0_columns(dataset, pred_E0_target):
+    if not isinstance(dataset, OnDiskDataset):
+        return None
+    if getattr(dataset, "backend", None) != "sqlite":
+        return None
+
+    processed_paths = getattr(dataset, "processed_paths", None)
+    if not processed_paths:
+        return None
+    db_path = processed_paths[0]
+    if not db_path or not os.path.exists(db_path):
+        return None
+
+    schema = getattr(dataset, "schema", None)
+    if not isinstance(schema, dict):
+        return None
+
+    target_attr = pred_e0_target_attr(pred_E0_target)
+    required = ("absorber_z", "core_level", target_attr)
+    if any(key not in schema for key in required):
+        return None
+
+    table_name = dataset.__class__.__name__
+    columns = {
+        "absorber_z": "COL_absorber_z",
+        "core_level": "COL_core_level",
+        target_attr: f"COL_{target_attr}",
+    }
+    return db_path, table_name, columns
+
+
+def _compute_e0_stats_from_sqlite(dataset, pred_E0_target):
+    layout = _on_disk_sqlite_e0_columns(dataset, pred_E0_target)
+    if layout is None:
+        return None
+
+    db_path, table_name, columns = layout
+    target_attr = pred_e0_target_attr(pred_E0_target)
+    e0_by_pair = {}
+    max_z = 0
+    max_core_level = 0
+
+    query = (
+        f"SELECT {columns['absorber_z']}, {columns['core_level']}, "
+        f"{columns[target_attr]} FROM {table_name} ORDER BY id"
+    )
+    with sqlite3.connect(db_path) as connection:
+        cursor = connection.execute(query)
+        rows = cursor.fetchmany(10000)
+        processed = 0
+        progress = tqdm(
+            total=len(dataset),
+            desc="Caching E0 stats",
+            disable=not _is_rank_zero_process(),
+        )
+        try:
+            while rows:
+                for absorber_z_blob, core_level_blob, target_blob in rows:
+                    z_abs = int(_sqlite_blob_scalar(absorber_z_blob, np.int64))
+                    core_level = int(_sqlite_blob_scalar(core_level_blob, np.int64))
+                    e0 = float(_sqlite_blob_scalar(target_blob, np.float32))
+                    e0_by_pair.setdefault((z_abs, core_level), []).append(e0)
+                    max_z = max(max_z, z_abs)
+                    max_core_level = max(max_core_level, core_level)
+                processed += len(rows)
+                progress.update(len(rows))
+                rows = cursor.fetchmany(10000)
+        finally:
+            progress.close()
+
+    if processed == 0:
+        return None
+
+    stat_shape = (max_z + 1, max_core_level + 1)
+    e0_mean_by_z_core = torch.zeros(stat_shape, dtype=torch.float)
+    e0_std_by_z_core = torch.ones(stat_shape, dtype=torch.float)
+    e0_count_by_z_core = torch.zeros(stat_shape, dtype=torch.long)
+    for (z_abs, core_level), values in e0_by_pair.items():
+        values = torch.tensor(values, dtype=torch.float)
+        e0_mean_by_z_core[z_abs, core_level] = values.mean()
+        std = values.std(unbiased=False)
+        e0_std_by_z_core[z_abs, core_level] = std if std.item() >= 1e-6 else 1.0
+        e0_count_by_z_core[z_abs, core_level] = values.numel()
+    return e0_mean_by_z_core, e0_std_by_z_core, e0_count_by_z_core
+
+
 def _compute_e0_stats(dataset, pred_E0_target):
+    sqlite_stats = _compute_e0_stats_from_sqlite(dataset, pred_E0_target)
+    if sqlite_stats is not None:
+        return sqlite_stats
+
     e0_by_pair = {}
     max_z = 0
     max_core_level = 0
