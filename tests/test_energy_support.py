@@ -6,6 +6,7 @@ import torch
 from src.inference import mask_unsupported_intensities, prediction_support_count
 from src.model import XANES_E3GNN
 from src.train import compute_energy_support_count_by_z_core
+from src.train import copy_energy_support_to_model
 from src.train import load_model_weights as load_training_model_weights
 
 
@@ -49,6 +50,48 @@ def test_fixed_energy_support_counts_all_bins():
     )
 
     assert counts[26, 0].tolist() == [2, 2, 2]
+
+
+def test_copy_energy_support_uses_cache_file(tmp_path):
+    class ListDataset(list):
+        pass
+
+    dataset = ListDataset([
+        SimpleNamespace(absorber_z=torch.tensor([26]), core_level=torch.tensor([0])),
+        SimpleNamespace(absorber_z=torch.tensor([26]), core_level=torch.tensor([0])),
+    ])
+    processed_cache = tmp_path / "processed" / "toy.db"
+    processed_cache.parent.mkdir(parents=True)
+    processed_cache.write_bytes(b"toy")
+    dataset.processed_cache_path = str(processed_cache)
+
+    model = SimpleNamespace(
+        max_z=30,
+        num_core_levels=4,
+        energy_support_count_by_z_core=torch.zeros((31, 4, 3), dtype=torch.long),
+    )
+    energy_grid = torch.tensor([-5.0, 0.0, 5.0])
+
+    copy_energy_support_to_model(
+        model,
+        dataset,
+        dataset,
+        energy_grid,
+        energy_grid_mode="fixed",
+    )
+    assert model.energy_support_count_by_z_core[26, 0].tolist() == [2, 2, 2]
+    cache_files = list(processed_cache.parent.glob("toy.db.energy_support_*.pt"))
+    assert len(cache_files) == 1
+
+    model.energy_support_count_by_z_core.zero_()
+    copy_energy_support_to_model(
+        model,
+        dataset,
+        dataset,
+        energy_grid,
+        energy_grid_mode="fixed",
+    )
+    assert model.energy_support_count_by_z_core[26, 0].tolist() == [2, 2, 2]
 
 
 def test_prediction_support_masks_unsupported_bins():

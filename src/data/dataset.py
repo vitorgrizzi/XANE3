@@ -6,6 +6,7 @@ or assemble_mp_dataset.py), builds PBC-aware graphs via ASE neighbor lists, and
 produces one PyG Data object per database row.
 """
 import os
+import time
 from collections import Counter
 
 import torch
@@ -143,6 +144,8 @@ PER_SPECTRUM_PERCENTILE_DEFAULT = 99.0
 PER_SPECTRUM_MAX_AFTER_NORMALIZATION_DEFAULT = 2.0
 SPECTRUM_SCALE_EPS = 1e-12
 SPECTRUM_NORMALIZATION_MODES = {"edge_step", "per_element", "per_spectrum", "none"}
+E0_STATS_CACHE_VERSION = 1
+CACHE_WAIT_SECONDS = 2.0
 
 
 class MissingCoreLevelKeyError(ValueError):
@@ -583,25 +586,74 @@ def _compose_transform(existing_transform, new_transform):
     return Compose([existing_transform, new_transform])
 
 
-def _attach_e0_normalization(dataset, pred_E0_target="energy_origin"):
-    """
-    Calculates per-absorber/core-level mean and standard deviation of the
-    configured scalar target
-    over the dataset and attaches the statistics as ``.e0_mean_by_z_core``,
-    ``.e0_std_by_z_core``, and ``.e0_count_by_z_core`` attributes.
-    If ``dataset.transform`` already exists, it is extended with an
-    ``E0Normalization`` transform.  
-    """
+def processed_sidecar_path(processed_path, label):
+    """Return a sidecar cache path next to a processed dataset file."""
+    return f"{processed_path}.{label}.pt"
 
-    if len(dataset) == 0:
-        return
 
-    pred_E0_target = normalize_pred_e0_target(pred_E0_target)
-    target_attr = pred_e0_target_attr(pred_E0_target)
-    dataset.pred_E0_target = pred_E0_target
-    dataset.e0_target_attr = target_attr
+def path_fingerprint(path):
+    """Fingerprint a cache input strongly enough to reject stale sidecars."""
+    stat = os.stat(path)
+    return {
+        "path": os.path.abspath(path),
+        "size": int(stat.st_size),
+        "mtime_ns": int(stat.st_mtime_ns),
+    }
 
-    # Do a first pass over the dataset and store targets for each (Z, core level).
+
+def _is_rank_zero_process():
+    for name in ("RANK", "PMI_RANK", "SLURM_PROCID"):
+        value = os.environ.get(name)
+        if value not in (None, ""):
+            return int(value) == 0
+    return True
+
+
+def _rank_zero_print(message):
+    if _is_rank_zero_process():
+        print(message, flush=True)
+
+
+def _atomic_torch_save(payload, path):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def _load_e0_stats_cache(cache_path, metadata):
+    if not cache_path or not os.path.exists(cache_path):
+        return None
+    try:
+        payload = torch.load(cache_path, map_location="cpu")
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("metadata") != metadata:
+        return None
+    required = ("e0_mean_by_z_core", "e0_std_by_z_core", "e0_count_by_z_core")
+    if any(key not in payload for key in required):
+        return None
+    return payload
+
+
+def _wait_for_e0_stats_cache(cache_path, metadata):
+    lock_path = f"{cache_path}.lock"
+    printed = False
+    while True:
+        payload = _load_e0_stats_cache(cache_path, metadata)
+        if payload is not None:
+            return payload
+        if not printed:
+            _rank_zero_print(f"Waiting for E0 stats cache: {cache_path}")
+            printed = True
+        if not os.path.exists(lock_path) and _is_rank_zero_process():
+            return None
+        time.sleep(CACHE_WAIT_SECONDS)
+
+
+def _compute_e0_stats(dataset, pred_E0_target):
     e0_by_pair = {}
     max_z = 0
     max_core_level = 0
@@ -615,18 +667,23 @@ def _attach_e0_normalization(dataset, pred_E0_target="energy_origin"):
         max_z = max(max_z, z_abs)
         max_core_level = max(max_core_level, core_level)
 
-    # Attach the per-(Z, core level) stats (mean, std, count) to the dataset.
     stat_shape = (max_z + 1, max_core_level + 1)
-    dataset.e0_mean_by_z_core = torch.zeros(stat_shape, dtype=torch.float)
-    dataset.e0_std_by_z_core = torch.ones(stat_shape, dtype=torch.float)
-    dataset.e0_count_by_z_core = torch.zeros(stat_shape, dtype=torch.long)
+    e0_mean_by_z_core = torch.zeros(stat_shape, dtype=torch.float)
+    e0_std_by_z_core = torch.ones(stat_shape, dtype=torch.float)
+    e0_count_by_z_core = torch.zeros(stat_shape, dtype=torch.long)
     for (z_abs, core_level), values in e0_by_pair.items():
         values = torch.tensor(values, dtype=torch.float)
-        dataset.e0_mean_by_z_core[z_abs, core_level] = values.mean()
+        e0_mean_by_z_core[z_abs, core_level] = values.mean()
         std = values.std(unbiased=False)
-        dataset.e0_std_by_z_core[z_abs, core_level] = std if std.item() >= 1e-6 else 1.0
-        dataset.e0_count_by_z_core[z_abs, core_level] = values.numel()
+        e0_std_by_z_core[z_abs, core_level] = std if std.item() >= 1e-6 else 1.0
+        e0_count_by_z_core[z_abs, core_level] = values.numel()
+    return e0_mean_by_z_core, e0_std_by_z_core, e0_count_by_z_core
 
+
+def _assign_e0_stats(dataset, payload, target_attr):
+    dataset.e0_mean_by_z_core = payload["e0_mean_by_z_core"].clone().detach()
+    dataset.e0_std_by_z_core = payload["e0_std_by_z_core"].clone().detach()
+    dataset.e0_count_by_z_core = payload["e0_count_by_z_core"].clone().detach()
     dataset.transform = _compose_transform(
         dataset.transform,
         E0Normalization(
@@ -636,6 +693,86 @@ def _attach_e0_normalization(dataset, pred_E0_target="energy_origin"):
             target_attr=target_attr,
         ),
     )
+
+
+def _e0_cache_metadata(dataset, pred_E0_target, target_attr, source_path):
+    metadata = {
+        "version": E0_STATS_CACHE_VERSION,
+        "pred_E0_target": pred_E0_target,
+        "target_attr": target_attr,
+        "dataset_len": len(dataset),
+    }
+    if source_path is not None and os.path.exists(source_path):
+        metadata["source"] = path_fingerprint(source_path)
+    return metadata
+
+
+def _attach_e0_normalization(dataset, pred_E0_target="energy_origin", cache_path=None, source_path=None):
+    """
+    Calculates per-absorber/core-level mean and standard deviation of the
+    configured scalar target
+    over the dataset and attaches the statistics as ``.e0_mean_by_z_core``,
+    ``.e0_std_by_z_core``, and ``.e0_count_by_z_core`` attributes.
+    If ``dataset.transform`` already exists, it is extended with an
+    ``E0Normalization`` transform.
+    """
+
+    if len(dataset) == 0:
+        return
+
+    pred_E0_target = normalize_pred_e0_target(pred_E0_target)
+    target_attr = pred_e0_target_attr(pred_E0_target)
+    dataset.pred_E0_target = pred_E0_target
+    dataset.e0_target_attr = target_attr
+
+    metadata = _e0_cache_metadata(dataset, pred_E0_target, target_attr, source_path)
+    payload = _load_e0_stats_cache(cache_path, metadata)
+    if payload is not None:
+        _assign_e0_stats(dataset, payload, target_attr)
+        _rank_zero_print(f"Loaded cached E0 stats: {cache_path}")
+        return
+
+    if cache_path and not _is_rank_zero_process():
+        payload = _wait_for_e0_stats_cache(cache_path, metadata)
+        if payload is not None:
+            _assign_e0_stats(dataset, payload, target_attr)
+            return
+
+    if cache_path:
+        lock_path = f"{cache_path}.lock"
+        try:
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(lock_fd, "w") as lock_file:
+                lock_file.write(f"{os.getpid()}\n")
+            owns_lock = True
+        except FileExistsError:
+            owns_lock = False
+
+        if not owns_lock:
+            payload = _wait_for_e0_stats_cache(cache_path, metadata)
+            if payload is not None:
+                _assign_e0_stats(dataset, payload, target_attr)
+                return
+    else:
+        lock_path = None
+        owns_lock = False
+
+    try:
+        _rank_zero_print(f"Computing E0 stats cache: {cache_path or '<disabled>'}")
+        mean, std, count = _compute_e0_stats(dataset, pred_E0_target)
+        payload = {
+            "metadata": metadata,
+            "e0_mean_by_z_core": mean,
+            "e0_std_by_z_core": std,
+            "e0_count_by_z_core": count,
+        }
+        if cache_path:
+            _atomic_torch_save(payload, cache_path)
+            _rank_zero_print(f"Wrote E0 stats cache: {cache_path}")
+        _assign_e0_stats(dataset, payload, target_attr)
+    finally:
+        if owns_lock and lock_path and os.path.exists(lock_path):
+            os.remove(lock_path)
 
 
 class XANESDataset(InMemoryDataset):
@@ -780,16 +917,26 @@ class XANESDataset(InMemoryDataset):
         
         # 1. Direct path loading
         if processed_path is not None and os.path.exists(processed_path):
+            self.processed_cache_path = os.path.abspath(processed_path)
             super().__init__(root, transform, pre_transform)
             self._load_processed(processed_path)
             _attach_spectrum_scaling(self)
             if self.normalize_e0:
-                _attach_e0_normalization(self, self.pred_E0_target)
+                _attach_e0_normalization(
+                    self,
+                    self.pred_E0_target,
+                    cache_path=processed_sidecar_path(
+                        self.processed_cache_path,
+                        f"e0_{self.pred_E0_target.lower()}",
+                    ),
+                    source_path=self.processed_cache_path,
+                )
             return
 
         # 2. Force re-processing if requested
         processed_file = self.processed_file_names[0]
         full_cache_path = os.path.join(root, "processed", processed_file)
+        self.processed_cache_path = os.path.abspath(full_cache_path)
         if preprocess and os.path.exists(full_cache_path):
             print(f"Preprocess=True: Deleting cache to force rebuild: {processed_file}")
             os.remove(full_cache_path)
@@ -807,7 +954,15 @@ class XANESDataset(InMemoryDataset):
         # 5. Normalize the configured scalar target on the fly via PyG transform
         _attach_spectrum_scaling(self)
         if self.normalize_e0:
-            _attach_e0_normalization(self, self.pred_E0_target)
+            _attach_e0_normalization(
+                self,
+                self.pred_E0_target,
+                cache_path=processed_sidecar_path(
+                    self.processed_cache_path,
+                    f"e0_{self.pred_E0_target.lower()}",
+                ),
+                source_path=self.processed_cache_path,
+            )
 
 
 
@@ -1219,6 +1374,7 @@ class XANESOnDiskDataset(OnDiskDataset):
 
         processed_file = self.processed_file_names
         full_cache_path = os.path.join(root, "processed", processed_file)
+        self.processed_cache_path = os.path.abspath(full_cache_path)
         if preprocess:
             for path in (full_cache_path, f"{full_cache_path}-wal", f"{full_cache_path}-shm"):
                 if os.path.exists(path):
@@ -1237,7 +1393,15 @@ class XANESOnDiskDataset(OnDiskDataset):
 
         _attach_spectrum_scaling(self)
         if self.normalize_e0:
-            _attach_e0_normalization(self, self.pred_E0_target)
+            _attach_e0_normalization(
+                self,
+                self.pred_E0_target,
+                cache_path=processed_sidecar_path(
+                    self.processed_cache_path,
+                    f"e0_{self.pred_E0_target.lower()}",
+                ),
+                source_path=self.processed_cache_path,
+            )
 
     @property
     def processed_file_names(self):

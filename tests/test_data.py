@@ -21,6 +21,7 @@ from src.data.dataset import (
     absorber_z_tensor,
     core_level_tensor,
     normalize_per_spectrum_percentile,
+    processed_sidecar_path,
     unscale_spectra,
 )
 
@@ -798,6 +799,8 @@ def test_xanes_on_disk_dataset():
         assert hasattr(dataset, "e0_count_by_z_core")
         assert dataset.e0_count_by_z_core[26, 0].item() == 1
         assert dataset.e0_count_by_z_core[26, 3].item() == 1
+        e0_cache_path = processed_sidecar_path(dataset.processed_cache_path, "e0_e0")
+        assert os.path.exists(e0_cache_path)
 
         dataset.close()
         dataset = XANESOnDiskDataset(

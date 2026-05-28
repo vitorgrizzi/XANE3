@@ -1,6 +1,8 @@
 import os
 import time
 import math
+import hashlib
+import json
 import hydra
 from omegaconf import DictConfig, OmegaConf
 import torch
@@ -17,7 +19,9 @@ from src.data.dataset import (
     build_xanes_dataset,
     core_level_tensor,
     normalize_pred_e0_target,
+    path_fingerprint,
     pred_e0_target_tensor,
+    processed_sidecar_path,
 )
 from src.data.core_levels import core_level_num_classes, normalize_core_level_mapping
 from src.visualization import generate_validation_plots
@@ -115,6 +119,102 @@ def spectrum_targets_for_loss(
     return target_y, target_mask
 
 
+CACHE_WAIT_SECONDS = 2.0
+ENERGY_SUPPORT_CACHE_VERSION = 1
+
+
+def _atomic_torch_save(payload, path):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def _load_energy_support_cache(cache_path, metadata):
+    if not cache_path or not os.path.exists(cache_path):
+        return None
+    try:
+        payload = torch.load(cache_path, map_location="cpu")
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("metadata") != metadata:
+        return None
+    counts = payload.get("energy_support_count_by_z_core")
+    if not isinstance(counts, torch.Tensor):
+        return None
+    return counts
+
+
+def _index_sequence_digest(indices):
+    digest = hashlib.sha1()
+    count = 0
+    for idx in indices:
+        digest.update(int(idx).to_bytes(8, byteorder="little", signed=True))
+        count += 1
+    return {"count": count, "sha1": digest.hexdigest()}
+
+
+def _train_indices_metadata(train_dataset):
+    indices = getattr(train_dataset, "indices", None)
+    if indices is None:
+        return {"kind": "full", "count": len(train_dataset)}
+    return {"kind": "subset", **_index_sequence_digest(indices)}
+
+
+def _energy_grid_metadata(energy_grid):
+    grid = torch.as_tensor(energy_grid, dtype=torch.float).detach().cpu().contiguous().view(-1)
+    digest = hashlib.sha1(grid.numpy().tobytes()).hexdigest()
+    return {
+        "num_points": int(grid.numel()),
+        "first": float(grid[0].item()) if grid.numel() else None,
+        "last": float(grid[-1].item()) if grid.numel() else None,
+        "sha1": digest,
+    }
+
+
+def _energy_support_cache_metadata(
+    dataset,
+    train_dataset,
+    energy_grid,
+    energy_grid_mode,
+    max_z,
+    num_core_levels,
+):
+    source_path = getattr(dataset, "processed_cache_path", None)
+    metadata = {
+        "version": ENERGY_SUPPORT_CACHE_VERSION,
+        "dataset_len": len(dataset),
+        "train_indices": _train_indices_metadata(train_dataset),
+        "energy_grid_mode": str(energy_grid_mode),
+        "energy_grid": _energy_grid_metadata(energy_grid),
+        "max_z": int(max_z),
+        "num_core_levels": int(num_core_levels),
+    }
+    if source_path and os.path.exists(source_path):
+        metadata["source"] = path_fingerprint(source_path)
+    return metadata
+
+
+def _energy_support_cache_path(dataset, metadata):
+    source_path = getattr(dataset, "processed_cache_path", None)
+    if not source_path:
+        return None
+    key = hashlib.sha1(json.dumps(metadata, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return processed_sidecar_path(source_path, f"energy_support_{key}")
+
+
+def _wait_for_energy_support_cache(cache_path, metadata, accelerator=None):
+    if accelerator is not None and accelerator.is_main_process:
+        return None
+    while True:
+        counts = _load_energy_support_cache(cache_path, metadata)
+        if counts is not None:
+            return counts
+        time.sleep(CACHE_WAIT_SECONDS)
+
+
 def compute_energy_support_count_by_z_core(
     dataset,
     energy_grid,
@@ -186,14 +286,51 @@ def compute_energy_support_count_by_z_core(
     return counts
 
 
-def copy_energy_support_to_model(model, train_dataset, energy_grid, energy_grid_mode):
-    counts = compute_energy_support_count_by_z_core(
+def copy_energy_support_to_model(
+    model,
+    dataset,
+    train_dataset,
+    energy_grid,
+    energy_grid_mode,
+    accelerator=None,
+):
+    metadata = _energy_support_cache_metadata(
+        dataset,
         train_dataset,
         energy_grid,
         energy_grid_mode,
         model.max_z,
         model.num_core_levels,
     )
+    cache_path = _energy_support_cache_path(dataset, metadata)
+    counts = _load_energy_support_cache(cache_path, metadata)
+    if counts is not None:
+        if accelerator is None or accelerator.is_main_process:
+            print(f"Loaded cached energy-support counts: {cache_path}", flush=True)
+    elif cache_path and accelerator is not None and not accelerator.is_main_process:
+        counts = _wait_for_energy_support_cache(cache_path, metadata, accelerator=accelerator)
+    if counts is None:
+        if accelerator is None or accelerator.is_main_process:
+            print(f"Computing energy-support counts: {cache_path or '<disabled>'}", flush=True)
+        counts = compute_energy_support_count_by_z_core(
+            train_dataset,
+            energy_grid,
+            energy_grid_mode,
+            model.max_z,
+            model.num_core_levels,
+        )
+        if cache_path:
+            _atomic_torch_save(
+                {
+                    "metadata": metadata,
+                    "energy_support_count_by_z_core": counts.detach().cpu(),
+                },
+                cache_path,
+            )
+            if accelerator is None or accelerator.is_main_process:
+                print(f"Wrote energy-support counts: {cache_path}", flush=True)
+    if accelerator is not None:
+        accelerator.wait_for_everyone()
     if counts.shape != model.energy_support_count_by_z_core.shape:
         raise ValueError(
             "training energy-support counts do not match the model table shape. "
@@ -1630,9 +1767,11 @@ def main(cfg: DictConfig):
     energy_grid = torch.linspace(model.emin, model.emax, cfg.model.num_energy_points).to(device)
     copy_energy_support_to_model(
         model,
+        dataset,
         train_dataset,
         energy_grid.detach().cpu(),
         preprocess_cfg.get('energy_grid_mode', 'fixed'),
+        accelerator=accelerator,
     )
     
     if cfg.model.get('pred_E0', False):
