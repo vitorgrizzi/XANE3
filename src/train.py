@@ -237,31 +237,71 @@ def _sqlite_int64_blob_scalar(value):
     return struct.unpack_from("<q", value)[0]
 
 
-def _on_disk_sqlite_support_columns(dataset):
-    if not isinstance(dataset, OnDiskDataset):
-        return None
-    if getattr(dataset, "backend", None) != "sqlite":
-        return None
+def _sqlite_float32_blob_bounds(value):
+    if value is None:
+        raise ValueError("missing SQLite energy tensor blob")
+    if len(value) < 8:
+        raise ValueError("native energy tensor blob has fewer than two float32 values")
+    first = struct.unpack_from("<f", value, 0)[0]
+    last = struct.unpack_from("<f", value, len(value) - 4)[0]
+    return first, last
+
+
+def _sqlite_support_layout(dataset, require_energy=False):
+    if not isinstance(dataset, OnDiskDataset) or getattr(dataset, "backend", None) != "sqlite":
+        raise ValueError("energy-support counts require a SQLite-backed OnDiskDataset")
 
     processed_paths = getattr(dataset, "processed_paths", None)
-    if not processed_paths:
-        return None
-    db_path = processed_paths[0]
+    db_path = processed_paths[0] if processed_paths else None
     if not db_path or not os.path.exists(db_path):
-        return None
+        raise ValueError("energy-support counts require an existing processed SQLite cache")
 
     schema = getattr(dataset, "schema", None)
     if not isinstance(schema, dict):
-        return None
-    if "absorber_z" not in schema or "core_level" not in schema:
-        return None
+        raise ValueError("processed SQLite dataset is missing a schema")
+    required = {"absorber_z", "core_level"}
+    if require_energy:
+        required.add("energy")
+    missing = sorted(required - set(schema))
+    if missing:
+        raise ValueError(
+            "processed SQLite dataset is missing required energy-support columns: "
+            + ", ".join(missing)
+        )
 
-    return {
+    layout = {
         "db_path": db_path,
         "table": dataset.__class__.__name__,
         "absorber_z": "COL_absorber_z",
         "core_level": "COL_core_level",
     }
+    if require_energy:
+        layout["energy"] = "COL_energy"
+    return layout
+
+
+def _validate_energy_support_pair(counts, z_abs, core_level, graph_idx=None):
+    graph_label = "" if graph_idx is None else f" {graph_idx}"
+    if z_abs < 0 or z_abs >= counts.size(0):
+        raise ValueError(
+            f"training graph{graph_label} absorber Z={z_abs} exceeds "
+            f"model.max_z={counts.size(0) - 1}"
+        )
+    if core_level < 0 or core_level >= counts.size(1):
+        raise ValueError(
+            f"training graph{graph_label} core_level={core_level} exceeds "
+            f"model.num_core_levels={counts.size(1)}"
+        )
+
+
+def _populate_energy_support_indices(connection, indices):
+    join_table = "energy_support_indices"
+    connection.execute(f"CREATE TEMP TABLE {join_table} (id INTEGER NOT NULL)")
+    connection.executemany(
+        f"INSERT INTO {join_table} (id) VALUES (?)",
+        ((int(idx),) for idx in indices),
+    )
+    return join_table
 
 
 def _compute_fixed_energy_support_from_sqlite(
@@ -269,9 +309,7 @@ def _compute_fixed_energy_support_from_sqlite(
     counts,
 ):
     base_dataset, indices = _subset_base_and_indices(dataset)
-    layout = _on_disk_sqlite_support_columns(base_dataset)
-    if layout is None:
-        return None
+    layout = _sqlite_support_layout(base_dataset)
 
     db_path = layout["db_path"]
     table = layout["table"]
@@ -287,12 +325,7 @@ def _compute_fixed_energy_support_from_sqlite(
             )
             cursor = connection.execute(query)
         else:
-            join_table = "energy_support_indices"
-            connection.execute(f"CREATE TEMP TABLE {join_table} (id INTEGER NOT NULL)")
-            connection.executemany(
-                f"INSERT INTO {join_table} (id) VALUES (?)",
-                ((int(idx),) for idx in indices),
-            )
+            join_table = _populate_energy_support_indices(connection, indices)
             query = (
                 f"SELECT data.{z_col}, data.{core_col}, COUNT(*) "
                 f"FROM {table} AS data "
@@ -306,19 +339,82 @@ def _compute_fixed_energy_support_from_sqlite(
             core_level = int(_sqlite_int64_blob_scalar(core_blob))
             count = int(count)
             total_count += count
-            if z_abs < 0 or z_abs >= counts.size(0):
-                raise ValueError(
-                    f"training graph absorber Z={z_abs} exceeds "
-                    f"model.max_z={counts.size(0) - 1}"
-                )
-            if core_level < 0 or core_level >= counts.size(1):
-                raise ValueError(
-                    f"training graph core_level={core_level} exceeds "
-                    f"model.num_core_levels={counts.size(1)}"
-                )
+            _validate_energy_support_pair(counts, z_abs, core_level)
             counts[z_abs, core_level] += count
 
     expected_count = len(dataset)
+    if total_count != expected_count:
+        raise ValueError(
+            "SQLite energy-support count did not cover the requested split: "
+            f"counted={total_count}, expected={expected_count}"
+        )
+    return counts
+
+
+def _compute_native_energy_support_from_sqlite(
+    dataset,
+    counts,
+    energy_grid,
+    show_progress=False,
+):
+    base_dataset, indices = _subset_base_and_indices(dataset)
+    layout = _sqlite_support_layout(base_dataset, require_energy=True)
+
+    db_path = layout["db_path"]
+    table = layout["table"]
+    z_col = layout["absorber_z"]
+    core_col = layout["core_level"]
+    energy_col = layout["energy"]
+    expected_count = len(dataset)
+    total_count = 0
+
+    with sqlite3.connect(db_path) as connection:
+        if indices is None:
+            query = (
+                f"SELECT id, {z_col}, {core_col}, {energy_col} "
+                f"FROM {table} ORDER BY id"
+            )
+            cursor = connection.execute(query)
+        else:
+            join_table = _populate_energy_support_indices(connection, indices)
+            query = (
+                f"SELECT data.id, data.{z_col}, data.{core_col}, data.{energy_col} "
+                f"FROM {table} AS data "
+                f"INNER JOIN {join_table} AS wanted ON data.id = wanted.id "
+                f"ORDER BY data.id"
+            )
+            cursor = connection.execute(query)
+
+        progress = tqdm(
+            total=expected_count,
+            desc="Computing energy support",
+            unit="graph",
+            leave=True,
+            disable=not show_progress,
+        )
+        try:
+            rows = cursor.fetchmany(10000)
+            while rows:
+                for graph_idx, z_blob, core_blob, energy_blob in rows:
+                    z_abs = int(_sqlite_int64_blob_scalar(z_blob))
+                    core_level = int(_sqlite_int64_blob_scalar(core_blob))
+                    _validate_energy_support_pair(counts, z_abs, core_level, graph_idx)
+
+                    native_start, native_end = _sqlite_float32_blob_bounds(energy_blob)
+                    valid = (energy_grid >= native_start) & (energy_grid <= native_end)
+                    if not torch.any(valid):
+                        raise ValueError(
+                            f"training graph {graph_idx} has no overlap with the model energy grid "
+                            f"[{float(energy_grid[0]):.3f}, {float(energy_grid[-1]):.3f}]"
+                        )
+                    counts[z_abs, core_level] += valid.to(dtype=torch.long)
+
+                total_count += len(rows)
+                progress.update(len(rows))
+                rows = cursor.fetchmany(10000)
+        finally:
+            progress.close()
+
     if total_count != expected_count:
         raise ValueError(
             "SQLite energy-support count did not cover the requested split: "
@@ -333,6 +429,7 @@ def compute_energy_support_count_by_z_core(
     energy_grid_mode,
     max_z,
     num_core_levels,
+    show_progress=False,
 ):
     """
     Count which global energy bins are supervised in the training split.
@@ -360,51 +457,16 @@ def compute_energy_support_count_by_z_core(
     )
 
     if energy_grid_mode == "fixed":
-        sqlite_counts = _compute_fixed_energy_support_from_sqlite(
+        return _compute_fixed_energy_support_from_sqlite(
             dataset,
             counts,
         )
-        if sqlite_counts is not None:
-            return sqlite_counts
-
-    for graph_idx in range(len(dataset)):
-        data = dataset[graph_idx]
-        z_abs = int(absorber_z_tensor(data).item())
-        core_level = int(core_level_tensor(data).item())
-        if z_abs < 0 or z_abs >= counts.size(0):
-            raise ValueError(
-                f"training graph {graph_idx} absorber Z={z_abs} exceeds "
-                f"model.max_z={counts.size(0) - 1}"
-            )
-        if core_level < 0 or core_level >= counts.size(1):
-            raise ValueError(
-                f"training graph {graph_idx} core_level={core_level} exceeds "
-                f"model.num_core_levels={counts.size(1)}"
-            )
-
-        if energy_grid_mode == "native":
-            if not hasattr(data, "energy"):
-                raise ValueError(
-                    "Native-grid training requires every graph in the training "
-                    "split to carry data.energy for support-count construction."
-                )
-            native_energy = torch.as_tensor(data.energy, dtype=torch.float).view(-1).cpu()
-            if native_energy.numel() < 2:
-                raise ValueError(
-                    f"training graph {graph_idx} native energy grid has fewer than two points"
-                )
-            valid = (energy_grid >= native_energy[0]) & (energy_grid <= native_energy[-1])
-            if not torch.any(valid):
-                raise ValueError(
-                    f"training graph {graph_idx} has no overlap with the model energy grid "
-                    f"[{float(energy_grid[0]):.3f}, {float(energy_grid[-1]):.3f}]"
-                )
-        else:
-            valid = torch.ones_like(energy_grid, dtype=torch.bool)
-
-        counts[z_abs, core_level] += valid.to(dtype=torch.long)
-
-    return counts
+    return _compute_native_energy_support_from_sqlite(
+        dataset,
+        counts,
+        energy_grid,
+        show_progress=show_progress,
+    )
 
 
 def copy_energy_support_to_model(
@@ -439,6 +501,7 @@ def copy_energy_support_to_model(
             energy_grid_mode,
             model.max_z,
             model.num_core_levels,
+            show_progress=accelerator is None or accelerator.is_main_process,
         )
         if cache_path:
             _atomic_torch_save(
