@@ -3,10 +3,13 @@ import time
 import math
 import hashlib
 import json
+import sqlite3
+import struct
 import hydra
 from omegaconf import DictConfig, OmegaConf
 import torch
 import torch.optim as optim
+from torch_geometric.data import OnDiskDataset
 from torch_geometric.loader import DataLoader
 from tqdm import tqdm
 import wandb
@@ -18,8 +21,8 @@ from src.data.dataset import (
     absorber_z_tensor,
     build_xanes_dataset,
     core_level_tensor,
+    _processed_path_fingerprint,
     normalize_pred_e0_target,
-    path_fingerprint,
     pred_e0_target_tensor,
     processed_sidecar_path,
 )
@@ -193,7 +196,7 @@ def _energy_support_cache_metadata(
         "num_core_levels": int(num_core_levels),
     }
     if source_path and os.path.exists(source_path):
-        metadata["source"] = path_fingerprint(source_path)
+        metadata["source"] = _processed_path_fingerprint(source_path)
     return metadata
 
 
@@ -213,6 +216,115 @@ def _wait_for_energy_support_cache(cache_path, metadata, accelerator=None):
         if counts is not None:
             return counts
         time.sleep(CACHE_WAIT_SECONDS)
+
+
+def _subset_base_and_indices(dataset):
+    indices = None
+    current = dataset
+    while isinstance(current, torch.utils.data.Subset):
+        subset_indices = [int(idx) for idx in current.indices]
+        if indices is None:
+            indices = subset_indices
+        else:
+            indices = [subset_indices[int(idx)] for idx in indices]
+        current = current.dataset
+    return current, indices
+
+
+def _sqlite_int64_blob_scalar(value):
+    if value is None:
+        raise ValueError("missing SQLite tensor blob")
+    return struct.unpack_from("<q", value)[0]
+
+
+def _on_disk_sqlite_support_columns(dataset):
+    if not isinstance(dataset, OnDiskDataset):
+        return None
+    if getattr(dataset, "backend", None) != "sqlite":
+        return None
+
+    processed_paths = getattr(dataset, "processed_paths", None)
+    if not processed_paths:
+        return None
+    db_path = processed_paths[0]
+    if not db_path or not os.path.exists(db_path):
+        return None
+
+    schema = getattr(dataset, "schema", None)
+    if not isinstance(schema, dict):
+        return None
+    if "absorber_z" not in schema or "core_level" not in schema:
+        return None
+
+    return {
+        "db_path": db_path,
+        "table": dataset.__class__.__name__,
+        "absorber_z": "COL_absorber_z",
+        "core_level": "COL_core_level",
+    }
+
+
+def _compute_fixed_energy_support_from_sqlite(
+    dataset,
+    counts,
+):
+    base_dataset, indices = _subset_base_and_indices(dataset)
+    layout = _on_disk_sqlite_support_columns(base_dataset)
+    if layout is None:
+        return None
+
+    db_path = layout["db_path"]
+    table = layout["table"]
+    z_col = layout["absorber_z"]
+    core_col = layout["core_level"]
+    total_count = 0
+
+    with sqlite3.connect(db_path) as connection:
+        if indices is None:
+            query = (
+                f"SELECT {z_col}, {core_col}, COUNT(*) FROM {table} "
+                f"GROUP BY {z_col}, {core_col}"
+            )
+            cursor = connection.execute(query)
+        else:
+            join_table = "energy_support_indices"
+            connection.execute(f"CREATE TEMP TABLE {join_table} (id INTEGER NOT NULL)")
+            connection.executemany(
+                f"INSERT INTO {join_table} (id) VALUES (?)",
+                ((int(idx),) for idx in indices),
+            )
+            query = (
+                f"SELECT data.{z_col}, data.{core_col}, COUNT(*) "
+                f"FROM {table} AS data "
+                f"INNER JOIN {join_table} AS wanted ON data.id = wanted.id "
+                f"GROUP BY data.{z_col}, data.{core_col}"
+            )
+            cursor = connection.execute(query)
+
+        for z_blob, core_blob, count in cursor:
+            z_abs = int(_sqlite_int64_blob_scalar(z_blob))
+            core_level = int(_sqlite_int64_blob_scalar(core_blob))
+            count = int(count)
+            total_count += count
+            if z_abs < 0 or z_abs >= counts.size(0):
+                raise ValueError(
+                    f"training graph absorber Z={z_abs} exceeds "
+                    f"model.max_z={counts.size(0) - 1}"
+                )
+            if core_level < 0 or core_level >= counts.size(1):
+                raise ValueError(
+                    f"training graph core_level={core_level} exceeds "
+                    f"model.num_core_levels={counts.size(1)}"
+                )
+            counts[z_abs, core_level] += count
+
+    expected_count = len(dataset)
+    if total_count != expected_count:
+        raise ValueError(
+            "SQLite energy-support count did not cover the requested split: "
+            f"counted={total_count}, expected={expected_count}"
+        )
+    return counts
 
 
 def compute_energy_support_count_by_z_core(
@@ -246,6 +358,15 @@ def compute_energy_support_count_by_z_core(
         energy_grid.numel(),
         dtype=torch.long,
     )
+
+    if energy_grid_mode == "fixed":
+        sqlite_counts = _compute_fixed_energy_support_from_sqlite(
+            dataset,
+            counts,
+        )
+        if sqlite_counts is not None:
+            return sqlite_counts
+
     for graph_idx in range(len(dataset)):
         data = dataset[graph_idx]
         z_abs = int(absorber_z_tensor(data).item())

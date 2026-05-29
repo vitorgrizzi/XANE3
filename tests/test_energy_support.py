@@ -1,3 +1,5 @@
+import os
+import shutil
 from types import SimpleNamespace
 
 import numpy as np
@@ -8,6 +10,8 @@ from src.model import XANES_E3GNN
 from src.train import compute_energy_support_count_by_z_core
 from src.train import copy_energy_support_to_model
 from src.train import load_model_weights as load_training_model_weights
+from src.data.dataset import XANESOnDiskDataset
+from test_data import _make_test_db
 
 
 def test_native_energy_support_counts_training_split_bins():
@@ -50,6 +54,56 @@ def test_fixed_energy_support_counts_all_bins():
     )
 
     assert counts[26, 0].tolist() == [2, 2, 2]
+
+
+def test_fixed_energy_support_uses_sqlite_columns_without_graph_deserialization():
+    tmp = os.path.abspath(os.path.join(".tmp_tests", "energy_support_sqlite_fast"))
+    if os.path.exists(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    db_path = os.path.join(tmp, "test.db")
+    root = os.path.join(tmp, "dataset_root")
+
+    dataset = None
+    try:
+        _make_test_db(db_path)
+        dataset = XANESOnDiskDataset(
+            root=root,
+            db_path=db_path,
+            r_max=5.0,
+            emin=-30.0,
+            emax=100.0,
+            num_energy_points=150,
+            spectrum_normalization="per_element",
+            core_level_to_id={"K": 0, "L3": 3},
+            preprocess=True,
+            pred_E0_target="E0",
+        )
+
+        original_get = dataset.get
+
+        def _fail_get(idx):
+            raise AssertionError("energy support should not deserialize graph rows")
+
+        dataset.get = _fail_get
+        try:
+            counts = compute_energy_support_count_by_z_core(
+                torch.utils.data.Subset(dataset, [1]),
+                torch.tensor([-5.0, 0.0, 5.0]),
+                energy_grid_mode="fixed",
+                max_z=30,
+                num_core_levels=4,
+            )
+        finally:
+            dataset.get = original_get
+
+        assert counts[26, 0].tolist() == [0, 0, 0]
+        assert counts[26, 3].tolist() == [1, 1, 1]
+
+    finally:
+        if dataset is not None:
+            dataset.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_copy_energy_support_uses_cache_file(tmp_path):
@@ -158,6 +212,7 @@ def test_checkpoint_missing_energy_support_count_is_rejected():
 if __name__ == "__main__":
     test_native_energy_support_counts_training_split_bins()
     test_fixed_energy_support_counts_all_bins()
+    test_fixed_energy_support_uses_sqlite_columns_without_graph_deserialization()
     test_prediction_support_masks_unsupported_bins()
     test_prediction_support_count_resamples_explicit_grid_by_nearest_bin()
     test_checkpoint_missing_energy_support_count_is_rejected()
