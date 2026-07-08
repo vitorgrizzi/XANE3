@@ -1077,6 +1077,8 @@ def validate(model, loader, criterion, device, energy_grid, accelerator, data_co
     total_mse = 0.0
     total_grad = 0.0
     total_lap = 0.0
+    total_grad_mse = 0.0
+    total_lap_mse = 0.0
     total_e0 = 0.0
     total_e0_mae_ev = 0.0
     total_graphs = 0
@@ -1102,29 +1104,67 @@ def validate(model, loader, criterion, device, energy_grid, accelerator, data_co
                 true_e0,
                 target_mask=target_mask,
             )
+            grad_mse, lap_mse = criterion.derivative_metrics(
+                spectra_pred,
+                target_y,
+                batch_energy_grid,
+                target_mask=target_mask,
+            )
             e0_mae = e0_mae_ev(model, e0_pred, true_e0, data, accelerator)
             n_graphs = data.num_graphs
             total_loss += loss.item() * n_graphs
             total_mse += mse.item() * n_graphs
             total_grad += grad_loss.item() * n_graphs
             total_lap += lap_loss.item() * n_graphs
+            total_grad_mse += grad_mse.item() * n_graphs
+            total_lap_mse += lap_mse.item() * n_graphs
             total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
             total_e0_mae_ev += e0_mae.item() * n_graphs
             total_graphs += n_graphs
 
-    metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_e0_mae_ev, total_graphs], device=device)
+    metrics = torch.tensor(
+        [
+            total_loss,
+            total_mse,
+            total_grad,
+            total_lap,
+            total_grad_mse,
+            total_lap_mse,
+            total_e0,
+            total_e0_mae_ev,
+            total_graphs,
+        ],
+        device=device,
+    )
     metrics = accelerator.reduce(metrics, reduction="sum")
     
-    n = metrics[6].item()
+    n = metrics[8].item()
     if n == 0: n = 1
-    return metrics[0].item() / n, metrics[1].item() / n, metrics[2].item() / n, metrics[3].item() / n, metrics[4].item() / n, metrics[5].item() / n
+    return (
+        metrics[0].item() / n,
+        metrics[1].item() / n,
+        metrics[2].item() / n,
+        metrics[3].item() / n,
+        metrics[4].item() / n,
+        metrics[5].item() / n,
+        metrics[6].item() / n,
+        metrics[7].item() / n,
+    )
 
 
 def format_metric_line(label, metrics):
-    loss, mse, grad, lap, e0, e0_mae_ev_value = metrics
+    if len(metrics) == 8:
+        loss, mse, grad, lap, grad_mse, lap_mse, e0, e0_mae_ev_value = metrics
+        derivative_text = (
+            f"grad={grad:.6f}, lap={lap:.6f}, "
+            f"grad_mse={grad_mse:.6f}, lap_mse={lap_mse:.6f}, "
+        )
+    else:
+        loss, mse, grad, lap, e0, e0_mae_ev_value = metrics
+        derivative_text = f"grad={grad:.6f}, lap={lap:.6f}, "
     return (
         f"{label}: loss={loss:.6f}, mse={mse:.6f}, "
-        f"grad={grad:.6f}, lap={lap:.6f}, e0_loss={e0:.6f}, "
+        f"{derivative_text}e0_loss={e0:.6f}, "
         f"e0_mae_ev={e0_mae_ev_value:.4f}"
     )
 
@@ -1591,9 +1631,10 @@ def run_training(
                 f.write(f"Total Parameters: {total_params/1e6:.2f}M\n")
                 f.write(f"Model GPU Memory: {model_mem_gb:.4f} GB\n")
                 f.write("E0 loss columns are lambda_e0-weighted per-(Z, core-level) normalized L1; E0 MAE [eV] columns are unnormalized absolute errors.\n")
+                f.write("T/V Grad MSE and T/V Lap MSE are lambda-weighted loss contributions; Grad MSE and Lap MSE are unweighted validation diagnostics using derivative normalization if enabled.\n")
                 f.write("-" * 40 + "\n")
-                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'T E0 Loss':<13} {'V E0 Loss':<13} {'T E0 MAE [eV]':<15} {'V E0 MAE [eV]':<15} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
-                f.write("-" * 214 + "\n")
+                f.write(f"{'Epoch':<8} {'Step':<10} {'Train Loss':<12} {'Val Loss':<12} {'T MSE':<12} {'V MSE':<12} {'T Grad MSE':<12} {'V Grad MSE':<12} {'T Lap MSE':<12} {'V Lap MSE':<12} {'Grad MSE':<12} {'Lap MSE':<12} {'T E0 Loss':<13} {'V E0 Loss':<13} {'T E0 MAE [eV]':<15} {'V E0 MAE [eV]':<15} {'LR':<10} {'GPU (GB)':<10} {'Time (m)':<10}\n")
+                f.write("-" * 240 + "\n")
         elif log_path and start_epoch > 0:
             with open(log_path, 'a') as f:
                 f.write(f"--- Resumed training from epoch {start_epoch + 1} ---\n")
@@ -1642,7 +1683,7 @@ def run_training(
             ema=ema,
             use_ema=ema_config["validate"] if ema is not None else False,
         )
-        val_loss, val_mse, val_grad, val_lap, val_e0, val_e0_mae_ev = val_metrics
+        val_loss, val_mse, val_grad, val_lap, val_grad_mse, val_lap_mse, val_e0, val_e0_mae_ev = val_metrics
         epoch_time_min = (time.time() - epoch_start) / 60
 
         annealing_complete = is_annealing_complete(
@@ -1689,6 +1730,8 @@ def run_training(
                     "val_grad": val_grad,
                     "train_lap": train_lap,
                     "val_lap": val_lap,
+                    "val_grad_mse": val_grad_mse,
+                    "val_lap_mse": val_lap_mse,
                     "train_e0": train_e0,
                     "val_e0": val_e0,
                     "train_e0_mae_ev": train_e0_mae_ev,
@@ -1709,7 +1752,8 @@ def run_training(
                     f.write(
                         f"{epoch+1:<8} {global_step:<10} {train_loss:<12.4f} {val_loss:<12.4f} "
                         f"{train_mse:<12.4f} {val_mse:<12.4f} {train_grad:<12.4f} {val_grad:<12.4f} "
-                        f"{train_lap:<12.4f} {val_lap:<12.4f} {train_e0:<12.4f} {val_e0:<12.4f} "
+                        f"{train_lap:<12.4f} {val_lap:<12.4f} {val_grad_mse:<12.4f} {val_lap_mse:<12.4f} "
+                        f"{train_e0:<12.4f} {val_e0:<12.4f} "
                         f"{train_e0_mae_ev:<15.4f} {val_e0_mae_ev:<15.4f} {current_lr:<10.2e} {gpu_mem:<10.2f} {epoch_time_min:<10.2f}\n"
                     )
             
@@ -1780,7 +1824,7 @@ def run_training(
             print(f"{line} ({final_source})")
             if log_path:
                 with open(log_path, "a") as f:
-                    f.write("-" * 214 + "\n")
+                    f.write("-" * 240 + "\n")
                     f.write(f"{line} | Source: {final_source}\n")
 
 

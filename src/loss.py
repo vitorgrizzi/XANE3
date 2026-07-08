@@ -51,6 +51,74 @@ class SpectrumLoss(nn.Module):
         row_sums = (values * mask.to(dtype=values.dtype)).sum(dim=-1)
         row_means = row_sums[has_values] / counts[has_values].to(dtype=values.dtype)
         return row_means.mean()
+
+    def _derivative_mse(
+        self,
+        pred_y,
+        true_y,
+        energy_grid,
+        target_mask=None,
+        *,
+        compute_grad=True,
+        compute_lap=True,
+    ):
+        if energy_grid is None:
+            raise ValueError("energy_grid is required for derivative losses")
+
+        grad_mse = torch.zeros((), device=pred_y.device, dtype=pred_y.dtype)
+        lap_mse = torch.zeros((), device=pred_y.device, dtype=pred_y.dtype)
+
+        dE = energy_grid[..., 1:] - energy_grid[..., :-1]
+        diff_pred = (pred_y[:, 1:] - pred_y[:, :-1]) / dE
+        diff_true = (true_y[:, 1:] - true_y[:, :-1]) / dE
+        grad_mask = None
+        if target_mask is not None:
+            grad_mask = target_mask[:, 1:] & target_mask[:, :-1]
+
+        if compute_grad:
+            grad_residual_sq = (diff_pred - diff_true) ** 2
+            if self.normalize_derivative_losses:
+                grad_scale = (dE / self.derivative_reference_de) ** 2
+                grad_residual_sq = grad_residual_sq * grad_scale
+            if grad_mask is None or torch.any(grad_mask):
+                grad_mse = self._masked_mean(
+                    grad_residual_sq,
+                    grad_mask,
+                    "gradient",
+                    allow_empty_rows=True,
+                )
+
+        if compute_lap:
+            dE_lap = 0.5 * (dE[..., 1:] + dE[..., :-1])
+            lap_pred = (diff_pred[:, 1:] - diff_pred[:, :-1]) / dE_lap
+            lap_true = (diff_true[:, 1:] - diff_true[:, :-1]) / dE_lap
+            lap_residual_sq = (lap_pred - lap_true) ** 2
+            lap_mask = None
+            if target_mask is not None:
+                lap_mask = target_mask[:, 2:] & target_mask[:, 1:-1] & target_mask[:, :-2]
+            if self.normalize_derivative_losses:
+                lap_scale = (dE_lap / self.derivative_reference_de) ** 4
+                lap_residual_sq = lap_residual_sq * lap_scale
+            if lap_mask is None or torch.any(lap_mask):
+                lap_mse = self._masked_mean(
+                    lap_residual_sq,
+                    lap_mask,
+                    "laplacian",
+                    allow_empty_rows=True,
+                )
+
+        return grad_mse, lap_mse
+
+    def derivative_metrics(self, pred_y, true_y, energy_grid, target_mask=None):
+        """Return unweighted gradient and Laplacian MSE diagnostics."""
+        return self._derivative_mse(
+            pred_y,
+            true_y,
+            energy_grid,
+            target_mask=target_mask,
+            compute_grad=True,
+            compute_lap=True,
+        )
         
     def forward(self, pred_y, true_y, energy_grid=None, pred_e0=None, true_e0=None, target_mask=None):
         """
@@ -70,53 +138,14 @@ class SpectrumLoss(nn.Module):
         # I check here to avoid computing derivatives during warmup 
         # or when they are not needed
         if self.lambda_grad > 0 or self.lambda_lap > 0:
-            if energy_grid is None:
-                raise ValueError("energy_grid is required for derivative losses")
-
-            dE = energy_grid[..., 1:] - energy_grid[..., :-1]
-            diff_pred = (pred_y[:, 1:] - pred_y[:, :-1]) / dE
-            diff_true = (true_y[:, 1:] - true_y[:, :-1]) / dE
-            grad_mask = None
-            if target_mask is not None:
-                grad_mask = target_mask[:, 1:] & target_mask[:, :-1]
-            
-            # Compute Gradient loss if needed
-            if self.lambda_grad > 0:
-                grad_residual_sq = (diff_pred - diff_true) ** 2
-                if self.normalize_derivative_losses:
-                    grad_scale = (dE / self.derivative_reference_de) ** 2
-                    grad_residual_sq = grad_residual_sq * grad_scale
-                if grad_mask is not None and not torch.any(grad_mask):
-                    loss_1 = torch.zeros_like(loss_0)
-                else:
-                    loss_1 = self._masked_mean(
-                        grad_residual_sq,
-                        grad_mask,
-                        "gradient",
-                        allow_empty_rows=True,
-                    )
-
-            # Compute Laplacian loss if needed
-            if self.lambda_lap > 0:
-                dE_lap = 0.5 * (dE[..., 1:] + dE[..., :-1]) # [..., N_E - 2]
-                lap_pred = (diff_pred[:, 1:] - diff_pred[:, :-1]) / dE_lap
-                lap_true = (diff_true[:, 1:] - diff_true[:, :-1]) / dE_lap
-                lap_residual_sq = (lap_pred - lap_true) ** 2
-                lap_mask = None
-                if target_mask is not None:
-                    lap_mask = target_mask[:, 2:] & target_mask[:, 1:-1] & target_mask[:, :-2]
-                if self.normalize_derivative_losses:
-                    lap_scale = (dE_lap / self.derivative_reference_de) ** 4
-                    lap_residual_sq = lap_residual_sq * lap_scale
-                if lap_mask is not None and not torch.any(lap_mask):
-                    loss_2 = torch.zeros_like(loss_0)
-                else:
-                    loss_2 = self._masked_mean(
-                        lap_residual_sq,
-                        lap_mask,
-                        "laplacian",
-                        allow_empty_rows=True,
-                    )
+            loss_1, loss_2 = self._derivative_mse(
+                pred_y,
+                true_y,
+                energy_grid,
+                target_mask=target_mask,
+                compute_grad=self.lambda_grad > 0,
+                compute_lap=self.lambda_lap > 0,
+            )
 
         # Scalar absolute-energy loss (L1)
         loss_e0 = torch.zeros_like(loss_0)
