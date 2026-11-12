@@ -5,17 +5,20 @@ import hashlib
 import json
 import sqlite3
 import struct
+from contextlib import nullcontext
 import hydra
 from omegaconf import DictConfig, OmegaConf
 import torch
 import torch.optim as optim
-from torch_geometric.data import OnDiskDataset
+from torch_geometric.data import Batch, OnDiskDataset
 from torch_geometric.loader import DataLoader
 from tqdm import tqdm
 import wandb
 from accelerate import Accelerator
+from accelerate.utils import set_seed
 from src.model import XANES_E3GNN
 from src.loss import SpectrumLoss
+from src.config import load_training_config
 from src.data.dataset import (
     align_spectrum_to_grid,
     absorber_z_tensor,
@@ -1301,6 +1304,15 @@ def is_annealing_complete(config, epoch, global_step, steps_per_epoch, step_base
     return epoch >= config.get('warmup_epochs', 0) + config.get('fade_epochs', 1)
 
 
+def iter_training_microbatches(batch, microbatch_size):
+    if microbatch_size is None or batch.num_graphs <= microbatch_size:
+        yield batch
+        return
+    for start in range(0, batch.num_graphs, microbatch_size):
+        graphs = batch.index_select(slice(start, start + microbatch_size))
+        yield Batch.from_data_list(graphs)
+
+
 def train_epoch(
     model,
     loader,
@@ -1328,6 +1340,9 @@ def train_epoch(
     total_graphs = 0
     steps_ran = 0
     grad_clip = config.get('grad_clip')
+    microbatch_size = config.get('microbatch_size')
+    if microbatch_size is not None and energy_grid_mode != 'fixed':
+        raise ValueError("training.microbatch_size requires a fixed energy grid")
     
     # Reset GPU memory stats to measure peak memory usage during current epoch only
     if torch.cuda.is_available():
@@ -1346,35 +1361,39 @@ def train_epoch(
             step_based=max_steps is not None,
         )
 
-        batch_data = batch_data.to(device)
-        optimizer.zero_grad(set_to_none=True) # erases gradients from previous step (pytorch accumulates gradients by default)
+        optimizer.zero_grad(set_to_none=True)
+        batch_graphs = batch_data.num_graphs
+        graphs_seen = 0
+        for microbatch in iter_training_microbatches(batch_data, microbatch_size):
+            microbatch = microbatch.to(device)
+            n_graphs = microbatch.num_graphs
+            graphs_seen += n_graphs
+            # DDP synchronizes the accumulated gradients on the final backward pass.
+            sync = nullcontext() if graphs_seen == batch_graphs else accelerator.no_sync(model)
+            with sync:
+                spectra_pred, e0_pred = model(microbatch, energy_grid, return_spectra=True)
+                target_y, target_mask = spectrum_targets_for_loss(
+                    model, microbatch, energy_grid, accelerator, energy_grid_mode=energy_grid_mode,
+                )
+                true_e0 = pred_e0_target_tensor(microbatch, model_pred_e0_target(model, accelerator))
+                loss, mse, grad_loss, lap_loss, e0_loss = criterion(
+                    spectra_pred, target_y, energy_grid, e0_pred, true_e0, target_mask=target_mask,
+                )
+                with torch.no_grad():
+                    e0_mae = e0_mae_ev(model, e0_pred, true_e0, microbatch, accelerator)
 
-        batch_energy_grid = energy_grid
-        spectra_pred, e0_pred = model(batch_data, batch_energy_grid, return_spectra=True)
-        target_y, target_mask = spectrum_targets_for_loss(
-            model,
-            batch_data,
-            batch_energy_grid,
-            accelerator,
-            energy_grid_mode=energy_grid_mode,
-        )
-        true_e0 = pred_e0_target_tensor(
-            batch_data,
-            model_pred_e0_target(model, accelerator),
-        )
-        loss, mse, grad_loss, lap_loss, e0_loss = criterion(
-            spectra_pred,
-            target_y,
-            batch_energy_grid,
-            e0_pred,
-            true_e0,
-            target_mask=target_mask,
-        )
-        with torch.no_grad():
-            e0_mae = e0_mae_ev(model, e0_pred, true_e0, batch_data, accelerator)
-        
-        # Backpropagate loss through computational graph to fill .grad attribute of model parameter tensors
-        accelerator.backward(loss) 
+                # Fixed-grid losses are graph means. Weight a short microbatch accordingly.
+                accelerator.backward(loss if n_graphs == batch_graphs else loss * (n_graphs / batch_graphs))
+
+            total_loss += loss.item() * n_graphs
+            total_mse += mse.item() * n_graphs
+            total_grad += grad_loss.item() * n_graphs
+            total_lap += lap_loss.item() * n_graphs
+            total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
+            total_e0_mae_ev += e0_mae.item() * n_graphs
+            total_graphs += n_graphs
+            del microbatch, spectra_pred, e0_pred, target_y, target_mask, true_e0
+            del loss, mse, grad_loss, lap_loss, e0_loss, e0_mae
 
         # Gradient clipping to prevent exploding gradients
         if grad_clip is not None:
@@ -1386,16 +1405,6 @@ def train_epoch(
         if ema is not None:
             ema.update(accelerator.unwrap_model(model), global_step)
         
-        # The loss returned is the average over the batch (MSE with reduction='mean'), 
-        # so we multiply by the number of graphs in the batch to get the total batch loss
-        n_graphs = batch_data.num_graphs
-        total_loss += loss.item() * n_graphs
-        total_mse += mse.item() * n_graphs
-        total_grad += grad_loss.item() * n_graphs
-        total_lap += lap_loss.item() * n_graphs
-        total_e0 += (e0_loss.item() if isinstance(e0_loss, torch.Tensor) else e0_loss) * n_graphs
-        total_e0_mae_ev += e0_mae.item() * n_graphs
-        total_graphs += n_graphs
         steps_ran += 1
         
     metrics = torch.tensor([total_loss, total_mse, total_grad, total_lap, total_e0, total_e0_mae_ev, total_graphs], device=device)
@@ -1523,14 +1532,17 @@ def run_training(
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     model_mem_gb = torch.cuda.memory_allocated(device) / 1024**3 if torch.cuda.is_available() and str(device).startswith('cuda') else 0
 
-    if final_val_loader is None:
-        model, optimizer, train_loader, val_loader = accelerator.prepare(
-            model, optimizer, train_loader, val_loader
-        )
-    else:
-        model, optimizer, train_loader, val_loader, final_val_loader = accelerator.prepare(
-            model, optimizer, train_loader, val_loader, final_val_loader
-        )
+    loaders = [train_loader, val_loader]
+    if final_val_loader is not None:
+        loaders.append(final_val_loader)
+    device_placement = None
+    if config.get('microbatch_size') is not None:
+        # Split and recollate on CPU, then move only one microbatch at a time.
+        device_placement = [None, None, False] + [None] * (len(loaders) - 1)
+    model, optimizer, train_loader, val_loader, *final_loaders = accelerator.prepare(
+        model, optimizer, *loaders, device_placement=device_placement,
+    )
+    final_val_loader = final_loaders[0] if final_loaders else None
 
     steps_per_epoch = len(train_loader)
     if steps_per_epoch <= 0:
@@ -1599,6 +1611,8 @@ def run_training(
                 f.write(f"Accelerate Processes: {accelerator.num_processes}\n")
                 f.write(f"Learning Rate: {config['lr']}\n")
                 f.write(f"Training Batch Size Per Process: {config['batch_size']}\n")
+                if config.get('microbatch_size') is not None:
+                    f.write(f"Training Microbatch Size Per Process: {config['microbatch_size']}\n")
                 f.write(f"Validation Batch Size Per Process: {config.get('inference_batch_size', config['batch_size'])}\n")
                 f.write(f"Validation DataLoader Workers Per Process: {config.get('inference_num_workers', 'training default')}\n")
                 f.write(f"Max Epochs: {config['epochs']}\n")
@@ -1776,6 +1790,7 @@ def run_training(
                     'spectrum_normalization': data_config["spectrum_normalization"],
                     'inference_config': inference_config,
                     'checkpoint_load_mode': load_mode if load_path else 'scratch',
+                    'training_seed': config.get('seed'),
                     'trainable_modules': trainable_module_names,
                     'run_dir': config.get('run_dir'),
                     'checkpoint_model': checkpoint_model,
@@ -1829,9 +1844,12 @@ def run_training(
 
 
 def main(cfg: DictConfig):
+    microbatch_size = parse_optional_positive_int(cfg.training.get('microbatch_size'), 'training.microbatch_size')
     mixed_precision = normalize_mixed_precision(cfg.training.get('mixed_precision', 'no'))
     allow_tf32 = configure_torch_backends(cfg.training.get('allow_tf32', True))
     accelerator = Accelerator(mixed_precision=mixed_precision)
+    if cfg.training.get('seed') is not None:
+        set_seed(int(cfg.training.seed))
     root_path = hydra.utils.to_absolute_path(cfg.data.get('root', '.'))
     configured_run_dir = cfg.training.get('run_dir')
     if configured_run_dir:
@@ -1944,6 +1962,8 @@ def main(cfg: DictConfig):
         inference_num_workers = int(cfg.data.num_workers)
     if accelerator.is_main_process:
         print(f"Training batch size per process: {cfg.training.batch_size}")
+        if microbatch_size is not None:
+            print(f"Training microbatch size per process: {microbatch_size}")
         print(f"Validation batch size per process: {inference_batch_size}")
         print(f"Training DataLoader workers per process: {cfg.data.num_workers}")
         print(f"Validation DataLoader workers per process: {inference_num_workers}")
@@ -2039,8 +2059,10 @@ def main(cfg: DictConfig):
     )
     
     config = {
+        'seed': cfg.training.get('seed'),
         'lr': cfg.training.lr,
         'batch_size': cfg.training.batch_size,
+        'microbatch_size': microbatch_size,
         'inference_batch_size': inference_batch_size,
         'inference_num_workers': inference_num_workers,
         'epochs': cfg.training.epochs,
@@ -2160,9 +2182,15 @@ if __name__ == "__main__":
         default="configs/config.yaml", 
         help="Path to the config.yaml file."
     )
-    args = parser.parse_args()
+    parser.add_argument("--config-name", help="Named YAML in the repository configs directory")
+    parser.add_argument("--cfg", choices=["job"], help="Print configuration and exit without training")
+    parser.add_argument("--resolve", action="store_true", help="Resolve interpolation when printing --cfg job")
+    args, overrides = parser.parse_known_args()
     
-    config_path = os.path.abspath(args.config)
+    config_path = (
+        os.path.join(os.path.dirname(__file__), "..", "configs", args.config_name + ".yaml")
+        if args.config_name else os.path.abspath(args.config)
+    )
     if not os.path.exists(config_path):
         raise FileNotFoundError(
             f"Config file not found: {config_path}. If you submit from a run "
@@ -2170,5 +2198,8 @@ if __name__ == "__main__":
             "path to the repo config file."
         )
 
-    cfg = OmegaConf.load(config_path)
-    main(cfg)
+    cfg = load_training_config(config_path, overrides)
+    if args.cfg == "job":
+        print(OmegaConf.to_yaml(cfg, resolve=args.resolve))
+    else:
+        main(cfg)

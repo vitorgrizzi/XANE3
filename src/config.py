@@ -3,8 +3,19 @@ Configuration dataclasses for model and training hyperparameters.
 """
 from dataclasses import dataclass, field
 from typing import List, Optional
+from pathlib import Path
 
 import torch
+from hydra import compose, initialize_config_dir
+
+
+def load_training_config(path, overrides=None):
+    """Compose inherited YAML configs and CLI overrides without running a job."""
+    path = Path(path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    with initialize_config_dir(config_dir=str(path.parent), version_base=None):
+        return compose(config_name=path.stem, overrides=list(overrides or []))
 
 @dataclass
 class ModelConfig:
